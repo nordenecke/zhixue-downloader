@@ -1,71 +1,245 @@
-# 智学网文件下载器
+# 智学网下载器
 
-[Github 仓库](https://github.com/levrium/zhixue-downloader)
+[Github 仓库](https://github.com/levrium/zhixue-downloader) ｜ 原版：[levrium/zhixue-downloader](https://github.com/levrium/zhixue-downloader)
 
-[下载链接](https://www.alipan.com/s/rSHHVoMKDRU)
+一个把智学网（zhixue.com）里的**作业文件、考试试卷、试卷库、错题本**批量导出到本地的工具：
+命令行 + 图形界面双入口，支持 Markdown / JSON 双格式，图片一起下载并在文档里就地引用。
 
-## 功能介绍
+---
 
-目前支持下载题库作业、自由出题、习惯练习中题目、答案、提交的图片、音频、视频、文档。
+## 功能一览
 
-本工具的特殊功能：
+| 功能 | 说明 |
+| --- | --- |
+| 登录态自动获取 | 从本机 Chrome / Edge 通过 DevTools 协议直接读 Cookie 换 token，**不用手抄 cookie、不用装解密库** |
+| 作业文件下载 | 题库作业 / 自由出题 / 习惯练习里的题目、答案、提交（图片/音频/视频/文档/文本） |
+| 考试导出 | 一场考试 → `exam.md` + `exam.json` + 每科试卷子目录 |
+| 试卷库批量 | 跨考试批量导出试卷，支持关键词筛选 |
+| 错题本批量 | 只挑「有错题的卷」，导出题干、我的答案、正确答案、解析、知识点 |
+| Markdown / JSON | 结构化字段全保留；图片下载到 `images/` 并以相对路径引用 |
+| 图形界面 | 考试列表 / 试卷库 / 错题本三张表，勾选行、全选反选、一键导出、进度与日志 |
 
-- 下载题库作业内题目中部分图片的高清版本
-- 下载过期的自由出题、习惯练习的答案
-- 在习惯练习的提交无法预览时仍可正常下载
+### 导出的目录长这样
+
+```
+智学网导出/
+└── 2027届高三年级期中模拟检测_0fa229c2/
+    ├── exam.md                 # 考试总览：科目成绩表 + 各科试卷索引
+    ├── exam.json               # schema=zhixue.exam/v1，含 exam/report/papers 全量
+    └── 02_数学_2027届高三年级期中模拟检测(数学)/
+        ├── paper.md            # 原卷扫描 + 错题本（题干/我的答案/答案/解析）
+        ├── paper.json          # 同一份内容的机器可读版
+        ├── images/             # img_001_5c8d69f414.png …（按内容哈希命名，可去重）
+        └── 原卷/               # 答题卡扫描页
+```
+
+`paper.md` 里的每张图片都写成 `![题目图片](images/img_001_xxx.png)`，直接用 Typora / Obsidian / VS Code 打开即可显示。
+
+---
 
 ## 运行环境
 
-操作系统：Windows
+- Windows（登录态自动获取依赖本机 Chrome/Edge；纯手动填 token 的话其他系统也能跑）
+- Python 3.9+（实测 3.14）
+- 依赖：`pip install requests tqdm`
+  - 图形界面额外需要 `tkinter`（Windows 官方 Python 自带）
+  - 从 Chrome 读登录态额外需要 `websocket-client`（`pip install websocket-client`）
 
-Python 版本：3.6+
+---
 
-需安装的第三方库：`requests`、`tqdm`
+## 快速开始
 
-也可以下载打包好的 exe 文件，可以直接运行。
+```bash
+# 0) 安装依赖
+pip install requests tqdm websocket-client
 
-## 使用说明
+# 1) 登录（会打开一个专用浏览器窗口，登录后自动抓取并写入配置）
+python zhixue_downloader.py login
 
-- **请勿使用 Python 自带的 IDLE 运行本程序。可以直接双击运行或用命令行切换至程序所在目录后输入 `python zhixue_downloader.py` 或 `zhixue_downloader.exe` 运行。**
+# 2) 看看有哪些考试
+python zhixue_downloader.py exams
 
-- 程序所在目录下会生成一个名为 `zhixue_config.json` 的文件。**这是程序生成的配置文件，请勿随意修改或删除。**
+# 3) 导出最近一场考试全部内容
+python zhixue_downloader.py export-exam --index 1
 
-运行程序后按照程序提示操作即可。
+# 4) 或者打开图形界面慢慢挑
+python zhixue_downloader.py --gui
+```
 
-**对于所有需回答“是”或“否”的问题，输入任意字符代表是，直接按回车键代表否。**
+不带任何参数运行时，进入**原版的交互式作业下载流程**（学科 → 状态 → 作业列表 → 文件列表 → 保存）。
 
-若程序提示输入 cookie，按照以下步骤操作：
+---
 
-1. 打开[智学网](https://www.zhixue.com/)并**登录**。
-2. 打开浏览器开发者工具，找到该网站的 cookie。本程序需要其中的 `ui` 和 `tlsysSessionId` 的值。
+## 命令行
 
-### 额外说明
+```
+python zhixue_downloader.py [--config 路径] [--gui]
 
-单次请求的作业数量：单个学科（“全部”视为一个学科）、单种状态（未完成/已完成）的作业数量。
+子命令：
+  login          从本机 Chrome 自动获取登录态
+  status         查看配置、token 有效期、校验结果
+  exams          列出最近 N 个学年的考试
+  export-exam    导出整场考试（含各科试卷与错题本）
+  export-papers  批量导出试卷库里的试卷
+  export-errors  批量导出错题本（只含有错题的卷）
+```
 
-批量下载：将所有文件下载至同一个文件夹，此时无法在程序内对每个文件进行重命名，但可以批量重命名为连续编号。
+公共参数（`exams` / `export-*` 都支持）：
 
-## 更新日志
+| 参数 | 说明 |
+| --- | --- |
+| `--years N` | 扫描最近几个学年，默认 3，`0` 表示全部 |
+| `--root DIR` | 导出目录，默认取配置里的 `output_dir` |
+| `--formats json md` | 导出格式，默认两种都要 |
+| `--no-images` | 不下载图片，只保留原始链接（省流量） |
+| `--no-sheets` | 不下载答题卡原卷 |
+| `--no-errors` | 不导出错题本 |
+| `--threads N` | 图片并发数，默认 6 |
 
-V2.0：
+`export-exam` 选考试三选一：`--index 3`（按 `exams` 的序号）、`--id <examId>`、`--keyword 期中`。
+`export-papers` / `export-errors` 支持 `--keyword` 过滤和 `--limit N` 限量。
 
-- 简化了操作流程，现在不需要在手机上抓包。
-- 现在可以下载作业说明和提交的文本。
-- 现在会显示作业的起止时间。
-- 作业列表可以选择继续加载。
-- 输入编号时可以输入范围。
-- 使用双线程分别询问保存路径和下载文件。
-- 批量下载时可以将文件重命名为连续编号。
-- 批量下载时遇到同名文件会自动重命名。
-- 程序结束后可以选择重启。
-- 用 `tkinter` 替代了 `pywin32` 模块。
-- 显示的错误信息更丰富了。
-- 修复了文件名含有非法字符导致保存失败的问题。
+---
 
-V1.3：增加对题库作业的支持。
+## 图形界面
 
-V1.2：降低 Python 版本要求；增加作业学科和文件来源标注；增加获取作业列表和解析作业的进度条。
+`python zhixue_downloader.py --gui`，四个标签页：
 
-V1.1：优化初次使用流程。
+1. **考试列表**：选学年范围 → 加载考试 → 勾选 → 导出选中（整场）。
+2. **试卷库**：扫描所有考试的试卷（带 6 小时本地缓存），可按**年份 / 年级 / 地区 / 学校 / 学科 / 类型 / 关键词**七维筛选，勾选任意几份单独导出；「全部学年加载」会把 10 个学年一次性拉平（实测本账号 71 场考试 / 153 份试卷）。
+3. **错题本**：扫描哪些卷真的有错题，只导出这些；同样带「科目」下拉框。
+4. **设置**：导出目录、格式、是否下图片/原卷/错题本、并发数、Chrome 配置目录。
 
-V1.0：首次发布。
+顶部显示登录态（剩余时长/到期时间），右侧「从 Chrome 自动获取」「手动填 Token」「校验」三个按钮。
+
+### 试卷库的筛选维度
+
+| 维度 | 取值来源 | 备注 |
+| --- | --- | --- |
+| 年份 | 考试时间 | 2024 / 2025 / 2026 … |
+| 年级 | 学校画像 `gradeName`；取不到时从考试名兜底（`高三年级`、`高二英语…`） | 同一账号会横跨高一/高二/高三 |
+| 地区 | 学籍号前两位（320102027 → 江苏） | 需要会话 cookie 才能取到 |
+| 学校 | 学校画像 `schoolName`（如「南京市第九中学」） | 同上 |
+| 学科 | 试卷的 `subjectName` | 语文 → 数学 → 英语 → … |
+| 类型 | `examType` 中文映射 | 周测 / 月考 / 期中 / 期末 / 统考 / 联考 |
+| 关键词 | 考试名 + 试卷名 + 科目 | 边打边筛 |
+
+- **数据源是「我的考试」**：智学网网页版没有试卷库，App 里的「试卷库」是移动端专有接口，网页登录态（家长/学生）调不到，所以这里的份数等于「本账号考试里出现过的试卷」。想扩大范围可把「学年范围」切到「全部学年」再加载。
+- 年级/地区/学校来自 `/container/contact/parent/clazzs/`，这个接口只认网页会话 cookie（`tlsysSessionId` + `ui`），**点一次「从 Chrome 自动获取」**会顺带刷新它；只手动填 token 时这三项显示「未知」，筛选仍然可用。
+
+### 科目切换与批量选择
+
+- **科目下拉框**（试卷库 / 错题本各一个）：选项由已加载的试卷动态生成，顺序为 语文 → 数学 → 英语 → 物理 → 化学 → 生物 → 政治 → 历史 → 地理 → ……，最后带「全部科目」。
+- 切科目只改变**显示范围**，不会清掉别的科目上已经勾选的行；右上角计数会同时显示「显示 X / 总数 · 已选 Y」，导出时按「已选」走。
+- 「全选(当前筛选)」只勾当前筛选出来的行，所以「只看化学 → 全选 → 导出」不会把别的科目带进来；「清空选择」清的是全部勾选。
+
+### 高分辨率屏幕（字发虚）
+
+程序启动时会把进程声明为 Per-Monitor DPI Aware，并按实际 DPI 设置 Tk 缩放、行高、列宽与窗口尺寸，所以 125%/150%/200% 缩放下文字是原生清晰的，不再是整窗位图拉伸。窗口大小取 `1180×760 × 缩放比` 与屏幕可用区域的 94% 二者较小者，并自动居中。
+
+---
+
+## 登录态怎么来的
+
+三种方式，按推荐顺序：
+
+1. **`login` 子命令 / GUI 的「从 Chrome 自动获取」**（推荐）
+   用专用配置目录（默认 `~/.zhixue-downloader/chrome-profile`）开一个带调试端口的浏览器，你在里面登录一次智学网，登录态就持久化在该目录。
+   - **复用已有登录态**：之后再跑 `login` 会先无头（不弹窗）读一次 Cookie，几秒内换好 token；只有确实没登录时才弹出窗口。
+   - **判登录判的是接口，不是 Cookie**：智学网给未登录访客也会下发一个匿名的 `tlsysSessionId`，所以「Cookie 里有它」不等于登录成功。程序改为轮询 `/container/getCurrentUser`，只有返回真实用户（如 `Sirius / parent`）才继续换 token。
+   - **换 token 的接口**：`/container/app/token/getToken`（网页端现行接口，`result` 直接是 JWT 字符串）；老接口 `/middleweb/newToken` 已失效，用它就会报 `code=3002 未登录或登录失效`。
+   - *为什么不直接读 Cookie 数据库*：Chrome 运行时独占锁库文件（读取即 `WinError 32`），且新版 Cookie 是 AES-GCM 加密，需要额外解密库。让浏览器自己通过 CDP `Network.getCookies` 交出来最省事，也不用装 `cryptography`。
+   - **进程清理**：Windows 上 `terminate()` 只杀浏览器父进程，子进程会继续占着配置目录，导致下次启动「调试端口没有就绪」。程序现在启动前清 `SingletonLock`、结束时用 `taskkill /F /T` 杀整棵进程树。
+2. **手动填 token**：GUI 顶部「手动填 Token」，或直接改 `zhixue_config.json` 的 `token` 字段。
+3. **老办法**：从浏览器开发者工具里抄 `ui` / `tlsysSessionId`（token 现在也可用网页登录态换）。
+
+token 是 JWT，`status` 命令会显示到期时间（通常 24 小时）。过期后重跑 `login` 即可。
+
+> `export-exam --id` 既接受完整 `examId`，也接受 `exams` 列表里显示的 8 位前缀（如 `--id 88bd480f`）。
+
+---
+
+## 配置文件
+
+`zhixue_config.json`（放在程序目录或当前目录）：
+
+```json
+{
+  "uid": "1500000100275953172",
+  "tlsysSessionId": "",
+  "token": "<JWT>",
+  "output_dir": "C:\\Users\\你\\Documents\\智学网导出",
+  "formats": ["json", "md"],
+  "download_images": true,
+  "image_threads": 6,
+  "chrome_profile": "",
+  "debug_port": 0
+}
+```
+
+**这个文件里存着登录凭据，不要提交到 git、不要发给别人。**
+
+---
+
+## 原版功能对照
+
+保留的行为：题库作业/自由出题/习惯练习三类作业的题目、答案、提交解析；题目高清图替换；过期作业的答案下载；提交无法预览时仍可下载；同名文件自动加序号；批量重命名为连续编号；双线程「边问路径边下载」。
+
+修复/增强：
+
+- 获取 token 的旧接口 `/middleweb/newToken` 现需网页登录态，已改走 Chrome 自动获取。
+- `checkToken` 的成功判定（成功时 `result` 为空字符串，旧代码会误判失败）。
+- 接口返回的 `imageAnswer` 是 JSON 字符串，旧版会把它整串塞进 `![]()`，现已展开。
+- 公式图（`data-latex`）自动还原成 LaTeX（`$y=\mathrm{e}^x+x$`），不再变成一堆小图片。
+
+---
+
+## 已知限制
+
+- 只有智学网「学生端」能看到的数据：没发布学情报告的卷、没有错题的卷，导出时会明确提示「错题本无数据」。
+- 图片全部来自智学网 CDN，个别签名 URL 会过期；导出时若某张图 403，会记进 `paper.json` 的 `failedImages`。
+- 未登录 / token 过期时所有命令会直接提示去 `login`，不会静默失败。
+- 图形界面的「从 Chrome 自动获取」依赖本机浏览器；在无桌面的服务器上请用 `login` + 手动 token。
+- 图形界面若整体发虚，说明进程没拿到 DPI 感知（极少数被外部启动器注入 `__COMPAT_LAYER` 的情况）；直接在 cmd/PowerShell 里跑 `python zhixue_downloader.py --gui` 即可。
+- 试卷库/错题本的下拉框在「加载全部试卷」之后才有内容——选项是从已加载的试卷里统计出来的。
+- 智学网网页端没有「试卷库」入口（菜单只有 首页/网校/练习中心/错题本），App 版试卷库走移动端专有接口；本工具的试卷库 = 「我的考试」里出现过的试卷，不是全国题库。
+
+---
+
+## 附：抓 App「试卷库」接口（抓包）
+
+网页端没有试卷库，App 的题库走移动端专有接口。想把它接进来，得先抓到手机上的请求。
+
+### 方案 A：mitmproxy（推荐，已配好脚本）
+
+```bat
+:: 一条命令起代理（也可以用 probe\run_capture.cmd 双击运行）
+python -c "from mitmproxy.tools.main import mitmdump; mitmdump()" -p 8080 -s probe/mitm_capture.py --set capdir=probe/cap
+```
+
+1. 手机与电脑连同一个 Wi-Fi，手机 HTTP 代理设成「电脑 IP:8080」（`ipconfig` 看 IPv4）。
+2. 手机浏览器打开 `http://mitm.it` 装证书：Android 装「user 证书」够先用；iOS 装完还要去「设置 → 通用 → 关于本机 → 证书信任设置」打开完全信任。
+3. 打开智学网 App → 试卷库：**年级、学科、年份、地区每个筛选条件各点一次**，往下翻两页，再点开一份试卷。
+4. 电脑上 Ctrl+C 结束，结果在 `probe/cap/<时间戳>/`：`index.jsonl` + `flows/*.json`（每条请求一个文件，JSON 已格式化）。
+5. `python probe/cap_report.py probe/cap/<时间戳> --show-keys` 会按「像不像试卷库接口」打分排序，并把返回结构摊开。
+
+插件只留域名含 `zhixue` 的请求、跳过静态资源；`--set keep_auth=false` 可把 Cookie/XToken 打码（默认保留，方便我直接回放验证）。
+
+### 方案 B：HAR（不想装代理）
+
+Chrome/Edge F12 → Network → 操作一遍 → 右键「Save all as HAR with content」；或者手机上用 HttpCanary / Stream 直接导出 `.har`：
+
+```bash
+python probe/har_extract.py capture.har -o probe/cap/har
+python probe/cap_report.py probe/cap/har --show-keys
+```
+
+### 抓不到时的排查
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| App 里网络全部失败 | 代理没生效 / 不在同一网段 | 手机浏览器先开 `http://mitm.it` 验证能通 |
+| 只有 App 连不上，浏览器正常 | App 校验证书（certificate pinning） | 关掉 App 的「安全网络」开关；或用 Android 7 以下/模拟器；或 root + frida 关掉 pinning |
+| 抓到一堆但全是 `static.zhixue.com` 的 js | 试卷库走的是 WebView 的 H5 | 用 `chrome://inspect` 连手机 WebView，直接看 XHR，再按方案 B 导出 HAR |
+
+抓到之后把目录发我，我按它的入参/返回把「全国试卷库」接成新的数据源（筛选维度、分页、图片与答案字段都能对上）。

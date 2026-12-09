@@ -1,0 +1,660 @@
+"""导出：把考试 / 试卷 / 错题本 / 原卷保存成 JSON + Markdown，并下载全部图片。
+
+目录结构（``<根目录>/`` 下每次导出建一个文件夹）::
+
+    <考试名>_<examId 前 8 位>/
+        exam.md                    考试总览（科目成绩表 + 指向各试卷的链接）
+        exam.json                  原始接口数据 + 导出清单
+        <序号>_<科目>_<试卷名>/
+            paper.md               试卷详情 + 错题本全文
+            paper.json             原始接口数据 + 图片清单
+            images/                题干/答案/解析/我的答案 图片
+            原卷/原卷_1.jpg …       答题卡扫描件
+
+所有图片都下载到本地，Markdown 里用相对路径引用，JSON 里单独给一份
+``assets`` 清单（原始 URL ↔ 本地文件）。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import urlparse
+
+import requests
+
+from .api import NoTopicData, ZhixueClient, ZhixueError
+from .htmlmd import html_to_markdown, IMG_MD
+
+TZ = timezone(timedelta(hours=8))
+ILLEGAL = re.compile(r'[\\/:*?"<>|\r\n\t]')
+
+SUBJECT_NAMES = {
+    "01": "语文",
+    "02": "数学",
+    "03": "英语",
+    "04": "物理",
+    "05": "化学",
+    "06": "生物",
+    "07": "政治",
+    "08": "历史",
+    "09": "地理",
+    "10": "技术",
+}
+
+EXT_BY_TYPE = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+}
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/132.0.0.0 Safari/537.36"
+)
+
+
+def safe_name(name: str, limit: int = 80) -> str:
+    cleaned = ILLEGAL.sub("_", (name or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    if not cleaned:
+        cleaned = "未命名"
+    return cleaned[:limit]
+
+
+def now_iso() -> str:
+    return datetime.now(TZ).isoformat(timespec="seconds")
+
+
+def ms_to_text(value: Any) -> str:
+    try:
+        millis = int(value)
+    except (TypeError, ValueError):
+        return ""
+    if millis <= 0:
+        return ""
+    return datetime.fromtimestamp(millis / 1000, TZ).strftime("%Y-%m-%d %H:%M")
+
+
+def subject_of(paper: Dict[str, Any]) -> str:
+    return (
+        str(paper.get("subjectName") or "").strip()
+        or SUBJECT_NAMES.get(str(paper.get("subjectCode") or "").strip(), "")
+        or "未知科目"
+    )
+
+
+def percent(value: Any) -> str:
+    try:
+        return f"{float(value) * 100:.1f}%"
+    except (TypeError, ValueError):
+        return ""
+
+
+def num(value: Any) -> str:
+    if value is None or value == "":
+        return ""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    return str(int(number)) if number == int(number) else f"{number:g}"
+
+
+# ---------------------------------------------------------------- 图片下载
+@dataclass
+class ExportOptions:
+    formats: Tuple[str, ...] = ("json", "md")
+    images: bool = True
+    sheets: bool = True
+    errorbooks: bool = True
+    threads: int = 6
+    timeout: float = 60.0
+
+
+@dataclass
+class ExportResult:
+    root: Path
+    exam_json: Optional[Path] = None
+    exam_md: Optional[Path] = None
+    papers: int = 0
+    errorbooks: int = 0
+    topics: int = 0
+    images: int = 0
+    failed_images: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+
+    @property
+    def summary(self) -> str:
+        bits = [f"试卷 {self.papers} 份", f"错题本 {self.errorbooks} 份", f"题目 {self.topics} 道"]
+        if self.images:
+            bits.append(f"图片 {self.images} 张")
+        if self.failed_images:
+            bits.append(f"图片失败 {len(self.failed_images)} 张")
+        return "，".join(bits)
+
+
+class ImageDownloader:
+    """线程池下载图片，按 URL 去重，按内容哈希命名。"""
+
+    def __init__(self, log: Callable[[str], None] = lambda *_: None, threads: int = 6):
+        self.log = log
+        self.threads = max(1, int(threads))
+        self.session = requests.Session()
+        self.session.trust_env = False
+        self.session.verify = False
+        self._cache: Dict[str, Optional[Path]] = {}
+        self.failed: List[str] = []
+        self.count = 0
+
+    def _fetch(self, url: str, target_dir: Path, index: int) -> Optional[Path]:
+        try:
+            response = self.session.get(
+                url,
+                timeout=(10, 40),
+                headers={"User-Agent": UA, "Referer": "https://www.zhixue.com/"},
+                stream=True,
+            )
+        except requests.RequestException as exc:
+            self.failed.append(f"{url} ({exc.__class__.__name__})")
+            return None
+        if response.status_code != 200:
+            self.failed.append(f"{url} (HTTP {response.status_code})")
+            return None
+        body = response.content
+        if not body:
+            self.failed.append(f"{url} (空内容)")
+            return None
+        content_type = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        ext = EXT_BY_TYPE.get(content_type)
+        if not ext:
+            suffix = Path(urlparse(url).path).suffix.lower()
+            ext = suffix if suffix in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp") else ".jpg"
+        digest = hashlib.sha1(body).hexdigest()[:10]
+        target_dir.mkdir(parents=True, exist_ok=True)
+        # 同一张图被多个字段引用时只存一份
+        reuse = next(target_dir.glob(f"img_*_{digest}{ext}"), None)
+        if reuse is not None:
+            return reuse
+        path = target_dir / f"img_{index:03d}_{digest}{ext}"
+        path.write_bytes(body)
+        return path
+
+    def download(self, urls: Iterable[str], target_dir: Path) -> Dict[str, Path]:
+        """下载一组 URL，返回 {url: 本地路径}（失败的 URL 不在结果里）。"""
+        results: Dict[str, Path] = {}
+        todo: List[str] = []
+        seen = set()
+        for url in urls:
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            if url in self._cache:
+                cached = self._cache[url]
+                if cached:
+                    results[url] = cached
+            else:
+                todo.append(url)
+        if not todo:
+            return results
+        with ThreadPoolExecutor(max_workers=self.threads) as pool:
+            futures = {
+                pool.submit(self._fetch, url, target_dir, index): url
+                for index, url in enumerate(todo, start=self.count + 1)
+            }
+            for future in as_completed(futures):
+                url = futures[future]
+                try:
+                    path = future.result()
+                except Exception as exc:  # noqa: BLE001
+                    path = None
+                    self.failed.append(f"{url} ({exc})")
+                self._cache[url] = path
+                if path:
+                    results[url] = path
+                    self.count += 1
+        return results
+
+
+def collect_image_urls(*texts: str) -> List[str]:
+    urls: List[str] = []
+    for text in texts:
+        if not text:
+            continue
+        urls.extend(match.group(2) for match in IMG_MD.finditer(text))
+    return urls
+
+
+def _as_url_list(value: Any) -> List[str]:
+    """字段可能是 list / JSON 字符串 / 嵌套 list，统一成 URL 列表。"""
+    if not value:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("["):
+            try:
+                return _as_url_list(json.loads(text))
+            except json.JSONDecodeError:
+                return [text] if text.startswith("http") else []
+        return [text] if text.startswith("http") else []
+    if isinstance(value, (list, tuple)):
+        urls: List[str] = []
+        for item in value:
+            urls.extend(_as_url_list(item))
+        return urls
+    return []
+
+
+# ---------------------------------------------------------------- 单个题目
+def render_topic(topic: Dict[str, Any], index: int) -> Tuple[str, List[str]]:
+    """渲染一道错题，返回 (Markdown, 图片 URL 列表)。"""
+    number = topic.get("topicNumber") or topic.get("disTitleNumber") or index
+    score = topic.get("score")
+    standard = topic.get("standardScore")
+    title = f"第 {number} 题"
+    if standard not in (None, "", 0):
+        title += f"（{num(score)} / {num(standard)} 分）"
+    lines: List[str] = [f"### {title}", ""]
+
+    knowledge = []
+    for group in topic.get("relatedKnowledgeGroups") or []:
+        for item in group.get("relatedKnowledges") or []:
+            name = item.get("name") if isinstance(item, dict) else str(item)
+            if name:
+                knowledge.append(str(name))
+    meta = []
+    if knowledge:
+        meta.append("知识点：" + "、".join(knowledge))
+    if topic.get("difficultyValue") not in (None, ""):
+        meta.append(f"难度：{num(topic.get('difficultyValue'))}")
+    if topic.get("classScoreRate") not in (None, ""):
+        meta.append(f"班级得分率：{percent(topic.get('classScoreRate'))}")
+    if topic.get("userScoreRate") not in (None, ""):
+        meta.append(f"我的得分率：{percent(topic.get('userScoreRate'))}")
+    if meta:
+        lines.extend(f"- {item}" for item in meta)
+        lines.append("")
+
+    images: List[str] = []
+
+    def add_block(heading: str, html: str) -> None:
+        markdown = html_to_markdown(html)
+        if not markdown:
+            return
+        lines.extend([f"**{heading}**", "", markdown, ""])
+        images.extend(collect_image_urls(markdown))
+
+    add_block("题干", topic.get("contentHtml") or "")
+    if not (topic.get("contentHtml") or ""):
+        content = (topic.get("content") or "").strip()
+        if content:
+            lines.extend(["**题干**", "", content, ""])
+
+    topic_img = topic.get("topicImgUrl")
+    if topic_img:
+        lines.extend(["**题目图片**", "", f"![题目图片]({topic_img})", ""])
+        images.append(topic_img)
+
+    answer_urls = _as_url_list(topic.get("imageAnswer")) or _as_url_list(
+        topic.get("relativeImageAnswers")
+    )
+    answer_urls = [u for u in answer_urls if u.startswith("http")]
+    if answer_urls:
+        lines.extend(["**我的答案（原图）**", ""])
+        for i, url in enumerate(answer_urls, 1):
+            lines.append(f"![我的答案{i}]({url})")
+            images.append(url)
+        lines.append("")
+
+    answer_html = topic.get("answerHtml") or ""
+    add_block("正确答案", answer_html)
+    user_answer = (topic.get("userAnswer") or "").strip()
+    if user_answer:
+        rendered_user = html_to_markdown(user_answer)
+        if rendered_user:
+            lines.extend(["**我的答案**", "", rendered_user, ""])
+            images.extend(collect_image_urls(rendered_user))
+    standard_answer = (topic.get("standardAnswer") or "").strip()
+    if standard_answer and not html_to_markdown(answer_html):
+        if standard_answer.startswith("http"):
+            lines.extend(["![正确答案]({})".format(standard_answer), ""])
+            images.append(standard_answer)
+        else:
+            lines.extend(["**参考答案**", "", standard_answer, ""])
+
+    add_block("解析", topic.get("analysisHtml") or "")
+    analysis_img = topic.get("topicAnalysisImgUrl")
+    if analysis_img:
+        lines.extend(["**解析图片**", "", f"![解析图片]({analysis_img})", ""])
+        images.append(analysis_img)
+
+    return "\n".join(lines).rstrip() + "\n", images
+
+
+# ---------------------------------------------------------------- 单个试卷
+def export_paper(
+    client: ZhixueClient,
+    exam: Dict[str, Any],
+    paper: Dict[str, Any],
+    paper_dir: Path,
+    downloader: ImageDownloader,
+    options: ExportOptions,
+    log: Callable[[str], None],
+) -> Tuple[Dict[str, Any], int, int]:
+    """导出一份试卷，返回 (纸面数据, 错题数, 图片数)。"""
+    exam_id = str(exam.get("examId") or "")
+    paper_id = str(paper.get("paperId") or "")
+    subject = subject_of(paper)
+    paper_name = str(paper.get("paperName") or paper.get("title") or subject)
+    paper_dir.mkdir(parents=True, exist_ok=True)
+
+    payload: Dict[str, Any] = {
+        "schema": "zhixue.paper/v1",
+        "exportedAt": now_iso(),
+        "subject": subject,
+        "paper": paper,
+        "exam": {
+            "examId": exam_id,
+            "examName": exam.get("examName"),
+            "examCreateDateTime": exam.get("examCreateDateTime"),
+        },
+    }
+    md_parts: List[str] = [f"# {paper_name}", ""]
+    md_parts.append("| 项目 | 内容 |")
+    md_parts.append("| --- | --- |")
+    md_parts.append(f"| 科目 | {subject} |")
+    md_parts.append(f"| 得分 | {num(paper.get('userScore'))} / {num(paper.get('standardScore'))} |")
+    if paper.get("clazzRank") not in (None, ""):
+        md_parts.append(f"| 班级排名 | {num(paper.get('clazzRank'))} |")
+    if paper.get("gradeRank") not in (None, ""):
+        md_parts.append(f"| 年级排名 | {num(paper.get('gradeRank'))} |")
+    md_parts.append(f"| 考试 | {exam.get('examName')} |")
+    md_parts.append(f"| 导出时间 | {now_iso()} |")
+    md_parts.append("")
+
+    image_total = 0
+    assets: List[Dict[str, Any]] = []
+
+    # ---- 原卷 ----
+    if options.sheets:
+        try:
+            sheet = client.checksheet(exam_id, paper_id)
+        except ZhixueError as exc:
+            sheet = {}
+            log(f"  原卷不可用：{exc.message}")
+            payload["checksheetError"] = {"code": exc.code, "message": exc.message}
+        if sheet:
+            payload["checksheet"] = sheet
+            urls = _as_url_list(sheet.get("sheetImagesList"))
+            if urls and options.images:
+                sheet_dir = paper_dir / "原卷"
+                mapping = downloader.download(urls, sheet_dir)
+                if mapping:
+                    md_parts.extend(["## 原卷（答题卡扫描）", ""])
+                    for i, url in enumerate(urls, 1):
+                        local = mapping.get(url)
+                        if not local:
+                            continue
+                        try:
+                            rel = local.relative_to(paper_dir).as_posix()
+                        except ValueError:
+                            rel = local.name
+                        md_parts.extend([f"### 第 {i} 页", "", f"![原卷第{i}页]({rel})", ""])
+                        assets.append({"kind": "sheet", "page": i, "url": url, "local": rel})
+                        image_total += 1
+            elif urls:
+                payload["checksheet"]["sheetImagesRemote"] = urls
+
+    # ---- 错题本 ----
+    topics: List[Dict[str, Any]] = []
+    if options.errorbooks:
+        try:
+            topics = client.error_book(exam_id, paper_id)
+            payload["errorBook"] = {"available": bool(topics), "topics": topics}
+        except NoTopicData as exc:
+            payload["errorBook"] = {"available": False, "reason": exc.message, "code": exc.code}
+            log(f"  错题本无数据：{exc.message}")
+        except ZhixueError as exc:
+            payload["errorBook"] = {"available": False, "reason": exc.message, "code": exc.code}
+            log(f"  错题本失败：{exc.message}")
+
+    if topics:
+        section: List[str] = ["## 错题本", "", f"共 {len(topics)} 道错题。", ""]
+        topic_dir = paper_dir / "images"
+        collected: List[str] = []
+        rendered: List[Tuple[str, List[str]]] = []
+        for index, topic in enumerate(topics, 1):
+            text, urls = render_topic(topic, index)
+            rendered.append((text, urls))
+            collected.extend(urls)
+        mapping = downloader.download(collected, topic_dir) if (options.images and collected) else {}
+        for text, urls in rendered:
+            for url in urls:
+                if url in mapping:
+                    mapping_url = mapping[url]
+                    try:
+                        rel = mapping_url.relative_to(paper_dir).as_posix()
+                    except ValueError:
+                        rel = mapping_url.name
+                    text = text.replace(f"]({url})", f"]({rel})")
+                    assets.append({"kind": "topic", "url": url, "local": rel})
+                    image_total += 1
+            section.append(text)
+        md_parts.extend(section)
+    else:
+        md_parts.extend(["## 错题本", "", "> 该试卷没有可查看的错题数据（平台未做试题采集）。", ""])
+
+    payload["assets"] = assets
+    if "md" in options.formats:
+        (paper_dir / "paper.md").write_text("\n".join(md_parts), encoding="utf-8")
+    if "json" in options.formats:
+        (paper_dir / "paper.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    meta = {
+        "paperId": paper_id,
+        "paperName": paper_name,
+        "subject": subject,
+        "dir": paper_dir.name,
+        "score": paper.get("userScore"),
+        "standardScore": paper.get("standardScore"),
+        "clazzRank": paper.get("clazzRank"),
+        "gradeRank": paper.get("gradeRank"),
+        "topics": len(topics),
+        "images": image_total,
+    }
+    return meta, len(topics), image_total
+
+
+# ---------------------------------------------------------------- 整场考试
+def export_exam(
+    client: ZhixueClient,
+    exam: Dict[str, Any],
+    root: Path,
+    options: ExportOptions,
+    log: Callable[[str], None] = lambda *_: None,
+    progress: Optional[Callable[[int, int, str], None]] = None,
+) -> ExportResult:
+    exam_id = str(exam.get("examId") or "")
+    exam_name = str(exam.get("examName") or exam_id)
+    folder = safe_name(f"{exam_name}_{exam_id[:8]}")
+    exam_dir = root / folder
+    exam_dir.mkdir(parents=True, exist_ok=True)
+    downloader = ImageDownloader(log=log, threads=options.threads)
+    result = ExportResult(root=exam_dir)
+
+    log(f"考试：{exam_name}")
+    try:
+        report = client.report_main(exam_id)
+    except ZhixueError as exc:
+        report = {}
+        result.notes.append(f"学情报告获取失败：{exc.message}")
+        log(f"  学情报告失败：{exc.message}")
+    papers = list(report.get("paperList") or [])
+
+    payload: Dict[str, Any] = {
+        "schema": "zhixue.exam/v1",
+        "exportedAt": now_iso(),
+        "exam": exam,
+        "report": report,
+        "papers": [],
+    }
+
+    md: List[str] = [f"# {exam_name}", ""]
+    total_user = sum(float(p.get("userScore") or 0) for p in papers)
+    total_std = sum(float(p.get("standardScore") or 0) for p in papers)
+    exam_score = exam.get("score")
+    exam_std = exam.get("standardTotalScore")
+    total_text = (
+        f"{num(exam_score)} / {num(exam_std)}"
+        if exam_score not in (None, "", 0) or exam_std not in (None, "", 0)
+        else f"{num(total_user)} / {num(total_std)}（各科合计）"
+    )
+    md.extend(
+        [
+            "| 项目 | 内容 |",
+            "| --- | --- |",
+            f"| 考试时间 | {ms_to_text(exam.get('examCreateDateTime'))} |",
+            f"| 考试类型 | {exam.get('examType') or ''} |",
+            f"| 总分 | {total_text} |",
+            f"| 考试 ID | {exam_id} |",
+            f"| 导出时间 | {now_iso()} |",
+            "",
+        ]
+    )
+
+    if papers:
+        md.extend(["## 科目成绩", "", "| 科目 | 试卷 | 得分 | 满分 | 班级排名 | 年级排名 |", "| --- | --- | --- | --- | --- | --- |"])
+        for paper in papers:
+            md.append(
+                "| {} | {} | {} | {} | {} | {} |".format(
+                    subject_of(paper),
+                    paper.get("paperName") or "",
+                    num(paper.get("userScore")),
+                    num(paper.get("standardScore")),
+                    num(paper.get("clazzRank")) or "-",
+                    num(paper.get("gradeRank")) or "-",
+                )
+            )
+        md.append("")
+
+    md.extend(["## 试卷明细", ""])
+    ordered = sorted(papers, key=lambda p: str(p.get("subjectCode") or "99"))
+    for index, paper in enumerate(ordered, 1):
+        subject = subject_of(paper)
+        paper_name = str(paper.get("paperName") or paper.get("title") or subject)
+        paper_dir = exam_dir / safe_name(f"{index:02d}_{subject}_{paper_name}", 90)
+        message = f"  [{index}/{len(ordered)}] {subject} {paper_name}"
+        log(message)
+        if progress:
+            progress(index - 1, len(ordered), subject)
+        try:
+            meta, topic_count, image_count = export_paper(
+                client, exam, paper, paper_dir, downloader, options, log
+            )
+        except ZhixueError as exc:
+            result.notes.append(f"{subject} 导出失败：{exc.message}")
+            log(f"    失败：{exc.message}")
+            continue
+        payload["papers"].append(meta)
+        result.papers += 1
+        result.topics += topic_count
+        result.images += image_count
+        if topic_count:
+            result.errorbooks += 1
+        md.append(
+            "- [{}](<./{}/{}.md>) — 得分 {} / {}，错题 {} 道".format(
+                f"{subject}｜{paper_name}",
+                paper_dir.name,
+                "paper",
+                num(paper.get("userScore")),
+                num(paper.get("standardScore")),
+                topic_count,
+            )
+        )
+        if progress:
+            progress(index, len(ordered), subject)
+
+    md.append("")
+    if not papers:
+        md.extend(["> 该场考试没有可下载的试卷。", ""])
+
+    payload["assets"] = []
+    payload["notes"] = result.notes
+    payload["failedImages"] = downloader.failed
+    result.failed_images = downloader.failed
+
+    if "md" in options.formats:
+        result.exam_md = exam_dir / "exam.md"
+        result.exam_md.write_text("\n".join(md), encoding="utf-8")
+    if "json" in options.formats:
+        result.exam_json = exam_dir / "exam.json"
+        result.exam_json.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    log(f"完成：{result.summary} → {exam_dir}")
+    return result
+
+
+def export_single_paper(
+    client: ZhixueClient,
+    exam: Dict[str, Any],
+    paper: Dict[str, Any],
+    root: Path,
+    options: ExportOptions,
+    log: Callable[[str], None] = lambda *_: None,
+) -> ExportResult:
+    """单独导出一份试卷（图形界面的「试卷库 / 错题本」用）。"""
+    exam_id = str(exam.get("examId") or "")
+    exam_name = str(exam.get("examName") or exam_id)
+    subject = subject_of(paper)
+    paper_name = str(paper.get("paperName") or paper.get("title") or subject)
+    exam_dir = root / safe_name(f"{exam_name}_{exam_id[:8]}", 100)
+    paper_dir = exam_dir / safe_name(f"{subject}_{paper_name}", 100)
+    downloader = ImageDownloader(log=log, threads=options.threads)
+    meta, topics, images = export_paper(
+        client, exam, paper, paper_dir, downloader, options, log
+    )
+    result = ExportResult(root=paper_dir, papers=1, topics=topics, images=images)
+    if topics:
+        result.errorbooks = 1
+    result.failed_images = downloader.failed
+    log(f"完成：{subject} {paper_name} → {paper_dir}")
+    return result
+
+
+def export_many(    client: ZhixueClient,
+    exams: List[Dict[str, Any]],
+    root: Path,
+    options: ExportOptions,
+    log: Callable[[str], None] = lambda *_: None,
+    progress: Optional[Callable[[int, int, str], None]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> List[ExportResult]:
+    """批量导出多场考试（每场一个文件夹）。"""
+    results: List[ExportResult] = []
+    total = len(exams)
+    for index, exam in enumerate(exams, 1):
+        if should_stop and should_stop():
+            log("已取消。")
+            break
+        log(f"\n=== [{index}/{total}] {exam.get('examName')} ===")
+        if progress:
+            progress(index - 1, total, str(exam.get("examName") or ""))
+        try:
+            results.append(export_exam(client, exam, root, options, log, progress=None))
+        except ZhixueError as exc:
+            log(f"  跳过：{exc.message}")
+        if progress:
+            progress(index, total, str(exam.get("examName") or ""))
+    return results

@@ -1,394 +1,718 @@
-import json
+#!/usr/bin/env python3
+"""智学网下载器 —— 统一入口（命令行 / 图形界面）。
+
+用法::
+
+    python zhixue_downloader.py                 # 交互式下载作业文件（原版流程）
+    python zhixue_downloader.py --gui           # 图形界面（考试 / 试卷库 / 错题本）
+    python zhixue_downloader.py login           # 从本机 Chrome 自动获取登录态
+    python zhixue_downloader.py status          # 查看登录态与配置
+    python zhixue_downloader.py exams           # 列出可下载的考试
+    python zhixue_downloader.py export-exam --index 1
+    python zhixue_downloader.py export-papers --keyword 数学 --limit 5
+    python zhixue_downloader.py export-errors --limit 3
+
+导出的考试包含 ``exam.md`` + ``exam.json``；每份试卷一个子目录，内含
+``paper.md`` / ``paper.json`` / ``images/``（所有图片已下载并相对引用）。
+"""
+
+from __future__ import annotations
+
+import argparse
 import os
-from pathlib import Path
 import re
+import sys
 import threading
 import time
-from tkinter import filedialog
 import traceback
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 import requests
 from tqdm import tqdm
 
-headers = [
-    {
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Encoding": "gzip, deflate, br, zstd",
-        "Accept-Language": "zh-CN,zh;q=0.9",
-        "Connection": "keep-alive",
-        "Host": "www.zhixue.com",
-        "Referer": "https://www.zhixue.com/middlehomework/web-student/views/",
-        "Sec-Fetch-Dest": "empty",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Site": "same-origin",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
-        "appName": "com.iflytek.zxzy.web.zx.stu",
-        "sec-ch-ua": '"Not A(Brand";v="8", "Chromium";v="132", "Google Chrome";v="132"',
-        "sec-ch-ua-mobile": "?0",
-        "sec-ch-ua-platform": '"Windows"'
-    },
-    {
-        "Host": "www.zhixue.com",
-        "sucOriginAppKey": "zhixue_student",
-        "User-Agent": "zhixue_student/1.0.2026 (iPhone; iOS 16.2; Scale/3.00)",
-        "appName": "com.zhixue.student",
-        "Connection": "keep-alive",
-        "Accept-Language": "zh-Hans-CN;q=1, zh-Hant-CN;q=0.9, en-CN;q=0.8",
-        "Accept": "*/*",
-        "Accept-Encoding": "gzip, deflate, br"
-    },
-    {
-        "Host": "mhw.zhixue.com",
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/plain, */*",
-        "appName": "com.zhixue.student",
-        "sucOriginAppKey": "zhixue_student",
-        "Accept-Language": "zh-CN,zh-Hans;q=0.9",
-        "Origin": "https://mhw.zhixue.com",
-        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko)",
-        "Referer": "https://mhw.zhixue.com/zhixuestudent/views/homeworkReport/homework-report.html",
-        "Accept-Encoding": "gzip, deflate, br",
-        "Connection": "keep-alive"
-    }
-]
+from zx.api import AuthError, ZhixueClient, ZhixueError, jwt_expiry
+from zx.config import Config
+from zx.export import ExportOptions, export_exam, export_single_paper
 
-tlsysSessionId = ""
-uid = ""
-token = ""
+VERSION = "3.0"
+HEADERS_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
+)
 
-lock = threading.Lock()
-event = threading.Event()
 
-def format_time(timestamp):
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(timestamp // 1000))
+# --------------------------------------------------------------------------- #
+# 通用小工具
+# --------------------------------------------------------------------------- #
+def setup_console() -> None:
+    """Windows 控制台中文/特殊字符兼容。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001
+            pass
 
-def get(url):
-    headers[1].update({"Host": url.split("/")[2], "sucUserToken": token})
-    response = requests.get(url, headers=headers[1], verify=False)
-    response.encoding = "utf-8"
-    return response.json()
 
-def post(url, data):
-    headers[2].update({
-        "Host": url.split("/")[2],
-        "Origin": f'https://{url.split("/")[2]}',
-        "sucUserToken": token,
-        "Authorization": token
-    })
-    response = requests.post(url, headers=headers[2], json=data, verify=False)
-    response.encoding = "utf-8"
-    return response.json()
+def format_time(timestamp: Any) -> str:
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(int(timestamp) // 1000))
+    except (TypeError, ValueError):
+        return "-"
 
-def get_token():
-    global token
-    response = requests.get("https://www.zhixue.com/middleweb/newToken", headers=headers[0], verify=False)
-    response.encoding = "utf-8"
-    response = response.json()
-    result = response["result"]["token"]
-    if result:
-        token = result
-        print(f"token: {token}")
-        return True
-    else:
-        print("获取 token 失败。")
-        return False
 
-def parse_range(s, max_value):
+def parse_range(s: str, max_value: int) -> List[int]:
+    """把「编号序列」（从 1 开始）转成索引列表（从 0 开始）。
+
+    支持 ``n`` 与 ``a-b``（a 可以大于 b），越界丢弃、自动去重。
+    例：``1 3-5 7 10-8`` → ``[0, 2, 3, 4, 6, 9, 8, 7]``
     """
-    将编号序列（编号从 1 开始）转换为索引列表（索引从 0 开始）。
-    
-    格式:
-    n a-b（a 可以大于 b）
-    例：1 3-5 7 10-8 -> [0, 2, 3, 4, 6, 9, 8, 7]
-    """
-    result = []
-    for item in s.split():
+    result: List[int] = []
+    for item in str(s).replace(",", " ").split():
         if "-" in item:
-            l = item.split("-")
-            if len(l) == 2 and l[0].isdigit() and l[1].isdigit():
-                begin = int(l[0]) - 1
-                end = int(l[1]) - 1
+            parts = item.split("-")
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                begin, end = int(parts[0]) - 1, int(parts[1]) - 1
                 if not (begin < 0 and end < 0 or begin >= max_value and end >= max_value):
                     step = -1 if begin > end else 1
                     for i in range(begin, end + step, step):
-                        if 0 <= i < max_value and not i in result:
+                        if 0 <= i < max_value and i not in result:
                             result.append(i)
         elif item.isdigit():
             n = int(item) - 1
-            if 0 <= n < max_value and not n in result:
+            if 0 <= n < max_value and n not in result:
                 result.append(n)
     return result
 
-def to_file(file, source_type, name=""):
+
+def to_file(file: Any, source_type: str, name: str = "") -> Dict[str, Any]:
+    """把接口返回的各种文件描述统一成下载项。
+
+    ``{name, path, type, is_text}``：文本时 ``path`` 即正文。
     """
-    将各种文件信息转换为统一的格式。
-    
-    格式：
-    name: 文件名
-    path: 文件路径（若为文本则是文本内容）
-    type: 文件来源（题目/答案/提交）
-    is_text: 是否为文本
-    """
-    result = ({"name": name or Path(file).name, "path": file, "is_text": bool(name)} if isinstance(file, str) else
-              {"name": name, "path": file["description"], "is_text": True} if file["fileType"] == 5 else
-              {"name": file.get("name", "") or Path(file["path"]).name, "path": file["path"], "is_text": False})
-    result["name"] = re.sub('[\\\\/:*?"<>|]', "_", result["name"])  # 替换文件名中的非法字符
+    if isinstance(file, str):
+        result = {"name": name or Path(file).name, "path": file, "is_text": bool(name)}
+    elif isinstance(file, dict) and file.get("fileType") == 5:
+        result = {"name": name, "path": file.get("description") or "", "is_text": True}
+    else:
+        raw_path = str((file or {}).get("path") or "")
+        result = {
+            "name": name or (file or {}).get("name") or Path(raw_path).name,
+            "path": raw_path,
+            "is_text": False,
+        }
+    result["name"] = re.sub(r'[\\/:*?"<>|]', "_", str(result.get("name") or "未命名"))
     result["type"] = source_type
     return result
 
-def analyze_homework(homework, include_text):
-    hwId = homework["hwId"]
-    hwType = homework["hwType"]
-    stuHwId = homework["stuHwId"]
-    file_list = []
-    data = {"base": {"appId": "APP"}, "params": {"hwId": hwId, "stuHwId": stuHwId, "studentId": uid}}
-    # 文件类型: 1: 图片, 2: 音频, 3: 视频, 4: 文档, 5: 文本
-    
-    if hwType == 102:  # 题库作业
-        response = post("https://mhw.zhixue.com/hwreport/question/getStuReportDetail", data)
-        if "result" in response:
-            result = response["result"]
-            file_list.append(to_file(result["hwDescription"], "题目", result["hwTitle"] + "_说明.txt"))
-            for problem in result["mainTopics"]:
-                content = problem["content"] + problem["answerHtml"] + problem["analysisHtml"]
-                file_list += [to_file(path, "题目") for path in re.findall('bigger="(.+?)"', content)]
-                file_list += [to_file(path, "提交") for item in problem["subTopics"] for path in item["answerResList"]]
-    
-    elif hwType == 105:  # 自由出题
-        response = post("https://mhw.zhixue.com/hw/homework/attachment/list", data)
-        file_list += [to_file(item, "题目") for item in response["result"]]
-        response = post("https://mhw.zhixue.com/hwreport/question/getStuReportDetail", data)
-        if "result" in response:
-            result = response["result"]
-            file_list.append(to_file(result["hwDescription"], "题目", result["hwTitle"] + "_说明.txt"))
-            file_list += [to_file(item, "答案") for item in result.get("answerAttachList", [])]
-            for problem in result["mainTopics"]:
-                file_list += [to_file(path, "提交") for item in problem["subTopics"] for path in item["answerResList"]]
-    
-    elif hwType == 107:  # 习惯练习
-        response = post("https://mhw.zhixue.com/hw/clock/answer/getClockHomeworkDetail", data)
-        result = response["result"]
-        file_list.append(to_file(result["description"], "题目", result["title"] + "_说明.txt"))
-        file_list += ([to_file(item, "题目") for item in result.get("hwTopicAttachments", [])]
-                      + [to_file(item, "答案") for item in result.get("hwAnswerAttachments", [])]
-                      + [to_file(item, "答案") for item in
-                         result["hwClockRecordPreviewResponses"][0].get("teacherAnswerAttachments", [])]
-                      + [to_file(item, "提交", result["title"] + "_提交.txt") for item in
-                         result["hwClockRecordPreviewResponses"][0].get("answerAttachments", [])])
-    
-    file_list = [file for file in file_list if file["path"] and (include_text or not file["is_text"])]
-    return file_list
 
-def download(file_data, path, overwrite=False):
+def analyze_homework(client: ZhixueClient, homework: Dict[str, Any], include_text: bool) -> List[Dict[str, Any]]:
+    """解析一次作业，返回待下载文件列表（保持原版三种作业类型的逻辑）。"""
+    files: List[Dict[str, Any]] = []
+    hw_type = homework.get("hwType")
+
+    if hw_type == 102:  # 题库作业
+        result = (client.homework_detail(homework).get("report") or {})
+        if result:
+            files.append(to_file(result.get("hwDescription"), "题目", f'{result.get("hwTitle")}_说明.txt'))
+            for problem in result.get("mainTopics") or []:
+                content = "".join(
+                    str(problem.get(k) or "") for k in ("content", "answerHtml", "analysisHtml")
+                )
+                files += [to_file(url, "题目") for url in re.findall(r'bigger="(.+?)"', content)]
+                files += [
+                    to_file(item, "提交")
+                    for sub in problem.get("subTopics") or []
+                    for item in sub.get("answerResList") or []
+                ]
+
+    elif hw_type == 105:  # 自由出题
+        detail = client.homework_detail(homework)
+        files += [to_file(item, "题目") for item in detail.get("attachments") or []]
+        result = detail.get("report") or {}
+        if result:
+            files.append(to_file(result.get("hwDescription"), "题目", f'{result.get("hwTitle")}_说明.txt'))
+            files += [to_file(item, "答案") for item in result.get("answerAttachList") or []]
+            for problem in result.get("mainTopics") or []:
+                files += [
+                    to_file(item, "提交")
+                    for sub in problem.get("subTopics") or []
+                    for item in sub.get("answerResList") or []
+                ]
+
+    elif hw_type == 107:  # 习惯练习
+        result = client.clock_homework(homework) or {}
+        if result:
+            files.append(to_file(result.get("description"), "题目", f'{result.get("title")}_说明.txt'))
+            files += [to_file(item, "题目") for item in result.get("hwTopicAttachments") or []]
+            files += [to_file(item, "答案") for item in result.get("hwAnswerAttachments") or []]
+            previews = result.get("hwClockRecordPreviewResponses") or [{}]
+            first = previews[0] if previews else {}
+            files += [to_file(item, "答案") for item in first.get("teacherAnswerAttachments") or []]
+            files += [
+                to_file(item, "提交", f'{result.get("title")}_提交.txt')
+                for item in first.get("answerAttachments") or []
+            ]
+
+    return [f for f in files if f.get("path") and (include_text or not f.get("is_text"))]
+
+
+def download(file_data: Dict[str, Any], path: str, overwrite: bool = False) -> None:
+    """下载单个文件（文本直接写盘，二进制走流式 + 进度条）。"""
     i = 0
-    index = -2  # 路径以点号分隔后文件名（不包括后缀）的最后一部分的索引
-    l = path.split(".")
-    if len(l) == 1 or "\\" in l[-1]:
+    index = -2
+    parts = path.split(".")
+    if len(parts) == 1 or "\\" in parts[-1]:
         index = -1
-    while not overwrite and os.path.exists(path):  # 批量下载时遇到同名文件则重命名
+    while not overwrite and os.path.exists(path):
         i += 1
-        l_ = l[:]
-        l_[index] += f" ({i})"
-        path = ".".join(l_)
-    
-    if file_data["is_text"]:  # 文本直接保存
+        renamed = parts[:]
+        renamed[index] += f" ({i})"
+        path = ".".join(renamed)
+
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    if file_data.get("is_text"):
         with open(path, "w", encoding="utf-8") as file:
-            file.write(file_data["path"])
+            file.write(str(file_data.get("path") or ""))
         print(f"{Path(path).name} 已保存。")
-    else:
-        response = requests.get(file_data["path"], stream=True, verify=False)
-        size = int(response.headers.get("content-length", 0))
-        print(f'正在下载：{file_data["path"]}')
-        print(f"文件大小：{size / 1024:.2f}KB")
-        progress = tqdm(total=size, unit="B", unit_scale=True)
-        with open(path, "wb") as file:
-            for data in response.iter_content(chunk_size=1024):
-                progress.update(len(data))
-                file.write(data)
-        progress.close()
+        return
 
-def handle_queue(queue, finished):
-    while not finished[0] or queue:
-        event.wait()
+    response = requests.get(file_data["path"], stream=True, timeout=60)
+    response.raise_for_status()
+    size = int(response.headers.get("content-length") or 0)
+    print(f'正在下载：{file_data["path"]}')
+    progress = tqdm(total=size, unit="B", unit_scale=True)
+    with open(path, "wb") as file:
+        for chunk in response.iter_content(chunk_size=1024):
+            progress.update(len(chunk))
+            file.write(chunk)
+    progress.close()
+
+
+def save_files(file_list: List[Dict[str, Any]], selected: List[int], batch: bool = True) -> None:
+    """批量保存到同一目录，或逐个询问保存路径。"""
+    from tkinter import filedialog
+
+    if batch:
+        target = filedialog.askdirectory(title="选择保存目录")
+        if not target:
+            return
+        for i in selected:
+            print()
+            download(file_list[i], os.path.join(target, file_list[i]["name"]))
+        return
+
+    queue: List[Any] = []
+    finished = [False]
+    lock = threading.Lock()
+    event = threading.Event()
+
+    def ask_names() -> None:
+        for i in selected:
+            chosen = filedialog.asksaveasfilename(initialfile=file_list[i]["name"])
+            if chosen:
+                with lock:
+                    queue.append((file_list[i], chosen))
+                event.set()
         with lock:
-            file, path = queue.pop(0)
-        if not queue:
-            event.clear()
-        print()
-        download(file, path, True)
+            finished[0] = True
 
-def ask_file_names(file_list, selected_files, queue, finished):
-    for i in selected_files:
-        path = filedialog.asksaveasfilename(initialfile=file_list[i]["name"])
-        if path:
+    def consume() -> None:
+        while not finished[0] or queue:
+            if not event.wait(0.2):
+                continue
             with lock:
-                queue.append((file_list[i], path))
-            event.set()
-    with lock:
-        finished[0] = True
+                if not queue:
+                    event.clear()
+                    continue
+                item, path = queue.pop(0)
+                if not queue:
+                    event.clear()
+            print()
+            download(item, path, True)
 
-def main():
-    global tlsysSessionId, uid, token
-    print("智学网文件下载器 2.0")
-    print("对于所有需回答“是”或“否”的问题，输入任意字符代表是，直接按回车键代表否。\n")
-    requests.packages.urllib3.disable_warnings()
-    
-    # 读取配置文件
-    successful = False
-    if os.path.exists("zhixue_config.json"):
+    t1 = threading.Thread(target=ask_names)
+    t2 = threading.Thread(target=consume)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+
+# --------------------------------------------------------------------------- #
+# 登录态
+# --------------------------------------------------------------------------- #
+def describe_login(cfg: Config) -> str:
+    token = cfg.token
+    if not token:
+        return "未登录（配置文件里没有 token）"
+    exp = jwt_expiry(token)
+    if exp is None:
+        return f"已配置 token（{len(token)} 位，无法解析有效期）"
+    left = exp - time.time()
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(exp))
+    if left <= 0:
+        return f"已过期（{when}）"
+    return f"有效（剩余约 {left / 3600:.0f} 小时，{when} 到期）"
+
+
+def build_client(cfg: Config) -> ZhixueClient:
+    return ZhixueClient(
+        cfg.token, cfg.uid, log=lambda msg: print(f"  · {msg}"),
+        session_id=str(cfg.get("tlsysSessionId") or ""),
+    )
+
+
+def ensure_client(cfg: Config, auto_chrome: bool = True) -> ZhixueClient:
+    """确保拿到可用登录态，拿不到就引导用户处理。"""
+    client = build_client(cfg)
+    if client.check_token():
+        return client
+
+    print(f"当前登录态：{describe_login(cfg)}")
+
+    if auto_chrome:
         try:
-            with open("zhixue_config.json", "r", encoding="utf-8") as config_file:
-                config = json.loads(config_file.read())
-            uid = config["uid"]
-            tlsysSessionId = config["tlsysSessionId"]
-            token = config["token"]
-            print("读取配置文件成功。")
-            headers[0].update({"Cookie": f"tlsysSessionId={tlsysSessionId}"})
-            # 检验 token
-            response = get(f"https://www.zhixue.com/container/app/checkToken?token={token}")
-            successful = response["errorCode"] == 0
-            if not successful:  # token 过期则尝试重新获取
-                successful = get_token()
-        except:
-            print("读取配置文件失败。")
-    
-    while not successful:
-        print("请输入 cookie：")
-        while not uid:
-            uid = input("ui = ")
-        tlsysSessionId = input("tlsysSessionId = ")
-        headers[0].update({"Cookie": f"tlsysSessionId={tlsysSessionId}"})
-        successful = get_token()
-    
-    with open("zhixue_config.json", "w", encoding="utf-8") as config_file:
-        config_file.write(json.dumps({"uid": uid, "tlsysSessionId": tlsysSessionId, "token": token}))
-    print("更新配置文件成功。")
-    
-    # 选择学科
-    response = post("https://mhw.zhixue.com/hw/answer/homework/subjects", {"base": {"appId": "APP"}, "params": {}})
-    subject_codes = {}
-    print()
-    for item in response["result"]:
-        subject_codes[item["code"]] = item["name"]
-        print(f'{item["code"]}: {item["name"]}')
-    print()
-    subjects = input("请输入学科代码，以空格分隔（不输入默认为全部）：").split()
-    subjects = [code for code in subjects if code in subject_codes]
-    if len(subjects) == 0:
-        subjects.append("-1")
-    
-    status = input("请输入要获取的作业状态（0 为未完成，1 为已完成，其他为全部）：")
+            from zx.chrome import cookies_from_running
+
+            print("尝试从已开启调试端口的 Chrome 读取登录态……")
+            token, uid = cookies_from_running(int(cfg.get("debug_port") or 9222))
+            if token and uid:
+                cfg["token"], cfg["uid"] = token, uid
+                cfg.save()
+                print("已从 Chrome 获取登录态并写入配置。")
+                return build_client(cfg)
+        except Exception as exc:  # noqa: BLE001
+            print(f"  未读到：{exc}")
+
+    print("\n可以这样修复：")
+    print("  1) python zhixue_downloader.py login     # 打开专用浏览器，登录后自动抓取")
+    print("  2) python zhixue_downloader.py --gui     # 图形界面里点「从 Chrome 自动获取」")
+    print("  3) 手动在 zhixue_config.json 里填 token")
+    raise AuthError("登录态无效", "请先执行 login 或更新配置里的 token")
+
+
+def cmd_login(cfg: Config, args: argparse.Namespace) -> int:
+    from zx.chrome import default_profile_dir, ensure_login
+
+    profile = Path(str(cfg.get("chrome_profile") or "")).expanduser() if cfg.get("chrome_profile") else default_profile_dir()
+    print(f"浏览器配置目录：{profile}")
+    print("先尝试复用已保存的登录态；若没有可用的，会打开浏览器让你登录（最多等 3 分钟）。")
+    token, uid = ensure_login(
+        profile,
+        int(cfg.get("debug_port") or 0) or None,
+        log=lambda msg: print(f"  {msg}"),
+        wait_seconds=int(getattr(args, "wait", 180) or 180),
+    )
+    cfg["token"], cfg["uid"] = token, uid
+    cfg.save()
+    print(f"登录态已保存：{describe_login(cfg)}")
+    return 0
+
+
+def cmd_status(cfg: Config, args: argparse.Namespace) -> int:
+    print(f"智学网下载器 {VERSION}")
+    print(f"配置文件：{cfg.path}")
+    print(f"UID：{cfg.uid or '未设置'}")
+    print(f"登录态：{describe_login(cfg)}")
+    print(f"导出目录：{cfg.output_dir}")
     try:
-        page_size = int(input("请输入单次请求的作业数量，默认为 20: "))
+        client = build_client(cfg)
+        ok = client.check_token()
+        print(f"校验：{'通过' if ok else '失败（token 无效或已过期）'}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"校验出错：{exc}")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# 作业（原版交互流程）
+# --------------------------------------------------------------------------- #
+def interactive_homework(cfg: Config, args: argparse.Namespace) -> int:
+    requests.packages.urllib3.disable_warnings()  # type: ignore[attr-defined]
+    print(f"智学网文件下载器 {VERSION}")
+    print("对于所有需回答「是」或「否」的问题，输入任意字符代表是，直接按回车键代表否。\n")
+
+    client = ensure_client(cfg)
+
+    subjects_raw = client.subjects() or []
+    subject_codes = {str(item.get("code")): str(item.get("name")) for item in subjects_raw}
+    print()
+    for code, name in subject_codes.items():
+        print(f"{code}: {name}")
+    print()
+    raw = input("请输入学科代码，以空格分隔（不输入默认为全部）：").split()
+    subjects = [code for code in raw if code in subject_codes] or ["-1"]
+
+    status = input("请输入要获取的作业状态（0 为未完成，1 为已完成，其他为全部）：").strip()
+    try:
+        page_size = int(input("请输入单次请求的作业数量，默认为 20: ") or 20)
         if page_size <= 0:
             raise ValueError
     except ValueError:
         page_size = 20
-    
-    # 获取作业列表
-    fetch_list = []
+
+    statuses = []
     if status != "1":
-        fetch_list += [{"subject": subject, "status": 0} for subject in subjects]
+        statuses.append(0)
     if status != "0":
-        fetch_list += [{"subject": subject, "status": 1} for subject in subjects]
-    os.system("cls")
-    
-    homework_list = []
-    timestamps = [int(time.time() * 1000)] * len(fetch_list)  # 上次获取的最后一个作业的开始时间
-    finished = [False] * len(fetch_list)
-    while not all(finished):
-        print("\x9B1F\x9B0J", end="")  # 清空当前行和上一行的所有内容
-        index = len(homework_list)
-        for i in tqdm(range(len(fetch_list)), unit=""):
-            if finished[i]:
-                continue
-            response = get("https://mhw.zhixue.com/homework_middle_service/stuapp/getStudentHomeWorkList"
-                           f'?completeStatus={fetch_list[i]["status"]}&createTime={timestamps[i]}&pageIndex=2'
-                           f'&pageSize={page_size}&subjectCode={fetch_list[i]["subject"]}&token={token}')
-            if response["code"] != 200:
-                raise RuntimeError("获取作业列表失败")
-            result_list = response["result"]["list"]
-            homework_list += result_list
-            if len(result_list) < page_size:
-                finished[i] = True
-            if result_list:
-                timestamps[i] = result_list[-1]["beginTime"]
-        
-        # 显示作业列表
-        print("\x9B1F\x9B0J", end="")
-        for i in range(index, len(homework_list)):
-            begin_time = format_time(homework_list[i]["beginTime"])
-            end_time = format_time(homework_list[i]["endTime"])
-            print(f'{i + 1}: [{subject_codes[homework_list[i]["subjectCode"]]}] '
-                  f'{homework_list[i]["hwTitle"]} \t{begin_time} - {end_time}')
-        print()
-        if not (all(finished) or input("是否继续获取？")):
-            break
-    
-    # 获取文件列表
-    selected_homework = parse_range(input("请输入要解析的作业编号，以空格分隔，连续的范围可用两数间加-表示："), len(homework_list))
+        statuses.append(1)
+
+    homework_list: List[Dict[str, Any]] = []
+    for code in subjects:
+        for st in statuses:
+            print(f"获取作业：{subject_codes.get(code, code)} / {'已完成' if st else '未完成'}")
+            for item in client.iter_homeworks(code, st, page_size):
+                homework_list.append(item)
+
+    if not homework_list:
+        print("没有获取到作业。")
+        return 1
+
+    print()
+    for i, hw in enumerate(homework_list, 1):
+        name = subject_codes.get(str(hw.get("subjectCode")), str(hw.get("subjectCode")))
+        print(
+            f'{i}: [{name}] {hw.get("hwTitle")} '
+            f'\t{format_time(hw.get("beginTime"))} - {format_time(hw.get("endTime"))}'
+        )
+    print()
+
+    selected_homework = parse_range(
+        input("请输入要解析的作业编号，以空格分隔，连续的范围可用两数间加-表示："), len(homework_list)
+    )
+    if not selected_homework:
+        print("没有选中任何作业。")
+        return 1
     include_text = bool(input("是否解析题目、提交的文本？"))
+
     print("解析作业中……")
-    file_list = []
+    file_list: List[Dict[str, Any]] = []
     for i in tqdm(selected_homework, unit=""):
-        file_list += analyze_homework(homework_list[i], include_text)
-    os.system("cls")
-    print("解析作业成功。")
-    
-    # 选择文件
+        try:
+            file_list += analyze_homework(client, homework_list[i], include_text)
+        except ZhixueError as exc:
+            print(f"  作业解析失败：{exc.message}")
+    print("解析作业成功。\n")
+
+    for i, item in enumerate(file_list, 1):
+        print(f'{i}: [{item.get("type")}] {item.get("name")}')
     print()
-    for i in range(len(file_list)):
-        print(f'{i + 1}: [{file_list[i]["type"]}] {file_list[i]["name"]}')
-    print()
-    selected_files = parse_range(input("请输入要下载的文件编号，以空格分隔，连续的范围可用两数间加-表示："), len(file_list))
-    batch = False
+    selected_files = parse_range(
+        input("请输入要下载的文件编号，以空格分隔，连续的范围可用两数间加-表示："), len(file_list)
+    )
+    if not selected_files:
+        print("没有选中任何文件。")
+        return 1
+
+    batch = True
     if len(selected_files) > 1:
         batch = bool(input("是否批量下载（全部下载至同一个文件夹）？"))
-    
-    if batch:
-        rename = bool(input("是否批量重命名为连续数字？"))
-        if rename:
-            try:
-                begin = int(input("请输入起始数字，默认为 1: "))
-                if begin < 0:
-                    raise ValueError
-            except ValueError:
-                begin = 1
-            zfill = bool(input("是否在高位补 0 以统一位数？"))
-            n = begin
-            max_len = len(str(n + len(selected_files) - 1))
-            for i in selected_files:
-                new_name = str(n).zfill(max_len) if zfill else str(n)
-                name = file_list[i]["name"]
-                if "." in name:
-                    new_name += "." + name.split(".")[-1]
-                file_list[i]["name"] = new_name
-                n += 1
-        
-        path = filedialog.askdirectory()
-        if path:
-            for i in selected_files:
-                print()
-                download(file_list[i], f'{path}/{file_list[i]["name"]}')
-    
-    else:
-        # 使用双线程分别询问保存路径和下载文件
-        queue = []
-        finished = [False]
-        thread_1 = threading.Thread(target=ask_file_names, args=(file_list, selected_files, queue, finished))
-        thread_2 = threading.Thread(target=handle_queue, args=(queue, finished))
-        thread_1.start()
-        thread_2.start()
-        thread_1.join()
-        thread_2.join()
+
+    if batch and len(selected_files) > 1 and bool(input("是否批量重命名为连续数字？")):
+        try:
+            begin = int(input("请输入起始数字，默认为 1: ") or 1)
+            if begin < 0:
+                raise ValueError
+        except ValueError:
+            begin = 1
+        zfill = bool(input("是否在高位补 0 以统一位数？"))
+        width = len(str(begin + len(selected_files) - 1))
+        n = begin
+        for i in selected_files:
+            new_name = str(n).zfill(width) if zfill else str(n)
+            name = file_list[i]["name"]
+            if "." in name:
+                new_name += "." + name.split(".")[-1]
+            file_list[i]["name"] = new_name
+            n += 1
+
+    save_files(file_list, selected_files, batch)
+    print("全部完成。")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# 考试 / 试卷库 / 错题本
+# --------------------------------------------------------------------------- #
+def load_exams(cfg: Config, client: ZhixueClient, years: int = 3) -> List[Dict[str, Any]]:
+    """取最近 N 个学年的考试，按时间倒序。"""
+    try:
+        all_years = client.academic_years()
+    except ZhixueError:
+        all_years = []
+    chosen = all_years[:years] if years > 0 else []
+    exams = client.exams(chosen)
+    exams.sort(key=lambda e: int(e.get("examCreateDateTime") or 0), reverse=True)
+    return exams
+
+
+def pick_exam(exams: List[Dict[str, Any]], args: argparse.Namespace) -> Optional[Dict[str, Any]]:
+    if not exams:
+        return None
+    if getattr(args, "id", None):
+        wanted = str(args.id).strip().lower()
+        for exam in exams:
+            if str(exam.get("examId")).lower() == wanted:
+                return exam
+        # 允许用 exams 列表里显示的 8 位前缀
+        matches = [
+            exam for exam in exams
+            if str(exam.get("examId") or "").lower().startswith(wanted)
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            print(f"ID 前缀 {args.id} 匹配到 {len(matches)} 场考试，请写得更长一些。")
+        return None
+    if getattr(args, "index", None):
+        try:
+            idx = int(args.index)
+        except ValueError:
+            return None
+        if 1 <= idx <= len(exams):
+            return exams[idx - 1]
+        return None
+    if getattr(args, "keyword", None):
+        for exam in exams:
+            if args.keyword in str(exam.get("examName") or ""):
+                return exam
+        return None
+    return exams[0]
+
+
+def export_options(cfg: Config, args: argparse.Namespace) -> ExportOptions:
+    formats = tuple(f for f in (getattr(args, "formats", None) or cfg.formats))
+    return ExportOptions(
+        formats=formats,
+        images=not getattr(args, "no_images", False),
+        sheets=not getattr(args, "no_sheets", False),
+        errorbooks=not getattr(args, "no_errors", False),
+        threads=int(getattr(args, "threads", None) or cfg.get("image_threads") or 6),
+    )
+
+
+def resolve_root(cfg: Config, args: argparse.Namespace) -> Path:
+    raw = getattr(args, "root", None)
+    return Path(raw).expanduser() if raw else cfg.output_dir
+
+
+def print_exams(exams: List[Dict[str, Any]]) -> None:
+    for i, exam in enumerate(exams, 1):
+        score = exam.get("score")
+        std = exam.get("standardTotalScore")
+        score_text = ""
+        if score not in (None, "", 0, 0.0) or std not in (None, "", 0, 0.0):
+            score_text = f"  {score}/{std}"
+        print(
+            f'{i:3d}. {format_time(exam.get("examCreateDateTime"))}  '
+            f'{exam.get("examName")}  [{exam.get("examType")}]'
+            f'{score_text}  {str(exam.get("examId"))[:8]}'
+        )
+
+
+def cmd_exams(cfg: Config, args: argparse.Namespace) -> int:
+    client = ensure_client(cfg)
+    exams = load_exams(cfg, client, int(getattr(args, "years", 3) or 3))
+    print_exams(exams)
+    print(f"\n共 {len(exams)} 场考试。")
+    return 0
+
+
+def cmd_export_exam(cfg: Config, args: argparse.Namespace) -> int:
+    client = ensure_client(cfg)
+    exams = load_exams(cfg, client, int(getattr(args, "years", 3) or 3))
+    exam = pick_exam(exams, args)
+    if not exam:
+        print("没有找到指定考试，可先用 exams 命令查看列表。")
+        return 1
+    root = resolve_root(cfg, args)
+    root.mkdir(parents=True, exist_ok=True)
+    log = lambda msg: print(msg, flush=True)  # noqa: E731
+    result = export_exam(client, exam, root, export_options(cfg, args), log)
+    print(f"\n完成：{result.summary}")
+    print(f"目录：{result.root}")
+    if result.failed_images:
+        print(f"有 {len(result.failed_images)} 张图片下载失败（详见 json 的 failedImages）。")
+    return 0
+
+
+def iter_papers(
+    cfg: Config,
+    client: ZhixueClient,
+    args: argparse.Namespace,
+    need_errorbook: bool = False,
+):
+    """遍历 (exam, paper)，可按关键词过滤，并按需只保留有错题本的卷。"""
+    keyword = str(getattr(args, "keyword", None) or "")
+    limit = int(getattr(args, "limit", None) or 0)
+    exams = load_exams(cfg, client, int(getattr(args, "years", 3) or 3))
+    count = 0
+    for exam in exams:
+        try:
+            papers = client.papers(str(exam.get("examId")))
+        except ZhixueError as exc:
+            print(f"跳过《{exam.get('examName')}》：{exc.message}")
+            continue
+        for paper in papers:
+            name = f'{paper.get("subjectName") or ""} {paper.get("paperName") or ""}'
+            if keyword and keyword not in name and keyword not in str(exam.get("examName") or ""):
+                continue
+            if need_errorbook:
+                try:
+                    topics = client.error_book(str(exam.get("examId")), str(paper.get("paperId")))
+                except ZhixueError:
+                    continue
+                if not topics:
+                    continue
+            yield exam, paper
+            count += 1
+            if limit and count >= limit:
+                return
+
+
+def cmd_export_papers(cfg: Config, args: argparse.Namespace) -> int:
+    client = ensure_client(cfg)
+    root = resolve_root(cfg, args)
+    root.mkdir(parents=True, exist_ok=True)
+    options = export_options(cfg, args)
+    total, images = 0, 0
+    for exam, paper in iter_papers(cfg, client, args):
+        subject = str(paper.get("subjectName") or "")
+        name = str(paper.get("paperName") or "")
+        print(f'\n>>> {exam.get("examName")} / {subject} {name}')
+        try:
+            result = export_single_paper(client, exam, paper, root, options, lambda m: print(m, flush=True))
+        except ZhixueError as exc:
+            print(f"  失败：{exc.message}")
+            continue
+        total += 1
+        images += result.images
+    print(f"\n共导出 {total} 份试卷，{images} 张图片 → {root}")
+    return 0
+
+
+def cmd_export_errors(cfg: Config, args: argparse.Namespace) -> int:
+    client = ensure_client(cfg)
+    root = resolve_root(cfg, args)
+    root.mkdir(parents=True, exist_ok=True)
+    options = export_options(cfg, args)
+    options.sheets = False  # 只要错题本
+    total, topics, images = 0, 0, 0
+    for exam, paper in iter_papers(cfg, client, args, need_errorbook=True):
+        subject = str(paper.get("subjectName") or "")
+        name = str(paper.get("paperName") or "")
+        print(f'\n>>> {exam.get("examName")} / {subject} {name}')
+        try:
+            result = export_single_paper(client, exam, paper, root, options, lambda m: print(m, flush=True))
+        except ZhixueError as exc:
+            print(f"  失败：{exc.message}")
+            continue
+        total += 1
+        topics += result.topics
+        images += result.images
+    print(f"\n共导出 {total} 份错题本，{topics} 道错题，{images} 张图片 → {root}")
+    return 0
+
+
+def cmd_gui(cfg: Config, args: argparse.Namespace) -> int:
+    from zx.gui import main as gui_main
+
+    gui_main(cfg)
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# 入口
+# --------------------------------------------------------------------------- #
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="zhixue_downloader",
+        description="智学网下载器：作业文件 / 考试试卷 / 试卷库 / 错题本",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    parser.add_argument("--config", help="配置文件路径（默认 ./zhixue_config.json）")
+    parser.add_argument("--gui", action="store_true", help="打开图形界面")
+    parser.add_argument("-v", "--version", action="version", version=f"智学网下载器 {VERSION}")
+
+    sub = parser.add_subparsers(dest="command")
+
+    def add_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--years", type=int, default=3, help="扫描最近几个学年（默认 3，0 表示全部）")
+        p.add_argument("--root", help="导出目录（默认取配置里的 output_dir）")
+        p.add_argument("--formats", nargs="+", choices=["json", "md"], help="导出格式（默认 json md）")
+        p.add_argument("--no-images", action="store_true", help="不下载图片，只保留原始链接")
+        p.add_argument("--no-sheets", action="store_true", help="不下载答题卡原卷")
+        p.add_argument("--no-errors", action="store_true", help="不下载错题本")
+        p.add_argument("--threads", type=int, help="图片并发数（默认 6）")
+
+    p_login = sub.add_parser("login", help="从本机 Chrome 自动获取登录态")
+    p_login.add_argument("--wait", type=int, default=180, help="等待登录的秒数（默认 180）")
+    sub.add_parser("status", help="查看登录态与配置")
+
+    add_common(sub.add_parser("exams", help="列出可下载的考试"))
+
+    p_exam = sub.add_parser("export-exam", help="导出整场考试（含各科试卷与错题本）")
+    add_common(p_exam)
+    p_exam.add_argument("--id", help="按 examId 精确指定")
+    p_exam.add_argument("--index", help="按 exams 列表里的序号（从 1 开始）")
+    p_exam.add_argument("--keyword", help="按考试名称关键词匹配")
+
+    p_papers = sub.add_parser("export-papers", help="批量导出试卷库里的试卷")
+    add_common(p_papers)
+    p_papers.add_argument("--keyword", help="只导出名称含该关键词的考试/试卷")
+    p_papers.add_argument("--limit", type=int, help="最多导出多少份")
+
+    p_errors = sub.add_parser("export-errors", help="批量导出错题本（只含有错题的卷）")
+    add_common(p_errors)
+    p_errors.add_argument("--keyword", help="只导出名称含该关键词的考试/试卷")
+    p_errors.add_argument("--limit", type=int, help="最多导出多少份")
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    setup_console()
+    args = build_parser().parse_args(argv)
+    cfg = Config.load(getattr(args, "config", None))
+
+    if getattr(args, "gui", False):
+        return cmd_gui(cfg, args)
+
+    command = getattr(args, "command", None)
+    handlers = {
+        "login": cmd_login,
+        "status": cmd_status,
+        "exams": cmd_exams,
+        "export-exam": cmd_export_exam,
+        "export-papers": cmd_export_papers,
+        "export-errors": cmd_export_errors,
+    }
+    if command in handlers:
+        return handlers[command](cfg, args)
+    return interactive_homework(cfg, args)
+
 
 if __name__ == "__main__":
     while True:
         try:
-            main()
-        except:
-            traceback.print_exc()  # 打印错误信息
+            code = main()
+        except AuthError as exc:
+            print(f"\n登录态问题：{exc.message}")
+            code = 2
+        except ZhixueError as exc:
+            print(f"\n接口出错：{exc.message}（code={exc.code}）")
+            code = 3
+        except KeyboardInterrupt:
+            print("\n已中断。")
+            code = 130
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            code = 1
+        if not sys.stdin.isatty() or len(sys.argv) > 1:
+            sys.exit(code)
         if input("\n是否重启程序？"):
             os.system("cls")
         else:
-            break
+            sys.exit(code)

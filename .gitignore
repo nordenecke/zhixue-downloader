@@ -1,0 +1,14 @@
+# 登录凭据：绝对不要提交
+zhixue_config.json
+
+# 本地导出 / 截图 / 缓存
+out/
+output/
+智学网导出/
+*.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/

@@ -1,0 +1,1297 @@
+"""智学网下载器 · 图形界面（tkinter）。
+
+三个标签页对应三类批量任务：
+
+* **考试列表**：按学年列出考试，勾选后整卷导出（成绩表 + 每科试卷 + 原卷 + 错题本）。
+* **试卷库**：把所有考试的试卷摊平成一张表，挑哪份下哪份（原卷扫描 + 题目）。
+* **错题本**：只导出错题（题干/我的答案/正确答案/解析 + 图片）。
+
+顶部负责登录态：优先「从 Chrome 自动获取」，也可以手填 token。
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import queue
+import re
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from . import chrome as chrome_mod
+from .api import AuthError, ZhixueClient, ZhixueError, jwt_expiry
+from .config import Config
+from .export import (
+    ExportOptions,
+    ExportResult,
+    export_exam,
+    export_single_paper,
+    ms_to_text,
+    num,
+    safe_name,
+    subject_of,
+)
+
+APP_TITLE = "智学网下载器"
+FONT = ("Microsoft YaHei UI", 9)
+CACHE_TTL = 6 * 3600
+ALL_SUBJECTS = "全部科目"
+# 下拉框里的科目顺序（不在表里的排后面）
+SUBJECT_ORDER = [
+    "语文", "数学", "英语", "物理", "化学", "生物",
+    "政治", "历史", "地理", "道德与法治", "历史与社会",
+    "科学", "技术", "信息", "音乐", "美术", "体育",
+]
+DPI_SCALE = 1.0
+ALL_VALUE = "全部"
+# 试卷库筛选用的考试类型中文名
+EXAM_TYPE_LABELS = {
+    "weeklyExam": "周测",
+    "monthlyExam": "月考",
+    "midExam": "期中",
+    "midtermExam": "期中",
+    "terminalExam": "期末",
+    "unifiedExam": "统考",
+    "jointExam": "联考",
+    "finalExam": "期末",
+    "schoolExam": "校考",
+    "exercise": "练习",
+    "practice": "练习",
+    "exam": "考试",
+    "other": "其他",
+}
+# 学籍号前两位＝省级区划代码，用来显示「地区」
+PROVINCE_NAMES = {
+    "11": "北京", "12": "天津", "13": "河北", "14": "山西", "15": "内蒙古",
+    "21": "辽宁", "22": "吉林", "23": "黑龙江",
+    "31": "上海", "32": "江苏", "33": "浙江", "34": "安徽", "35": "福建",
+    "36": "江西", "37": "山东",
+    "41": "河南", "42": "湖北", "43": "湖南", "44": "广东", "45": "广西",
+    "46": "海南",
+    "50": "重庆", "51": "四川", "52": "贵州", "53": "云南", "54": "西藏",
+    "61": "陕西", "62": "甘肃", "63": "青海", "64": "宁夏", "65": "新疆",
+}
+
+
+GRADE_PATTERN = re.compile(r"((?:高|初)[一二三]|小学[一二三四五六])")
+
+
+def grade_from_exam_name(name: str) -> str:
+    """接不到学校画像时，从「2027届高三年级…」这类考试名里兜底取年级。"""
+    found = GRADE_PATTERN.search(name or "")
+    if not found:
+        return "未知年级"
+    text = found.group(1)
+    if text.startswith("小学"):
+        return f"{text}年级"
+    return f"{text}年级"
+
+
+def exam_type_label(exam: Dict[str, Any]) -> str:
+    raw = str(exam.get("examType") or "").strip()
+    if not raw:
+        return "未标注"
+    return EXAM_TYPE_LABELS.get(raw, raw)
+
+
+def exam_year_label(exam: Dict[str, Any]) -> str:
+    try:
+        return str(datetime.fromtimestamp(int(exam.get("examCreateDateTime") or 0) / 1000).year)
+    except (ValueError, OSError, TypeError):
+        return "未知"
+
+
+def region_label(school_code: str) -> str:
+    code = "".join(ch for ch in (school_code or "") if ch.isdigit())
+    if len(code) >= 2 and code[:2] in PROVINCE_NAMES:
+        return PROVINCE_NAMES[code[:2]]
+    return "未知地区"
+
+
+def _work_area() -> Optional[Tuple[int, int, int, int]]:
+    """Windows 桌面可用区域 (left, top, right, bottom)，不含任务栏。"""
+    if sys.platform != "win32":
+        return None
+
+    class _Rect(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                    ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+    rect = _Rect()
+    try:
+        # SPI_GETWORKAREA = 48
+        if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):
+            return rect.left, rect.top, rect.right, rect.bottom
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def enable_dpi_awareness() -> float:
+    """让窗口按物理像素渲染，并返回 DPI 缩放比（96 DPI = 1.0）。
+
+    进程若声明为 DPI 不感知，在 125%/150%/200% 缩放的屏幕上 Windows 会把整窗
+    位图拉伸，汉字笔画就会发虚——这就是「界面文字模糊」的根因。
+    必须在创建任何 Tk 窗口之前调用，且只生效一次。
+    """
+    global DPI_SCALE
+    if sys.platform != "win32":
+        return DPI_SCALE
+    try:
+        # 2 = PROCESS_PER_MONITOR_DPI_AWARE（Win8.1+）
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:  # noqa: BLE001
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:  # noqa: BLE001
+            return DPI_SCALE
+    try:
+        hdc = ctypes.windll.user32.GetDC(0)
+        dpi = ctypes.windll.gdi32.GetDeviceCaps(hdc, 88)  # LOGPIXELSX
+        ctypes.windll.user32.ReleaseDC(0, hdc)
+        if dpi and dpi > 0:
+            DPI_SCALE = max(1.0, dpi / 96.0)
+    except Exception:  # noqa: BLE001
+        pass
+    return DPI_SCALE
+
+
+# ---------------------------------------------------------------- 复选表格
+class CheckTree(ttk.Frame):
+    """带勾选列的表格。列 = [(key, 标题, 宽度, 对齐)]。"""
+
+    def __init__(self, master, columns: List[Tuple[str, str, int, str]], scale: float = 1.0):
+        super().__init__(master)
+        self.columns = columns
+        self.scale = scale
+        keys = [c[0] for c in columns]
+        self.tree = ttk.Treeview(self, columns=keys, show="headings", selectmode="extended")
+        for key, heading, width, anchor in columns:
+            self.tree.heading(key, text=heading)
+            self.tree.column(
+                key,
+                width=int(width * scale),
+                minwidth=int(32 * scale),
+                anchor=anchor,
+                stretch=key in ("name", "paper", "exam"),
+            )
+        scroll = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.rowconfigure(0, weight=1)
+        self.columnconfigure(0, weight=1)
+        self._values: Dict[str, Dict[str, Any]] = {}
+        self._payload: Dict[str, Any] = {}
+        self.tree.bind("<Button-1>", self._on_click, add="+")
+        self.on_change: Optional[Callable[[], None]] = None
+
+    # -- 数据 ---------------------------------------------------------------
+    def add(self, iid: str, values: Dict[str, Any], payload: Any = None, checked: bool = False) -> None:
+        row = dict(values)
+        row["sel"] = "☑" if checked else "☐"
+        self._values[iid] = row
+        self._payload[iid] = payload
+        self.tree.insert("", "end", iid=iid, values=[row.get(c[0], "") for c in self.columns])
+
+    def update_row(self, iid: str, **values: Any) -> None:
+        if iid not in self._values:
+            return
+        self._values[iid].update(values)
+        self.tree.item(iid, values=[self._values[iid].get(c[0], "") for c in self.columns])
+
+    def clear(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+        self._values.clear()
+        self._payload.clear()
+
+    def payload(self, iid: str) -> Any:
+        return self._payload.get(iid)
+
+    def checked(self) -> List[str]:
+        return [i for i, v in self._values.items() if v.get("sel") == "☑"]
+
+    def all_iids(self) -> List[str]:
+        return list(self._values.keys())
+
+    def visible_iids(self) -> List[str]:
+        """当前真正显示在表格里的行（被筛选隐藏的不算）。"""
+        return list(self.tree.get_children(""))
+
+    def set_all(self, flag: bool, visible_only: bool = False) -> None:
+        targets = self.visible_iids() if visible_only else self.all_iids()
+        for iid in targets:
+            self.set_checked(iid, flag)
+
+    def invert(self, visible_only: bool = False) -> None:
+        targets = self.visible_iids() if visible_only else self.all_iids()
+        for iid in targets:
+            self.set_checked(iid, self._values[iid].get("sel") != "☑")
+
+    def checked_count(self) -> int:
+        return sum(1 for v in self._values.values() if v.get("sel") == "☑")
+
+    def set_checked(self, iid: str, flag: bool) -> None:
+        self.update_row(iid, sel="☑" if flag else "☐")
+        if self.on_change is not None:
+            self.on_change()
+
+    # -- 事件 ---------------------------------------------------------------
+    def _on_click(self, event) -> Optional[str]:
+        if self.tree.identify_region(event.x, event.y) != "cell":
+            return None
+        if self.tree.identify_column(event.x) != "#1":
+            return None
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return None
+        self.set_checked(iid, self._values[iid].get("sel") != "☑")
+        return "break"
+
+
+# ---------------------------------------------------------------- 主窗口
+class App(tk.Tk):
+    def __init__(self, config: Optional[Config] = None):
+        super().__init__()
+        self.config_data = config or Config.load()
+        self.client: Optional[ZhixueClient] = None
+        self.exams: List[Dict[str, Any]] = []
+        self.paper_rows: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+        self.error_state: Dict[str, Optional[int]] = {}
+        self.profile: Dict[str, Any] = {}
+        self._after_fill_exams: Optional[Callable[[], None]] = None
+        self._queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
+        self._busy = False
+        self._cancel = threading.Event()
+        self._stop = False
+        self._login_proc = None
+
+        self.scale = enable_dpi_awareness()
+        self.title(APP_TITLE)
+        # 字体用「点」为单位，会随 tk scaling 自动放大；窗口和行高是像素，得自己乘
+        try:
+            self.tk.call("tk", "scaling", 96.0 * self.scale / 72.0)
+        except tk.TclError:
+            pass
+        self._fit_window()
+        self.minsize(int(940 * self.scale), int(600 * self.scale))
+        self.option_add("*Font", FONT)
+        style = ttk.Style(self)
+        try:
+            style.theme_use("vista")
+        except tk.TclError:
+            pass
+        style.configure("Treeview", rowheight=int(24 * self.scale))
+        style.configure("Head.TLabel", font=("Microsoft YaHei UI", 11, "bold"))
+        style.configure("Hint.TLabel", foreground="#666")
+
+        self.cache_file = Path.home() / ".zhixue-downloader" / "papers_cache.json"
+        self._build_header()
+        self._build_notebook()
+        self._build_status()
+        self.after(120, self._drain_queue)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.refresh_login_state()
+
+    def _fit_window(self) -> None:
+        """按屏幕可用区域决定窗口大小并居中，避免 200% 缩放下窗口撑出屏幕。"""
+        width = int(1180 * self.scale)
+        height = int(760 * self.scale)
+        area = _work_area()
+        if not area:
+            self.geometry(f"{width}x{height}")
+            return
+        left, top, right, bottom = area
+        avail_w, avail_h = max(1, right - left), max(1, bottom - top)
+        width = min(width, int(avail_w * 0.94))
+        height = min(height, int(avail_h * 0.94))
+        x = left + max(0, (avail_w - width) // 2)
+        y = top + max(0, (avail_h - height) // 2)
+        self.geometry(f"{width}x{height}+{x}+{y}")
+
+    # ------------------------------------------------------------- 界面搭建
+    def _build_header(self) -> None:
+        frame = ttk.Frame(self, padding=(10, 8, 10, 4))
+        frame.pack(fill="x")
+        self.login_label = ttk.Label(frame, text="登录态：未获取", style="Head.TLabel")
+        self.login_label.pack(side="left")
+        self.uid_label = ttk.Label(frame, text="", style="Hint.TLabel")
+        self.uid_label.pack(side="left", padx=(10, 0))
+
+        box = ttk.Frame(frame)
+        box.pack(side="right")
+        self.btn_login = ttk.Button(box, text="从 Chrome 自动获取", command=self.on_auto_login)
+        self.btn_login.pack(side="left", padx=4)
+        self.btn_paste = ttk.Button(box, text="手动填 Token", command=self.on_paste_token)
+        self.btn_paste.pack(side="left", padx=4)
+        self.btn_check = ttk.Button(box, text="校验", command=self.on_check_token)
+        self.btn_check.pack(side="left", padx=4)
+
+    def _build_notebook(self) -> None:
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True, padx=10, pady=4)
+        self._build_exam_tab()
+        self._build_paper_tab()
+        self._build_error_tab()
+        self._build_settings_tab()
+
+    def _build_exam_tab(self) -> None:
+        tab = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(tab, text="  考试列表  ")
+
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x", pady=(0, 6))
+        ttk.Label(bar, text="学年范围：").pack(side="left")
+        self.year_var = tk.StringVar(value="最近 3 学年")
+        self.year_box = ttk.Combobox(
+            bar,
+            textvariable=self.year_var,
+            state="readonly",
+            width=12,
+            values=["最近 1 学年", "最近 2 学年", "最近 3 学年", "全部学年"],
+        )
+        self.year_box.pack(side="left")
+        self.year_box.bind("<<ComboboxSelected>>", lambda _e: None)
+        self.btn_load_exams = ttk.Button(bar, text="加载考试", command=self.on_load_exams)
+        self.btn_load_exams.pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="全选", command=lambda: self.exam_tree.set_all(True)).pack(
+            side="left", padx=(8, 0)
+        )
+        ttk.Button(bar, text="反选", command=self.exam_tree_invert).pack(side="left", padx=2)
+        ttk.Button(bar, text="导出选中", command=self.on_export_exams).pack(side="left", padx=2)
+        self.exam_count = ttk.Label(bar, text="", style="Hint.TLabel")
+        self.exam_count.pack(side="right")
+
+        self.exam_tree = CheckTree(
+            tab,
+            [
+                ("sel", "", 36, "center"),
+                ("date", "考试时间", 140, "w"),
+                ("name", "考试名称", 520, "w"),
+                ("type", "类型", 120, "w"),
+                ("score", "得分", 90, "center"),
+            ],
+            scale=self.scale,
+        )
+        self.exam_tree.pack(fill="both", expand=True)
+
+    def exam_tree_invert(self) -> None:
+        self.exam_tree.invert()
+
+    def _filter_box(
+        self, parent: Any, label: str, variable: tk.StringVar, width: int
+    ) -> ttk.Combobox:
+        ttk.Label(parent, text=f"{label}：").pack(side="left", padx=(10, 2))
+        box = ttk.Combobox(
+            parent, textvariable=variable, state="readonly", width=width, values=[ALL_VALUE]
+        )
+        box.pack(side="left")
+        box.bind("<<ComboboxSelected>>", lambda _e: self.apply_paper_filter())
+        return box
+
+    def _build_paper_tab(self) -> None:
+        tab = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(tab, text="  试卷库  ")
+
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x", pady=(0, 6))
+
+        row1 = ttk.Frame(bar)
+        row1.pack(fill="x")
+        row2 = ttk.Frame(bar)
+        row2.pack(fill="x", pady=(4, 0))
+
+        self.btn_load_papers = ttk.Button(row1, text="加载全部试卷", command=self.on_load_papers)
+        self.btn_load_papers.pack(side="left")
+        self.btn_load_all_years = ttk.Button(
+            row1, text="全部学年加载", command=self.on_load_all_years
+        )
+        self.btn_load_all_years.pack(side="left", padx=(4, 0))
+
+        self.paper_year = tk.StringVar(value=ALL_VALUE)
+        self.paper_year_box = self._filter_box(row1, "年份", self.paper_year, 7)
+        self.paper_grade = tk.StringVar(value=ALL_VALUE)
+        self.paper_grade_box = self._filter_box(row1, "年级", self.paper_grade, 7)
+        self.paper_region = tk.StringVar(value=ALL_VALUE)
+        self.paper_region_box = self._filter_box(row1, "地区", self.paper_region, 7)
+        self.paper_subject = tk.StringVar(value=ALL_SUBJECTS)
+        self.paper_subject_box = self._filter_box(row1, "学科", self.paper_subject, 7)
+        self.paper_type = tk.StringVar(value=ALL_VALUE)
+        self.paper_type_box = self._filter_box(row1, "类型", self.paper_type, 7)
+        self.paper_school = tk.StringVar(value=ALL_VALUE)
+        self.paper_school_box = self._filter_box(row2, "学校", self.paper_school, 14)
+        self.paper_count = ttk.Label(row1, text="", style="Hint.TLabel")
+        self.paper_count.pack(side="right")
+
+        self.paper_filter = tk.StringVar()
+        ttk.Label(row2, text="关键词").pack(side="left", padx=(0, 2))
+        entry = ttk.Entry(row2, textvariable=self.paper_filter, width=16)
+        entry.pack(side="left")
+        entry.bind("<KeyRelease>", lambda _e: self.apply_paper_filter())
+        ttk.Button(
+            row2, text="全选(当前筛选)", command=lambda: self.paper_tree.set_all(True, True)
+        ).pack(side="left", padx=6)
+        ttk.Button(row2, text="清空选择", command=lambda: self.paper_tree.set_all(False)).pack(side="left")
+        ttk.Button(row2, text="导出选中试卷", command=self.on_export_papers).pack(side="left", padx=6)
+        ttk.Label(
+            row2, text="数据源：我的考试（可搭配 Chrome 登录态刷新）", style="Hint.TLabel"
+        ).pack(side="right")
+
+        self.paper_tree = CheckTree(
+            tab,
+            [
+                ("sel", "", 36, "center"),
+                ("date", "考试时间", 130, "w"),
+                ("subject", "科目", 70, "center"),
+                ("grade", "年级", 90, "center"),
+                ("paper", "试卷", 340, "w"),
+                ("score", "得分", 90, "center"),
+                ("exam", "考试", 280, "w"),
+            ],
+            scale=self.scale,
+        )
+        self.paper_tree.on_change = self.refresh_counts
+        self.paper_tree.pack(fill="both", expand=True)
+
+    def _build_error_tab(self) -> None:
+        tab = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(tab, text="  错题本  ")
+
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x", pady=(0, 6))
+        self.btn_scan = ttk.Button(bar, text="扫描哪些卷有错题", command=self.on_scan_errorbooks)
+        self.btn_scan.pack(side="left")
+        ttk.Label(bar, text="科目：").pack(side="left", padx=(12, 2))
+        self.error_subject = tk.StringVar(value=ALL_SUBJECTS)
+        self.error_subject_box = ttk.Combobox(
+            bar,
+            textvariable=self.error_subject,
+            state="readonly",
+            width=10,
+            values=[ALL_SUBJECTS],
+        )
+        self.error_subject_box.pack(side="left")
+        self.error_subject_box.bind("<<ComboboxSelected>>", lambda _e: self.apply_error_filter())
+        ttk.Label(bar, text="（先加载试卷库，再扫描；扫描过的会记住结果）", style="Hint.TLabel").pack(
+            side="left", padx=8
+        )
+        ttk.Button(bar, text="全选有错题", command=self.select_with_topics).pack(side="left", padx=6)
+        ttk.Button(bar, text="导出选中错题本", command=self.on_export_errorbooks).pack(side="left")
+        self.error_count = ttk.Label(bar, text="", style="Hint.TLabel")
+        self.error_count.pack(side="right")
+
+        self.error_tree = CheckTree(
+            tab,
+            [
+                ("sel", "", 36, "center"),
+                ("date", "考试时间", 130, "w"),
+                ("subject", "科目", 70, "center"),
+                ("paper", "试卷", 430, "w"),
+                ("topics", "错题数", 80, "center"),
+                ("exam", "考试", 300, "w"),
+            ],
+            scale=self.scale,
+        )
+        self.error_tree.on_change = self.refresh_counts
+        self.error_tree.pack(fill="both", expand=True)
+
+    def _build_settings_tab(self) -> None:
+        tab = ttk.Frame(self.notebook, padding=16)
+        self.notebook.add(tab, text="  设置  ")
+
+        form = ttk.Frame(tab)
+        form.pack(fill="x", anchor="n")
+        form.columnconfigure(1, weight=1)
+
+        row = 0
+
+        def add_row(label: str, widget) -> None:
+            nonlocal row
+            ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", pady=6)
+            widget.grid(row=row, column=1, sticky="ew", pady=6)
+            row += 1
+
+        self.dir_var = tk.StringVar(value=str(self.config_data.output_dir))
+        dir_frame = ttk.Frame(form)
+        ttk.Entry(dir_frame, textvariable=self.dir_var).pack(side="left", fill="x", expand=True)
+        ttk.Button(dir_frame, text="浏览…", command=self.choose_output_dir).pack(side="left", padx=6)
+        add_row("导出目录", dir_frame)
+
+        self.json_var = tk.BooleanVar(value="json" in self.config_data.formats)
+        self.md_var = tk.BooleanVar(value="md" in self.config_data.formats)
+        self.images_var = tk.BooleanVar(value=bool(self.config_data["download_images"]))
+        self.sheets_var = tk.BooleanVar(value=True)
+        self.errorbooks_var = tk.BooleanVar(value=True)
+
+        fmt = ttk.Frame(form)
+        ttk.Checkbutton(fmt, text="JSON", variable=self.json_var).pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(fmt, text="Markdown", variable=self.md_var).pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(fmt, text="下载图片", variable=self.images_var).pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(fmt, text="包含原卷", variable=self.sheets_var).pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(fmt, text="包含错题本", variable=self.errorbooks_var).pack(side="left")
+        add_row("导出内容", fmt)
+
+        self.threads_var = tk.IntVar(value=int(self.config_data.get("image_threads") or 6))
+        threads = ttk.Frame(form)
+        ttk.Spinbox(threads, from_=1, to=16, width=6, textvariable=self.threads_var).pack(side="left")
+        ttk.Label(threads, text="  张图片并发（默认 6）", style="Hint.TLabel").pack(side="left")
+        add_row("图片并发", threads)
+
+        self.profile_var = tk.StringVar(
+            value=str(self.config_data.get("chrome_profile") or chrome_mod.default_profile_dir())
+        )
+        profile = ttk.Frame(form)
+        ttk.Entry(profile, textvariable=self.profile_var).pack(side="left", fill="x", expand=True)
+        ttk.Button(profile, text="浏览…", command=self.choose_profile_dir).pack(side="left", padx=6)
+        add_row("Chrome 配置目录", profile)
+        ttk.Label(
+            form,
+            text="自动获取登录态会用一个独立的 Chrome 窗口（不影响你平时的 Chrome）。\n"
+            "第一次需要在这个窗口里登录智学网，登录态会保存在上面的目录，之后一键即可。",
+            style="Hint.TLabel",
+            justify="left",
+        ).grid(row=row, column=1, sticky="w", pady=(0, 8))
+        row += 1
+
+        btns = ttk.Frame(form)
+        btns.grid(row=row, column=1, sticky="w", pady=10)
+        ttk.Button(btns, text="保存设置", command=self.save_settings).pack(side="left", padx=(0, 10))
+        ttk.Button(btns, text="打开导出目录", command=self.open_output_dir).pack(side="left")
+
+    def _build_status(self) -> None:
+        frame = ttk.Frame(self, padding=(10, 4, 10, 8))
+        frame.pack(fill="x")
+        self.progress = ttk.Progressbar(frame, mode="determinate")
+        self.progress.pack(fill="x")
+        line = ttk.Frame(frame)
+        line.pack(fill="x", pady=(4, 0))
+        self.status_label = ttk.Label(line, text="就绪", style="Hint.TLabel")
+        self.status_label.pack(side="left")
+        self.btn_open = ttk.Button(line, text="打开导出目录", command=self.open_output_dir)
+        self.btn_open.pack(side="right", padx=4)
+        self.btn_stop = ttk.Button(line, text="中止", command=self.on_stop, state="disabled")
+        self.btn_stop.pack(side="right", padx=4)
+
+        self.log_text = tk.Text(self, height=8, wrap="none", font=("Consolas", 9))
+        self.log_text.pack(fill="x", padx=10, pady=(0, 10))
+        self.log_text.configure(state="disabled")
+
+    # ------------------------------------------------------------- 消息循环
+    def _drain_queue(self) -> None:
+        try:
+            while True:
+                kind, payload = self._queue.get_nowait()
+                if kind == "log":
+                    self._append_log(str(payload))
+                elif kind == "status":
+                    self.status_label.configure(text=str(payload))
+                elif kind == "progress":
+                    done, total = payload
+                    self.progress.configure(maximum=max(total, 1), value=done)
+                elif kind == "login":
+                    token, uid, session_id = (list(payload) + ["", ""])[:3]
+                    self._apply_token(token, uid, session_id)
+                elif kind == "after":
+                    payload()
+                elif kind == "error":
+                    self._append_log(f"✗ {payload}")
+                    messagebox.showerror(APP_TITLE, str(payload))
+        except queue.Empty:
+            pass
+        if not self._stop:
+            self.after(120, self._drain_queue)
+
+    def _append_log(self, text: str) -> None:
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", f"[{stamp}] {text}\n")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def log(self, text: str) -> None:
+        self._queue.put(("log", text))
+
+    def set_status(self, text: str) -> None:
+        self._queue.put(("status", text))
+
+    def set_progress(self, done: int, total: int) -> None:
+        self._queue.put(("progress", (done, total)))
+
+    # ------------------------------------------------------------- 任务调度
+    def _busy_buttons(self, busy: bool) -> None:
+        state = "disabled" if busy else "normal"
+        for button in (
+            self.btn_login,
+            self.btn_paste,
+            self.btn_load_exams,
+            self.btn_load_papers,
+            self.btn_load_all_years,
+            self.btn_scan,
+            self.btn_check,
+        ):
+            button.configure(state=state)
+        self.btn_stop.configure(state="normal" if busy else "disabled")
+
+    def run_task(self, target: Callable[[], None], title: str) -> None:
+        if self._busy:
+            messagebox.showinfo(APP_TITLE, "还有任务在跑，请等它结束或点『中止』")
+            return
+        self._busy = True
+        self._cancel.clear()
+        self._busy_buttons(True)
+        self.set_status(title)
+        self.log(f"— {title} —")
+
+        def wrapper() -> None:
+            try:
+                target()
+            except AuthError as exc:
+                self._queue.put(("error", f"登录态失效：{exc.message}\n请重新『从 Chrome 自动获取』"))
+            except ZhixueError as exc:
+                self._queue.put(("error", f"接口错误：{exc.message}"))
+            except Exception as exc:  # noqa: BLE001
+                self._queue.put(("error", f"{exc.__class__.__name__}: {exc}"))
+            finally:
+                self._queue.put(("after", self._end_task))
+
+        threading.Thread(target=wrapper, daemon=True).start()
+
+    def _end_task(self) -> None:
+        self._busy = False
+        self._busy_buttons(False)
+        self.set_status("就绪")
+
+    def on_stop(self) -> None:
+        self._cancel.set()
+        self.log("已请求中止…")
+
+    # ------------------------------------------------------------- 登录态
+    def _client(self) -> ZhixueClient:
+        if self.client is None:
+            self.client = ZhixueClient(
+                self.config_data.token,
+                self.config_data.uid,
+                log=self.log,
+                session_id=str(self.config_data.get("tlsysSessionId") or ""),
+            )
+        return self.client
+
+    def _apply_token(self, token: str, uid: str = "", session_id: str = "") -> None:
+        self.config_data.token = token
+        if uid:
+            self.config_data["uid"] = uid.strip()
+        if session_id:
+            self.config_data["tlsysSessionId"] = session_id.strip()
+        self.config_data.save()
+        self.client = None
+        self.profile = {}          # 换账号/换会话后画像要重取
+        self.refresh_login_state()
+
+    def refresh_login_state(self) -> None:
+        token = self.config_data.token
+        if not token:
+            self.login_label.configure(text="登录态：未设置")
+            self.uid_label.configure(text="")
+            return
+        expiry = jwt_expiry(token)
+        if expiry:
+            left = expiry - time.time()
+            if left <= 0:
+                text = "登录态：已过期"
+            else:
+                hours = int(left // 3600)
+                text = f"登录态：有效（剩余约 {hours} 小时，{datetime.fromtimestamp(expiry):%m-%d %H:%M} 到期）"
+        else:
+            text = "登录态：已设置"
+        self.login_label.configure(text=text)
+        self.uid_label.configure(text=f"UID：{self.config_data.uid or '未知'}")
+
+    def on_check_token(self) -> None:
+        def work() -> None:
+            client = self._client()
+            if not self.config_data.token:
+                self._queue.put(("error", "还没有 token，请先获取"))
+                return
+            ok = client.check_token()
+            self.log("token 校验通过" if ok else "token 已失效，请重新获取")
+            self._queue.put(("after", self.refresh_login_state))
+
+        self.run_task(work, "校验 token")
+
+    def on_auto_login(self) -> None:
+        profile_text = self.profile_var.get().strip() if hasattr(self, "profile_var") else ""
+        profile = Path(profile_text) if profile_text else chrome_mod.default_profile_dir()
+
+        def work() -> None:
+            token, uid, cookies = chrome_mod.ensure_login(
+                profile,
+                log=self.log,
+                wait_seconds=600,
+                should_stop=self._cancel.is_set,
+                return_cookies=True,
+            )
+            self._queue.put(
+                ("login", (token, uid, str(cookies.get("tlsysSessionId") or "")))
+            )
+            self.log("登录成功，已自动填入 token")
+
+        self.run_task(work, "从 Chrome 获取登录态")
+
+    def on_paste_token(self) -> None:
+        dialog = tk.Toplevel(self)
+        dialog.title("手动填写登录信息")
+        dialog.geometry("620x300")
+        dialog.transient(self)
+        dialog.grab_set()
+
+        ttk.Label(
+            dialog,
+            text="方式一：直接粘贴 token（浏览器 F12 → Network → 任一接口 → 请求头 XToken）",
+            justify="left",
+        ).pack(anchor="w", padx=12, pady=(12, 4))
+        token_var = tk.StringVar(value=self.config_data.token)
+        ttk.Entry(dialog, textvariable=token_var).pack(fill="x", padx=12)
+
+        ttk.Label(
+            dialog,
+            text="方式二：粘贴 tlsysSessionId（Application → Cookies → www.zhixue.com），由本工具换 token",
+            justify="left",
+        ).pack(anchor="w", padx=12, pady=(12, 4))
+        session_var = tk.StringVar(value=str(self.config_data.get("tlsysSessionId") or ""))
+        ttk.Entry(dialog, textvariable=session_var).pack(fill="x", padx=12)
+
+        uid_var = tk.StringVar(value=self.config_data.uid)
+        ttk.Label(dialog, text="UID（可选，tlsysSessionId 换 token 时建议填）：").pack(
+            anchor="w", padx=12, pady=(12, 4)
+        )
+        ttk.Entry(dialog, textvariable=uid_var).pack(fill="x", padx=12)
+
+        result: Dict[str, str] = {}
+
+        def confirm() -> None:
+            result["token"] = token_var.get().strip()
+            result["session"] = session_var.get().strip()
+            result["uid"] = uid_var.get().strip()
+            dialog.destroy()
+
+        bar = ttk.Frame(dialog)
+        bar.pack(fill="x", padx=12, pady=12)
+        ttk.Button(bar, text="取消", command=dialog.destroy).pack(side="right")
+        ttk.Button(bar, text="确定", command=confirm).pack(side="right", padx=8)
+        self.wait_window(dialog)
+
+        token = result.get("token") or ""
+        session = result.get("session") or ""
+        uid = result.get("uid") or ""
+        if not (token or session):
+            return
+        if token and token != self.config_data.token:
+            self.config_data["tlsysSessionId"] = session
+            self._apply_token(token, uid)
+            self.log("已保存 token")
+            return
+
+        def work() -> None:
+            from .api import fetch_xtoken
+
+            if not session:
+                self._queue.put(("error", "请填入 tlsysSessionId 或直接填 token"))
+                return
+            new_token = fetch_xtoken(session, uid)
+            self.config_data["tlsysSessionId"] = session
+            self._queue.put(("login", (new_token, uid)))
+            self.log("已用 tlsysSessionId 换取 token")
+
+        self.run_task(work, "换取 token")
+
+    # ------------------------------------------------------------- 考试列表
+    def _years(self) -> List[Any]:
+        from .api import AcademicYear
+
+        label = self.year_var.get()
+        try:
+            years = self._client().academic_years()
+        except ZhixueError as exc:
+            self.log(f"学年列表获取失败：{exc.message}")
+            return []
+        if label == "全部学年":
+            return years
+        count = 1 if label.startswith("最近 1") else 2 if label.startswith("最近 2") else 3
+        return years[:count]
+
+    def on_load_exams(self) -> None:
+        def work() -> None:
+            self.set_progress(0, 1)
+            years = self._years()
+            self.exams = self._client().exams(years) if years else []
+            self.log(f"共 {len(self.exams)} 场考试")
+            self._queue.put(("after", self.fill_exams))
+
+        self.run_task(work, "加载考试列表")
+
+    def fill_exams(self) -> None:
+        self.exam_tree.clear()
+        for exam in self.exams:
+            exam_id = str(exam.get("examId") or "")
+            score = exam.get("score")
+            standard = exam.get("standardTotalScore")
+            score_text = f"{num(score)} / {num(standard)}" if standard else "—"
+            self.exam_tree.add(
+                exam_id,
+                {
+                    "date": ms_to_text(exam.get("examCreateDateTime")),
+                    "name": exam.get("examName") or exam_id,
+                    "type": exam.get("examType") or "",
+                    "score": score_text,
+                },
+                payload=exam,
+            )
+        self.exam_count.configure(text=f"共 {len(self.exams)} 场")
+        pending, self._after_fill_exams = self._after_fill_exams, None
+        if pending is not None:
+            pending()
+
+    def _export_options(self, *, sheets: bool, errorbooks: bool) -> ExportOptions:
+        formats: List[str] = []
+        if self.json_var.get():
+            formats.append("json")
+        if self.md_var.get():
+            formats.append("md")
+        if not formats:
+            formats = ["json", "md"]
+        return ExportOptions(
+            formats=tuple(formats),
+            images=bool(self.images_var.get()),
+            sheets=sheets,
+            errorbooks=errorbooks,
+            threads=int(self.threads_var.get() or 6),
+        )
+
+    def on_export_exams(self) -> None:
+        iids = self.exam_tree.checked()
+        if not iids:
+            messagebox.showinfo(APP_TITLE, "先勾选要导出的考试")
+            return
+        exams = [self.exam_tree.payload(iid) for iid in iids]
+        root = self.config_data.output_dir / "考试"
+        options = self._export_options(
+            sheets=self.sheets_var.get(), errorbooks=self.errorbooks_var.get()
+        )
+
+        def work() -> None:
+            total = len(exams)
+            successes = 0
+            for index, exam in enumerate(exams, 1):
+                if self._cancel.is_set():
+                    self.log("已中止")
+                    break
+                self.set_progress(index - 1, total)
+                self.set_status(f"导出考试 {index}/{total}")
+                try:
+                    result = export_exam(self._client(), exam, root, options, log=self.log)
+                    successes += 1
+                    self.log(f"  ✓ {result.summary}")
+                except ZhixueError as exc:
+                    self.log(f"  ✗ {exam.get('examName')}：{exc.message}")
+            self.set_progress(total, total)
+            self.log(f"考试导出结束：成功 {successes}/{total}，目录 {root}")
+
+        self.run_task(work, "导出考试")
+
+    # ------------------------------------------------------------- 试卷库
+    def _load_cache(self) -> Dict[str, Any]:
+        try:
+            data = json.loads(self.cache_file.read_text(encoding="utf-8"))
+            if time.time() - float(data.get("savedAt") or 0) < CACHE_TTL:
+                return data.get("exams") or {}
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+        return {}
+
+    def _save_cache(self, data: Dict[str, Any]) -> None:
+        try:
+            self.cache_file.parent.mkdir(parents=True, exist_ok=True)
+            self.cache_file.write_text(
+                json.dumps({"savedAt": time.time(), "exams": data}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def on_load_all_years(self) -> None:
+        """把学年范围切到「全部学年」再依次加载考试与试卷。"""
+        self.year_var.set("全部学年")
+        self._after_fill_exams = self.on_load_papers
+        self.on_load_exams()
+
+    def on_load_papers(self) -> None:
+        if not self.exams:
+            messagebox.showinfo(APP_TITLE, "先到『考试列表』加载考试")
+            return
+
+        def work() -> None:
+            if not self.profile:
+                try:
+                    self.profile = self._client().account_profile()
+                    self.log(
+                        "账号画像：%s · %s · %s"
+                        % (
+                            self.profile.get("schoolName") or "?",
+                            self.profile.get("gradeName") or "?",
+                            region_label(str(self.profile.get("schoolCode") or "")),
+                        )
+                    )
+                except ZhixueError as exc:
+                    self.log(f"账号画像获取失败：{exc.message}（年级/学校筛选将显示未知）")
+            cache = self._load_cache()
+            total = len(self.exams)
+            rows: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+            for index, exam in enumerate(self.exams, 1):
+                if self._cancel.is_set():
+                    self.log("已中止")
+                    break
+                exam_id = str(exam.get("examId") or "")
+                self.set_progress(index - 1, total)
+                self.set_status(f"读取试卷 {index}/{total}")
+                cached = cache.get(exam_id)
+                if cached and cached.get("papers"):
+                    papers = cached["papers"]
+                else:
+                    try:
+                        papers = self._client().papers(exam_id)
+                    except ZhixueError as exc:
+                        self.log(f"  {exam.get('examName')}：{exc.message}")
+                        continue
+                    cache[exam_id] = {"papers": papers}
+                for paper in papers:
+                    rows.append((exam, paper))
+            self.paper_rows = rows
+            self._save_cache(cache)
+            self.log(f"共 {len(rows)} 份试卷")
+            self._queue.put(("after", self.fill_papers))
+            self.set_progress(total, total)
+
+        self.run_task(work, "加载试卷列表")
+
+    def fill_papers(self) -> None:
+        self.paper_tree.clear()
+        for index, (exam, paper) in enumerate(self.paper_rows):
+            iid = f"p{index}"
+            self.paper_tree.add(
+                iid,
+                {
+                    "date": ms_to_text(exam.get("examCreateDateTime")),
+                    "subject": subject_of(paper),
+                    "grade": self.paper_grade_value(exam),
+                    "paper": paper.get("paperName") or paper.get("title") or "",
+                    "score": f"{num(paper.get('userScore'))} / {num(paper.get('standardScore'))}",
+                    "exam": exam.get("examName") or "",
+                },
+                payload=(exam, paper),
+            )
+        self.refresh_paper_options()
+        self.apply_paper_filter()
+        self.fill_error_tree()
+
+    def paper_grade_value(self, exam: Dict[str, Any]) -> str:
+        """年级：优先账号画像，其次从考试名兜底（「高三年级」这类）。"""
+        profile_grade = str(self.profile.get("gradeName") or "").strip()
+        if profile_grade:
+            return profile_grade
+        return grade_from_exam_name(str(exam.get("examName") or ""))
+
+    def paper_region_value(self, exam: Dict[str, Any]) -> str:
+        return region_label(str(self.profile.get("schoolCode") or ""))
+
+    def paper_school_value(self, exam: Dict[str, Any]) -> str:
+        return str(self.profile.get("schoolName") or "未知学校")
+
+    def apply_paper_filter(self) -> None:
+        keyword = (self.paper_filter.get() or "").strip()
+        subject = self.paper_subject.get() or ALL_SUBJECTS
+        year = self.paper_year.get() or ALL_VALUE
+        grade = self.paper_grade.get() or ALL_VALUE
+        region = self.paper_region.get() or ALL_VALUE
+        school = self.paper_school.get() or ALL_VALUE
+        kind = self.paper_type.get() or ALL_VALUE
+        visible = 0
+        for iid in self.paper_tree.all_iids():
+            payload = self.paper_tree.payload(iid)
+            if payload is None:
+                continue
+            exam, paper = payload
+            name = subject_of(paper)
+            text = f"{exam.get('examName')} {paper.get('paperName')} {name}"
+            keep = True
+            if subject != ALL_SUBJECTS and name != subject:
+                keep = False
+            elif year != ALL_VALUE and exam_year_label(exam) != year:
+                keep = False
+            elif grade != ALL_VALUE and self.paper_grade_value(exam) != grade:
+                keep = False
+            elif region != ALL_VALUE and self.paper_region_value(exam) != region:
+                keep = False
+            elif school != ALL_VALUE and self.paper_school_value(exam) != school:
+                keep = False
+            elif kind != ALL_VALUE and exam_type_label(exam) != kind:
+                keep = False
+            elif keyword and keyword not in text:
+                keep = False
+            if keep:
+                self.paper_tree.tree.reattach(iid, "", "end")
+                visible += 1
+            else:
+                self.paper_tree.tree.detach(iid)
+        self.paper_count.configure(
+            text=f"显示 {visible} / {len(self.paper_rows)} 份 · 已选 {self.paper_tree.checked_count()}"
+        )
+
+    def refresh_counts(self) -> None:
+        shown_paper = len(self.paper_tree.visible_iids())
+        self.paper_count.configure(
+            text=f"显示 {shown_paper} / {len(self.paper_rows)} 份 · 已选 {self.paper_tree.checked_count()}"
+        )
+        shown_error = len(self.error_tree.visible_iids())
+        self.error_count.configure(
+            text=f"显示 {shown_error} / {len(self.paper_rows)} 份 · 已选 {self.error_tree.checked_count()}"
+        )
+
+    def subject_values(self) -> List[str]:
+        """已加载试卷里出现过的科目 + 「全部科目」，按 SUBJECT_ORDER 排序。"""
+        found = {subject_of(paper) for _exam, paper in self.paper_rows}
+        names = [name for name in found if name]
+        names.sort(key=lambda n: (SUBJECT_ORDER.index(n) if n in SUBJECT_ORDER else 99, n))
+        return [ALL_SUBJECTS] + names
+
+    def _values_or_all(self, values: List[str], all_label: str) -> List[str]:
+        unique = sorted({value for value in values if value})
+        return [all_label] + unique
+
+    def refresh_paper_options(self) -> None:
+        subjects = self.subject_values()
+        self.paper_subject_box.configure(values=subjects)
+        if self.paper_subject.get() not in subjects:
+            self.paper_subject.set(ALL_SUBJECTS)
+        self.error_subject_box.configure(values=subjects)
+        if self.error_subject.get() not in subjects:
+            self.error_subject.set(ALL_SUBJECTS)
+
+        specs = [
+            (self.paper_year_box, self.paper_year, [exam_year_label(e) for e, _p in self.paper_rows]),
+            (self.paper_grade_box, self.paper_grade, [self.paper_grade_value(e) for e, _p in self.paper_rows]),
+            (self.paper_region_box, self.paper_region, [self.paper_region_value(e) for e, _p in self.paper_rows]),
+            (self.paper_school_box, self.paper_school, [self.paper_school_value(e) for e, _p in self.paper_rows]),
+            (self.paper_type_box, self.paper_type, [exam_type_label(e) for e, _p in self.paper_rows]),
+        ]
+        for box, variable, values in specs:
+            options = self._values_or_all(values, ALL_VALUE)
+            box.configure(values=options)
+            if variable.get() not in options:
+                variable.set(ALL_VALUE)
+
+    def refresh_subject_options(self) -> None:  # 兼容旧调用
+        self.refresh_paper_options()
+
+    def paper_facets(self) -> Dict[str, List[str]]:
+        """当前数据里可用的筛选值（用于自检/日志）。"""
+        return {
+            "年份": self._values_or_all([exam_year_label(e) for e, _p in self.paper_rows], ALL_VALUE),
+            "年级": self._values_or_all([self.paper_grade_value(e) for e, _p in self.paper_rows], ALL_VALUE),
+            "地区": self._values_or_all([self.paper_region_value(e) for e, _p in self.paper_rows], ALL_VALUE),
+            "学校": self._values_or_all([self.paper_school_value(e) for e, _p in self.paper_rows], ALL_VALUE),
+            "类型": self._values_or_all([exam_type_label(e) for e, _p in self.paper_rows], ALL_VALUE),
+        }
+
+    def on_export_papers(self) -> None:
+        iids = self.paper_tree.checked()
+        if not iids:
+            messagebox.showinfo(APP_TITLE, "先勾选要导出的试卷")
+            return
+        items = [self.paper_tree.payload(iid) for iid in iids]
+        root = self.config_data.output_dir / "试卷库"
+        options = self._export_options(sheets=True, errorbooks=False)
+        self._export_items(items, root, options, "导出试卷")
+
+    def _export_items(self, items, root: Path, options: ExportOptions, title: str) -> None:
+        def work() -> None:
+            total = len(items)
+            ok = 0
+            for index, (exam, paper) in enumerate(items, 1):
+                if self._cancel.is_set():
+                    self.log("已中止")
+                    break
+                self.set_progress(index - 1, total)
+                self.set_status(f"{title} {index}/{total}")
+                label = f"{subject_of(paper)} {paper.get('paperName')}"
+                try:
+                    result = export_single_paper(
+                        self._client(), exam, paper, root, options, log=self.log
+                    )
+                    ok += 1
+                    self.log(f"  ✓ {label}：{result.summary}")
+                except ZhixueError as exc:
+                    self.log(f"  ✗ {label}：{exc.message}")
+            self.set_progress(total, total)
+            self.log(f"{title}结束：成功 {ok}/{total}，目录 {root}")
+
+        self.run_task(work, title)
+
+    # ------------------------------------------------------------- 错题本
+    def fill_error_tree(self) -> None:
+        self.error_tree.clear()
+        for index, (exam, paper) in enumerate(self.paper_rows):
+            iid = f"e{index}"
+            key = str(paper.get("paperId") or "")
+            known = self.error_state.get(key)
+            topics = "?" if known is None else ("无" if known == 0 else str(known))
+            self.error_tree.add(
+                iid,
+                {
+                    "date": ms_to_text(exam.get("examCreateDateTime")),
+                    "subject": subject_of(paper),
+                    "paper": paper.get("paperName") or paper.get("title") or "",
+                    "topics": topics,
+                    "exam": exam.get("examName") or "",
+                },
+                payload=(exam, paper),
+            )
+        self.apply_error_filter()
+
+    def apply_error_filter(self) -> None:
+        subject = self.error_subject.get() or ALL_SUBJECTS
+        visible = 0
+        for iid in self.error_tree.all_iids():
+            payload = self.error_tree.payload(iid)
+            if payload is None:
+                continue
+            name = subject_of(payload[1])
+            if subject != ALL_SUBJECTS and name != subject:
+                self.error_tree.tree.detach(iid)
+            else:
+                self.error_tree.tree.reattach(iid, "", "end")
+                visible += 1
+        self.error_count.configure(
+            text=f"显示 {visible} / {len(self.paper_rows)} 份 · 已选 {self.error_tree.checked_count()}"
+        )
+
+    def on_scan_errorbooks(self) -> None:
+        if not self.paper_rows:
+            messagebox.showinfo(APP_TITLE, "先到『试卷库』加载试卷")
+            return
+        rows = list(self.paper_rows)
+
+        def work() -> None:
+            total = len(rows)
+            have = 0
+            for index, (exam, paper) in enumerate(rows, 1):
+                if self._cancel.is_set():
+                    self.log("已中止")
+                    break
+                self.set_progress(index - 1, total)
+                self.set_status(f"扫描错题本 {index}/{total}")
+                key = str(paper.get("paperId") or "")
+                if key in self.error_state:
+                    continue
+                try:
+                    topics = self._client().error_book(str(exam.get("examId")), key)
+                    count = len(topics)
+                except ZhixueError:
+                    count = 0
+                self.error_state[key] = count
+                if count:
+                    have += 1
+                    self._queue.put(("after", lambda k=key, c=count: self._mark_topics(k, c)))
+            self.log(f"扫描完成：{have} 份试卷有错题")
+            self.set_progress(total, total)
+
+        self.run_task(work, "扫描错题本")
+
+    def _mark_topics(self, paper_id: str, count: int) -> None:
+        for iid in self.error_tree.all_iids():
+            payload = self.error_tree.payload(iid)
+            if payload and str(payload[1].get("paperId")) == paper_id:
+                self.error_tree.update_row(iid, topics=str(count))
+
+    def select_with_topics(self) -> None:
+        for iid in self.error_tree.visible_iids():
+            payload = self.error_tree.payload(iid)
+            if not payload:
+                continue
+            count = self.error_state.get(str(payload[1].get("paperId")))
+            if count:
+                self.error_tree.set_checked(iid, True)
+
+    def on_export_errorbooks(self) -> None:
+        iids = self.error_tree.checked()
+        if not iids:
+            messagebox.showinfo(APP_TITLE, "先勾选要导出错题本的试卷")
+            return
+        items = [self.error_tree.payload(iid) for iid in iids]
+        root = self.config_data.output_dir / "错题本"
+        options = self._export_options(sheets=False, errorbooks=True)
+        self._export_items(items, root, options, "导出错题本")
+
+    # ------------------------------------------------------------- 设置
+    def choose_output_dir(self) -> None:
+        path = filedialog.askdirectory(initialdir=self.dir_var.get() or str(Path.home()))
+        if path:
+            self.dir_var.set(path)
+
+    def choose_profile_dir(self) -> None:
+        path = filedialog.askdirectory(initialdir=self.profile_var.get())
+        if path:
+            self.profile_var.set(path)
+
+    def save_settings(self) -> None:
+        self.config_data["output_dir"] = self.dir_var.get().strip()
+        formats = []
+        if self.json_var.get():
+            formats.append("json")
+        if self.md_var.get():
+            formats.append("md")
+        self.config_data["formats"] = formats or ["json", "md"]
+        self.config_data["download_images"] = bool(self.images_var.get())
+        self.config_data["image_threads"] = int(self.threads_var.get() or 6)
+        self.config_data["chrome_profile"] = self.profile_var.get().strip()
+        target = self.config_data.save()
+        self.log(f"设置已保存：{target}")
+
+    def open_output_dir(self) -> None:
+        path = Path(self.dir_var.get() if hasattr(self, "dir_var") else self.config_data.output_dir)
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(path))  # noqa: S606 - Windows 打开资源管理器
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_TITLE, f"打不开目录：{exc}")
+
+    # ------------------------------------------------------------- 关闭
+    def _on_close(self) -> None:
+        if self._busy and not messagebox.askokcancel(APP_TITLE, "任务还在跑，确定退出？"):
+            return
+        self._stop = True
+        self._cancel.set()
+        try:
+            self.config_data.save()
+        except Exception:  # noqa: BLE001
+            pass
+        self.destroy()
+
+
+def main(config: Optional[Config] = None) -> int:
+    enable_dpi_awareness()
+    config = config or Config.load()
+    app = App(config)
+    app.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
