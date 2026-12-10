@@ -683,7 +683,7 @@ def print_exams(exams: List[Dict[str, Any]]) -> None:
             score_text = f"  {score}/{std}"
         print(
             f'{i:3d}. {format_time(exam.get("examCreateDateTime"))}  '
-            f'{exam.get("examName")}  [{exam.get("examType")}]'
+            f'{exam.get("examName")}  [{exam_type_label(exam)}]'
             f'{score_text}  {str(exam.get("examId"))[:8]}'
         )
 
