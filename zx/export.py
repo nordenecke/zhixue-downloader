@@ -434,7 +434,8 @@ def export_paper(
                 sheet_dir = assets_dir
                 mapping = downloader.download(urls, sheet_dir)
                 if mapping:
-                    md_parts.extend(['<div class="page-break"></div>', "", "## 原卷（答题卡扫描）", ""])
+                    md_parts.extend(["## 原卷（答题卡扫描）", ""])
+                    first_page = True
                     for i, url in enumerate(urls, 1):
                         local = mapping.get(url)
                         if not local:
@@ -443,10 +444,14 @@ def export_paper(
                             rel = local.relative_to(paper_dir).as_posix()
                         except ValueError:
                             rel = local.name
-                        md_parts.extend([f"### 第 {i} 页", "", f"![原卷第{i}页]({rel})", ""])
-                        if i < len(urls) and any(mapping.get(u) for u in urls[i:]):
-                            # 每页扫描图独占一页
+                        # 每页扫描图单独一页，且整页按横向 A4 铺满：
+                        # 用哨兵把这段切成「横向」段，渲染时换成 A4 横版 + 零边距
+                        if first_page:
+                            md_parts.extend(["<!--ZX:LAND-->", ""])
+                            first_page = False
+                        elif i > 1:
                             md_parts.extend(['<div class="page-break"></div>', ""])
+                        md_parts.extend([f"![原卷第{i}页]({rel})", ""])
                         assets.append(
                             {
                                 "kind": "sheet",
@@ -458,6 +463,8 @@ def export_paper(
                         )
                         pdf_images.append(local)
                         image_total += 1
+                if not first_page:
+                    md_parts.extend(["", "<!--ZX:PORT-->", ""])
             elif urls:
                 payload["checksheet"]["sheetImagesRemote"] = urls
 

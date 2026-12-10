@@ -240,6 +240,18 @@ def missing_tools() -> List[str]:
     return tips
 
 
+_LAND_CSS = """
+@page { size: A4 landscape; margin: 0; }
+html, body { margin: 0; padding: 0; background: #fff; }
+p { margin: 0; }
+img { display: block; width: 297mm; height: 210mm; object-fit: contain; }
+figure { margin: 0; }
+figcaption { display: none; }
+#title-block-header, header#title-block-header { display: none; }
+.page-break { break-after: page; page-break-after: always; height: 0; margin: 0; }
+"""
+
+
 _PDF_CSS = """
 @page { size: A4; margin: 16mm 14mm; }
 body { font-family: "Microsoft YaHei", "微软雅黑", "SimSun", serif; font-size: 10.5pt; line-height: 1.65; color: #111; }
@@ -251,7 +263,7 @@ th, td { border: 1px solid #bbb; padding: 3pt 6pt; text-align: left; }
 img { max-width: 100%; max-height: 88vh; height: auto; }
 h1, h2, h3 { break-after: avoid-page; page-break-after: avoid; }
 p, table, pre { break-inside: avoid; }
-div.page-break { break-after: page; page-break-after: always; height: 0; margin: 0; }
+.page-break { break-after: page; page-break-after: always; height: 0; margin: 0; }
 pre, code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 9pt; }
 blockquote { margin: 6pt 0; padding: 4pt 8pt; border-left: 3px solid #ccc; color: #555; }
 header#title-block-header { display: none; }
@@ -274,7 +286,9 @@ def _run(cmd: Sequence[str], cwd: Optional[Path] = None, timeout: int = 180) -> 
     return proc.returncode, (proc.stderr or proc.stdout or "")
 
 
-def md_to_pdf(md_path: Path, pdf_path: Path, doc_title: str = "") -> Tuple[bool, str]:
+def md_to_pdf(
+    md_path: Path, pdf_path: Path, doc_title: str = "", css: Optional[str] = None
+) -> Tuple[bool, str]:
     """Markdown → PDF（文字 + 图片 + 公式混排）：pandoc 转 HTML，再用 Chrome/weasyprint 打印。"""
     md_path, pdf_path = Path(md_path).resolve(), Path(pdf_path).resolve()
     pandoc = find_pandoc()
@@ -285,7 +299,7 @@ def md_to_pdf(md_path: Path, pdf_path: Path, doc_title: str = "") -> Tuple[bool,
     css_path = base / (md_path.stem + ".__render.css")
     html_path.write_text("", encoding="utf-8")
     try:
-        css_path.write_text(_PDF_CSS, encoding="utf-8")
+        css_path.write_text(css or _PDF_CSS, encoding="utf-8")
         rc, msg = _run(
             [
                 pandoc,
@@ -352,6 +366,60 @@ def md_to_pdf(md_path: Path, pdf_path: Path, doc_title: str = "") -> Tuple[bool,
             except OSError:
                 pass
         shutil.rmtree(base / ".__zx_chrome_profile", ignore_errors=True)
+
+
+_MARK = re.compile(r"<!--ZX:(LAND|PORT)-->")
+
+
+_BREAK_LINE = re.compile(r"^\s*<div class=\"page-break\"></div>\s*$", re.MULTILINE)
+
+
+def strip_internal(text: str) -> str:
+    """去掉仅供 PDF 用的内部标记（哨兵、分页 div），给 md/docx 用。"""
+    text = _MARK.sub("", text or "")
+    text = _BREAK_LINE.sub("", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip() + "\n"
+
+
+def _trim_breaks(text: str) -> str:
+    """去掉段首/段尾的分页 div：段与段之间已经天然分页。"""
+    lines = text.splitlines()
+    while lines and (not lines[0].strip() or _BREAK_LINE.match(lines[0])):
+        lines.pop(0)
+    while lines and (not lines[-1].strip() or _BREAK_LINE.match(lines[-1])):
+        lines.pop()
+    return "\n".join(lines)
+
+
+def split_markers(text: str) -> List[Tuple[str, str]]:
+    """按 <!--ZX:LAND--> / <!--ZX:PORT--> 切成 [(orientation, md)]，首段默认纵向。"""
+    chunks = _MARK.split(text or "")
+    segments: List[Tuple[str, str]] = []
+    # chunks[0] 是首个哨兵之前的内容，之后成对出现 (marker, text)
+    head = _trim_breaks(chunks[0])
+    if head.strip():
+        segments.append(("portrait", head))
+    for i in range(1, len(chunks) - 1, 2):
+        marker, body = chunks[i].lower(), _trim_breaks(chunks[i + 1])
+        if body.strip():
+            segments.append(("landscape" if marker == "land" else "portrait", body))
+    return segments
+
+
+def merge_pdfs(paths: Sequence[Path], dest: Path) -> int:
+    """按顺序合并 PDF，返回总页数。"""
+    import fitz  # PyMuPDF
+
+    out = fitz.open()
+    try:
+        for part in paths:
+            with fitz.open(str(part)) as doc:
+                out.insert_pdf(doc)
+        out.save(str(dest))
+        return out.page_count
+    finally:
+        out.close()
 
 
 # --------------------------------------------------------------------- PDF
@@ -433,7 +501,8 @@ def write_outputs(
 
     md_path = base / f"{stem}.md"
     if "md" in wanted or "docx" in wanted:
-        md_path.write_text(md_text or f"# {title}\n", encoding="utf-8")
+        # 落盘的 md/docx 不带内部哨兵（<!--ZX:LAND--> 等），只给 PDF 分页用
+        md_path.write_text(strip_internal(md_text or f"# {title}\n"), encoding="utf-8")
         if "md" in wanted:
             out["md"] = md_path
 
@@ -461,34 +530,65 @@ def write_outputs(
     if "pdf" in wanted:
         pdf_path = base / f"{stem}.pdf"
         pdf_source_text = pdf_md_text if pdf_md_text is not None else md_text
-        if (pdf_source_text or "").strip():
-            # 文字 + 图片 + 公式混排：先给 md 补一张封面，再转 PDF
-            source = base / f"{stem}.__pdfsrc.md"
-            cover: List[str] = []
-            body = pdf_source_text.lstrip()
+        body = (pdf_source_text or "").lstrip()
+        cover_title, cover_rows = title, rows
+        if body.startswith("#"):
             # md 自身已带标题/信息表时不再补封面，避免重复
-            if body.startswith("#"):
-                title = ""
-                rows = None
-            if title:
-                cover.extend([f"# {title}", ""])
-            if rows:
-                cover.extend(["| 项目 | 内容 |", "| --- | --- |"])
-                cover.extend(f"| {k} | {v} |" for k, v in rows if v not in (None, ""))
-                cover.append("")
+            cover_title, cover_rows = "", None
+        cover: List[str] = []
+        if cover_title:
+            cover.extend([f"# {cover_title}", ""])
+        if cover_rows:
+            cover.extend(["| 项目 | 内容 |", "| --- | --- |"])
+            cover.extend(f"| {k} | {v} |" for k, v in cover_rows if v not in (None, ""))
+            cover.append("")
+
+        if body:
+            segments = split_markers(pdf_source_text or "")
+            has_landscape = any(orient == "landscape" for orient, _ in segments)
             try:
-                source.write_text("\n".join(cover) + "\n" + pdf_source_text, encoding="utf-8")
-                ok, why = md_to_pdf(source, pdf_path, doc_title=title or stem)
-                if ok:
+                if has_landscape:
+                    parts: List[Path] = []
+                    for idx, (orient, seg_body) in enumerate(segments):
+                        seg_md = base / f"{stem}.__seg{idx}.md"
+                        seg_pdf = base / f"{stem}.__seg{idx}.pdf"
+                        text = seg_body
+                        if idx == 0 and cover:
+                            text = "\n".join(cover) + "\n" + seg_body
+                        seg_md.write_text(text, encoding="utf-8")
+                        ok, why = md_to_pdf(
+                            seg_md,
+                            seg_pdf,
+                            doc_title=cover_title or stem,
+                            css=_LAND_CSS if orient == "landscape" else _PDF_CSS,
+                        )
+                        if not ok:
+                            raise RuntimeError(why)
+                        parts.append(seg_pdf)
+                    pages = merge_pdfs(parts, pdf_path)
+                    if pages <= 0:
+                        raise RuntimeError("合并后没有页面")
                     out["pdf"] = pdf_path
-                    log(f"  PDF：排版版（{why}）→ {pdf_path.name}")
+                    log(f"  PDF：排版版（{len(parts)} 段 / {pages} 页）→ {pdf_path.name}")
                 else:
-                    log(f"  PDF 排版失败：{why}")
+                    source = base / f"{stem}.__pdfsrc.md"
+                    source.write_text(
+                        "\n".join(cover) + "\n" + (pdf_source_text or ""), encoding="utf-8"
+                    )
+                    ok, why = md_to_pdf(source, pdf_path, doc_title=cover_title or stem)
+                    if ok:
+                        out["pdf"] = pdf_path
+                        log(f"  PDF：排版版（{why}）→ {pdf_path.name}")
+                    else:
+                        log(f"  PDF 排版失败：{why}")
+            except Exception as exc:  # noqa: BLE001 - PDF 失败不影响其它格式
+                log(f"  PDF 排版失败：{exc}")
             finally:
-                try:
-                    source.unlink()
-                except OSError:
-                    pass
+                for temp in list(base.glob(f"{stem}.__seg*")) + [base / f"{stem}.__pdfsrc.md"]:
+                    try:
+                        temp.unlink()
+                    except OSError:
+                        pass
         if "pdf" not in out and images:
             try:
                 pages = images_to_pdf(pdf_path, title=title, rows=rows, images=images)
