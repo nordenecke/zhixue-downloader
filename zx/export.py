@@ -577,7 +577,7 @@ def export_exam(
     if options.tree:
         base = fmt.tree_dir(
             root,
-            grade=options.grade or fmt.guess_grade(exam_name),
+            grade=options.grade or fmt.guess_grade(exam_name) or "未分级",
             year=fmt.year_of(exam.get("examCreateDateTime")),
             region=options.region,
         )
@@ -739,7 +739,7 @@ def export_single_paper(
         base = fmt.tree_dir(
             root,
             subject=subject,
-            grade=options.grade or fmt.guess_grade(exam_name, paper_name),
+            grade=options.grade or fmt.guess_grade(exam_name, paper_name) or "未分级",
             year=fmt.year_of(
                 paper.get("dateMs") or exam.get("examCreateDateTime") or paper.get("date")
             ),
