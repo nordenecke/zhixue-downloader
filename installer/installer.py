@@ -145,7 +145,7 @@ def install(target: Path, *, desktop: bool = True, progress=None) -> list[str]:
             failed += 1
             warnings.append(f"快捷方式没建成：{lnk.name}（{exc}）")
     if failed:
-        warnings.append("可双击安装目录里的「创建快捷方式.cmd」补建，或直接把 zhixue-gui.exe 拖到桌面。")
+        warnings.append("可双击安装目录里的 make-shortcuts.cmd 补建，或直接把 zhixue-gui.exe 拖到桌面。")
 
     try:
         register_uninstall(target)
@@ -173,27 +173,47 @@ def write_app_paths(target: Path) -> None:
 
 
 def write_shortcut_helper(target: Path) -> None:
-    """安全软件拦快捷方式时，用户可以双击这个脚本补建（cmd/powershell 是可信宿主）."""
-    ps = (
-        "$s=(New-Object -COM WScript.Shell).CreateShortcut($args[0]);"
-        "$s.TargetPath=$args[1];$s.WorkingDirectory=$args[2];$s.Save()"
+    """安全软件拦快捷方式时，用户可以双击「创建快捷方式.cmd」补建。
+
+    实现在 .ps1 里（PowerShell 对路径/中文/引号最省心），.cmd 只负责调用。
+    """
+    ps1 = r"""# 由智学网下载器安装包生成：在开始菜单和桌面重建快捷方式
+$ErrorActionPreference = "Stop"
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$shell = New-Object -ComObject WScript.Shell
+$targets = @(
+    @{ Link = (Join-Path ([Environment]::GetFolderPath("Programs")) "__APP__.lnk");            Exe = "zhixue-gui.exe" },
+    @{ Link = (Join-Path ([Environment]::GetFolderPath("Programs")) "__APP__ - 命令行.lnk");  Exe = "zhixue-cli.exe" },
+    @{ Link = (Join-Path ([Environment]::GetFolderPath("Desktop")) "__APP__.lnk");             Exe = "zhixue-gui.exe" }
+)
+foreach ($t in $targets) {
+    $exe = Join-Path $here $t.Exe
+    if (-not (Test-Path $exe)) { Write-Host "跳过（找不到 $exe）"; continue }
+    try {
+        $lnk = $shell.CreateShortcut($t.Link)
+        $lnk.TargetPath = $exe
+        $lnk.WorkingDirectory = $here
+        $lnk.Description = "__APP__"
+        $lnk.Save()
+        Write-Host ("已创建：" + $t.Link)
+    } catch {
+        Write-Host ("失败：" + $t.Link + " -> " + $_.Exception.Message)
+    }
+}
+Write-Host ""
+Write-Host "完成。若开始菜单仍没有，把上面的失败信息发给作者。"
+"""
+    ps1 = ps1.replace("__APP__", APP_NAME)
+    ps1_path = target / "make-shortcuts.ps1"
+    ps1_path.write_bytes(b"\xef\xbb\xbf" + ps1.replace("\n", "\r\n").encode("utf-8"))
+
+    cmd = (
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        'powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0make-shortcuts.ps1"\r\n'
+        'if /i not "%1"=="nopause" pause\r\n'
     )
-    lines = [
-        "@echo off",
-        "chcp 65001 >nul",
-        "setlocal",
-        'set "HERE=%~dp0"',
-        'set "SM=%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs"',
-        'set "DESK=%USERPROFILE%\\Desktop"',
-        'powershell -NoProfile -ExecutionPolicy Bypass -Command "%PS%" "%SM%\\__APP__.lnk" "%HERE%zhixue-gui.exe" "%HERE%"',
-        'powershell -NoProfile -ExecutionPolicy Bypass -Command "%PS%" "%SM%\\__APP__ - 命令行.lnk" "%HERE%zhixue-cli.exe" "%HERE%"',
-        'powershell -NoProfile -ExecutionPolicy Bypass -Command "%PS%" "%DESK%\\__APP__.lnk" "%HERE%zhixue-gui.exe" "%HERE%"',
-        "echo.",
-        "echo 已重建快捷方式：开始菜单（GUI / 命令行）+ 桌面。",
-        'if /i not "%1"=="nopause" pause',
-    ]
-    text = "\r\n".join(lines).replace("%PS%", ps).replace("__APP__", APP_NAME) + "\r\n"
-    (target / "创建快捷方式.cmd").write_text(text, encoding="utf-8")
+    (target / "make-shortcuts.cmd").write_bytes(cmd.encode("utf-8"))
 
 
 def uninstall(target: Path) -> None:
