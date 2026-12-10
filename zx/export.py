@@ -434,7 +434,7 @@ def export_paper(
                 sheet_dir = assets_dir
                 mapping = downloader.download(urls, sheet_dir)
                 if mapping:
-                    md_parts.extend(["## 原卷（答题卡扫描）", ""])
+                    md_parts.extend(['<div class="page-break"></div>', "", "## 原卷（答题卡扫描）", ""])
                     for i, url in enumerate(urls, 1):
                         local = mapping.get(url)
                         if not local:
@@ -444,6 +444,9 @@ def export_paper(
                         except ValueError:
                             rel = local.name
                         md_parts.extend([f"### 第 {i} 页", "", f"![原卷第{i}页]({rel})", ""])
+                        if i < len(urls) and any(mapping.get(u) for u in urls[i:]):
+                            # 每页扫描图独占一页
+                            md_parts.extend(['<div class="page-break"></div>', ""])
                         assets.append(
                             {
                                 "kind": "sheet",
@@ -502,9 +505,19 @@ def export_paper(
                         pdf_images.append(mapping_url)
                     image_total += 1
             section.append(text)
+        md_parts.extend(['<div class="page-break"></div>', ""])
         md_parts.extend(section)
     else:
-        md_parts.extend(["## 错题本", "", "> 该试卷没有可查看的错题数据（平台未做试题采集）。", ""])
+        md_parts.extend(
+            [
+                '<div class="page-break"></div>',
+                "",
+                "## 错题本",
+                "",
+                "> 该试卷没有可查看的错题数据（平台未做试题采集）。",
+                "",
+            ]
+        )
 
     payload["assets"] = assets
     payload["doc"] = {"stem": doc_stem, "assetsDir": assets_dir.name}
@@ -539,7 +552,7 @@ def export_paper(
         "topics": len(topics),
         "images": image_total,
     }
-    return meta, len(topics), image_total
+    return meta, len(topics), image_total, "\n".join(md_parts)
 
 
 # ---------------------------------------------------------------- 整场考试
@@ -625,6 +638,7 @@ def export_exam(
             )
         md.append("")
 
+    book: List[str] = list(md)  # 合订本开头：考试封面 + 成绩表
     md.extend(["## 试卷明细", ""])
     ordered = sorted(papers, key=lambda p: str(p.get("subjectCode") or "99"))
     for index, paper in enumerate(ordered, 1):
@@ -636,7 +650,7 @@ def export_exam(
         if progress:
             progress(index - 1, len(ordered), subject)
         try:
-            meta, topic_count, image_count = export_paper(
+            meta, topic_count, image_count, paper_md = export_paper(
                 client, exam, paper, paper_dir, downloader, options, log
             )
         except ZhixueError as exc:
@@ -653,6 +667,15 @@ def export_exam(
             rel_dir = paper_dir.relative_to(exam_dir).as_posix()
         except ValueError:
             rel_dir = paper_dir.name
+        try:
+            rel_prefix = paper_dir.relative_to(exam_dir).as_posix()
+        except ValueError:
+            rel_prefix = ""
+        if rel_prefix and paper_md:
+            # 合订本里的图片改成相对考试目录的路径，pandoc 才能内嵌
+            book.append('<div class="page-break"></div>')
+            book.append(paper_md.replace("](paper.assets/", f"]({rel_prefix}/paper.assets/"))
+            book.append("")
         md.append(
             "- [{}](<./{}/{}.md>) — 得分 {} / {}，错题 {} 道".format(
                 f"{subject}｜{paper_name}",
@@ -681,6 +704,7 @@ def export_exam(
         formats=options.formats,
         title=exam_name,
         md_text="\n".join(md),
+        pdf_md_text="\n".join(book) if book else None,
         payload=payload,
         images=(),
         log=log,
@@ -720,7 +744,7 @@ def export_single_paper(
     downloader = ImageDownloader(
         log=log, threads=options.threads, throttle=getattr(client, "throttle", None)
     )
-    meta, topics, images = export_paper(
+    meta, topics, images, _md = export_paper(
         client, exam, paper, paper_dir, downloader, options, log
     )
     result = ExportResult(root=paper_dir, papers=1, topics=topics, images=images)

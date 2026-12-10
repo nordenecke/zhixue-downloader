@@ -251,6 +251,7 @@ th, td { border: 1px solid #bbb; padding: 3pt 6pt; text-align: left; }
 img { max-width: 100%; max-height: 88vh; height: auto; }
 h1, h2, h3 { break-after: avoid-page; page-break-after: avoid; }
 p, table, pre { break-inside: avoid; }
+div.page-break { break-after: page; page-break-after: always; height: 0; margin: 0; }
 pre, code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 9pt; }
 blockquote { margin: 6pt 0; padding: 4pt 8pt; border-left: 3px solid #ccc; color: #555; }
 header#title-block-header { display: none; }
@@ -415,6 +416,7 @@ def write_outputs(
     title: str = "",
     rows: Optional[Sequence[Tuple[str, str]]] = None,
     md_text: str = "",
+    pdf_md_text: Optional[str] = None,
     payload: Optional[Dict[str, Any]] = None,
     images: Sequence[Path] = (),
     log=None,
@@ -458,11 +460,12 @@ def write_outputs(
 
     if "pdf" in wanted:
         pdf_path = base / f"{stem}.pdf"
-        if (md_text or "").strip():
+        pdf_source_text = pdf_md_text if pdf_md_text is not None else md_text
+        if (pdf_source_text or "").strip():
             # 文字 + 图片 + 公式混排：先给 md 补一张封面，再转 PDF
             source = base / f"{stem}.__pdfsrc.md"
             cover: List[str] = []
-            body = md_text.lstrip()
+            body = pdf_source_text.lstrip()
             # md 自身已带标题/信息表时不再补封面，避免重复
             if body.startswith("#"):
                 title = ""
@@ -474,7 +477,7 @@ def write_outputs(
                 cover.extend(f"| {k} | {v} |" for k, v in rows if v not in (None, ""))
                 cover.append("")
             try:
-                source.write_text("\n".join(cover) + "\n" + md_text, encoding="utf-8")
+                source.write_text("\n".join(cover) + "\n" + pdf_source_text, encoding="utf-8")
                 ok, why = md_to_pdf(source, pdf_path, doc_title=title or stem)
                 if ok:
                     out["pdf"] = pdf_path
