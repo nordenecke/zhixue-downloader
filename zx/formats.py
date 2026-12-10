@@ -298,7 +298,7 @@ img { max-width: 100%; max-height: 88vh; height: auto; }
 h1, h2, h3 { break-after: avoid-page; page-break-after: avoid; }
 p, table, pre { break-inside: avoid; }
 .page-break { break-after: page; page-break-after: always; height: 0; margin: 0; }
-pre, code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 9pt; }
+pre, code { font-family: "Microsoft YaHei", "Cascadia Mono", Consolas, monospace; font-size: 9pt; }
 blockquote { margin: 6pt 0; padding: 4pt 8pt; border-left: 3px solid #ccc; color: #555; }
 header#title-block-header { display: none; }
 """
