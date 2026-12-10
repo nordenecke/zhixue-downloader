@@ -20,22 +20,25 @@
 | 试卷库(全国) | 走 App 题库接口，按初中~高三 / 学科 / 年份 / 省份 / 城市筛选，批量下 PDF + 封面 |
 | 错题本批量 | 只挑「有错题的卷」，导出题干、我的答案、正确答案、解析、知识点 |
 | 四种导出格式 | JSON、Markdown+图片、Word、PDF 任意勾选，含 LaTeX 公式；图片统一放 `<文档名>.assets/`（Typora 风格） |
+| 排版版 PDF | **文字 + 图片混排**（pandoc → HTML → Chrome 打印）：信息表、原卷扫描页、错题题干/公式/解析按顺序流式排版；答题卡扫描件按 A4 横版满页铺满并叠「n / 总页数」小页码，缺 pandoc/浏览器时自动退成「每图一页」 |
+| 公式处理 | 站点把一条公式拆成多个 span，工具会合回一个 `$…$`（不再出现 `$a$$b$`）；**独占一行**的复杂公式再升成 `$$…$$` 供 Typora 渲染，句中公式保持行内 |
 | 目录树 | 按 学科/年级/年份/地区 自动建目录（如 `数学/高三/2026/江苏省/`），缺哪级就少哪级 |
 | 图形界面 | 考试列表 / 我的试卷 / 试卷库(全国) / 错题本四张表，勾选行、全选反选、一键导出、进度与日志 |
 
 ### 导出的目录长这样
 
 ```
-智学网导出/
-└── 2027届高三年级期中模拟检测_0fa229c2/      # 有年级/年份信息时：高三/2026/…/
-    ├── exam.md / exam.json / exam.docx / exam.pdf   # 考试总览（按所选格式）
-    └── 数学/
-        └── 02_期中模拟检测(数学)/
-            ├── paper.md              # 原卷 + 错题本（题干/我的答案/答案/解析，$LaTeX$ 公式原样保留）
-            ├── paper.json            # 机器可读版，图片写成 "@/paper.assets/xxx.jpg"
-            ├── paper.docx            # Word（pandoc 转换，公式是 Word 原生公式）
-            ├── paper.pdf             # 封面 + 每张图一页（答题卡/题目图）
-            └── paper.assets/         # 所有图片都在这：img_001_xxx.jpg …
+<导出根目录>/
+├── 数学/高三/2026/2027届高三年级期中模拟检测(数学)/   # 单卷：学科/年级/年份/试卷名
+│   ├── paper.md        # 原卷 + 错题本（题干/我的答案/答案/解析，$LaTeX$ 公式保留）
+│   ├── paper.json      # 机器可读版，图片写成 "@/paper.assets/xxx.jpg"
+│   ├── paper.docx      # Word（pandoc 转换，公式是 Word 原生公式）
+│   ├── paper.pdf       # 排版版：文字与图片混排，扫描页横版满页
+│   └── paper.assets/   # 所有图片：img_001_xxx.jpg …
+└── 高三/2026/2027届高三年级期中模拟检测_0fa229c2/    # 整场：年级/年份/考试名_短ID
+    ├── exam.md / exam.json / exam.pdf              # 考试总览 + 合订本
+    ├── 数学/02_2027届高三年级期中模拟检测(数学)/paper.*
+    └── 语文/01_…/paper.*
 ```
 
 `paper.md` 里图片写成 `![原卷第1页](paper.assets/img_003_xxx.jpg)`，Typora / Obsidian / VS Code 打开即可显示；
@@ -97,7 +100,7 @@ python zhixue_downloader.py --gui
 
 | 开关 | Markdown 效果 |
 | --- | --- |
-| 开（默认） | 复杂公式（含 `\\begin{}`、`\\displaystyle`，或 2 个以上 `\\frac`，或长度 ≥ 60，或 `\\sum`/`\\int`+分式组合）转成行间 `$$…$$`，Typora 里独占一行、能看清分式层次；`$\theta$`、`$a=3$` 这类短公式仍是行内 `$…$` |
+| 开（默认） | **独占一行**且满足「含 `\\begin{}`/`\\displaystyle`，或 ≥2 个 `\\frac`，或长度 ≥ 60 字符，或 `\\sum`/`\\int` 与分式同时出现」的公式，转成行间 `$$…$$`（Typora 里能看清分式层次）；`$\theta$`、`$a=3$` 这类短公式仍是行内 |
 | 关 | 全部保持行内 `$…$`，一句里的公式不换行、不打断句子 |
 
 命令行：`--math-display` / `--no-math-display`（不写就跟随配置文件里的 `math_display`）。作用于 `export-exam / export-papers / export-errors`；`library` 生成的 md 只有标题、封面和链接，不含公式，所以不带该开关。
@@ -146,6 +149,8 @@ python zhixue_downloader.py [--config 路径] [--gui]
   status         查看配置、token 有效期、校验结果
   exams          列出最近 N 个学年的考试
   export-exam    导出整场考试（含各科试卷与错题本）
+  papers         列出「我的试卷」（可按学科/年级/年份/地区/类型/学校过滤）
+  errors         列出「有错题本的试卷」
   export-papers  批量导出「我的试卷」
   library        下载 App 试卷库（全国题库，PDF+封面+清单）
   export-errors  批量导出错题本（只含有错题的卷）
@@ -163,6 +168,11 @@ python zhixue_downloader.py [--config 路径] [--gui]
 | `--no-sheets` | 不下载答题卡原卷 |
 | `--no-errors` | 不导出错题本 |
 | `--threads N` | 图片并发数，默认 6 |
+| `--no-tree` | 不按 学科/年级/年份/地区 建目录树，直接平铺 |
+| `--math-display` / `--no-math-display` | 是否把整行复杂公式升成 `$$…$$`（默认跟随配置） |
+| `--json` / `--json-raw` | 只输出 JSON（日志走 stderr）便于管道；`--json-raw` 保留中文不转义 |
+| `--ids-from FILE|-` | 从文件或 stdin 的 JSON/ids 读试卷 id（配合 `papers --json \|`） |
+| `--limit N` / `--all` / `--ids 前缀,…` / `--index 1,3-5` | 限量 / 全量 / 按短 id / 按列表行号挑选 |
 
 限速参数（全局，所有子命令都认，用来防封号）：
 
@@ -213,7 +223,7 @@ python zhixue_downloader.py [--config 路径] [--gui]
 
 > `--json-raw` 关闭 ASCII 转义（默认 `\u4e00` 形式，PowerShell/cmd 里更安全）。
 
-退出码：`0` 成功、`2` 用法错误、`3` 接口/登录失败、`4` 导出失败、`5` 触发限流或风控自动停止。
+退出码：`0` 成功、`2` 用法/配置错误、`3` 登录态失效或接口失败、`4` 导出失败、`5` 触发限流或风控自动停止。
 
 ---
 
@@ -310,7 +320,7 @@ $env:TMP = "$PWD\out\.tmp"; New-Item -ItemType Directory -Force $env:TMP | Out-N
 
 ## 图形界面
 
-`python zhixue_downloader.py --gui`，四个标签页：
+`python zhixue_downloader.py --gui`，五个页签：
 
 1. **考试列表**：选学年范围 → 加载考试 → 勾选 → 导出选中（整场）。
 2. **我的试卷**：扫描所有考试的试卷（带 6 小时本地缓存），可按**年份 / 年级 / 地区 / 学校 / 学科 / 类型 / 关键词**七维筛选，勾选任意几份单独导出；「全部学年加载」会把 10 个学年一次性拉平（实测本账号 71 场考试 / 153 份试卷）。
@@ -404,11 +414,11 @@ paperlib/
 | 机制 | 默认 | 作用 |
 | --- | --- | --- |
 | 随机间隔 | 0.35 ~ 1.1 秒 | 每个请求前随机等待，请求间隔不再规律 |
-| 并发上限 | 2 | 同时最多两个请求在飞（图片下载另有自己的小池子，最多 4） |
+| 并发上限 | 2 | 同时最多两个请求在飞（图片下载另有自己的小池子，默认 6 张） |
 | 失败退避 | 指数退避，最多 4 次 | 网络抖动、5xx 自动重试，等待时间逐次翻倍 |
 | 硬熔断 | — | 遇到 **HTTP 429**、响应里出现「访问过于频繁 / 稍后再试 / 触发风控」、或 **token 失效（3001/3002）** 时，立刻停止**所有**后续请求并提示 |
 
-熔断后不会再偷偷重试：命令行退出码 `4`，图形界面弹窗写明原因并停在当前任务，避免把账号刷进风控名单。
+熔断后不会再偷偷重试：命令行以退出码 `5` 结束（`4` 是普通导出失败），图形界面弹窗写明原因并停在当前任务，避免把账号刷进风控名单。
 
 调整方式：
 
@@ -451,8 +461,12 @@ token 是 JWT，`status` 命令会显示到期时间（通常 24 小时）。过
   "token": "<JWT>",
   "output_dir": "C:\\Users\\你\\Documents\\智学网导出",
   "formats": ["json", "md"],
+  "math_display": true,
+  "tree_dirs": true,
   "download_images": true,
   "image_threads": 6,
+  "axToken": "<试卷库 AT，可留空>",
+  "axId": "<AX-UI 设备号，可留空>",
   "throttle_min_delay": 0.35,
   "throttle_max_delay": 1.1,
   "throttle_concurrency": 2,
@@ -463,6 +477,21 @@ token 是 JWT，`status` 命令会显示到期时间（通常 24 小时）。过
 ```
 
 **这个文件里存着登录凭据，不要提交到 git、不要发给别人。**
+
+---
+
+## 版本 3.0（本次发布）
+
+相对上游原版的一次大改版，重点是把「能用」做成「能天天用」：
+
+- **图形界面**：考试列表 / 我的试卷 / 试卷库(全国) / 错题本 / 设置 五页签；七维筛选、跨筛选勾选、行内「导出」、高 DPI 适配。
+- **试卷库(全国)**：对接 App 移动端接口，多学科 × 多地区 × 多年份批量下载，`--list-only` 先看清单；AT/AX-UI 可从抓包目录一键提取。
+- **四种导出格式**：JSON / Markdown / Word / PDF 任意勾选，图片落本地并相对引用。
+- **排版版 PDF**：文字与图片混排，答题卡扫描页按 A4 横版满页铺满并叠页码；整场考试产出合订本 `exam.pdf`。
+- **公式可靠性**：修复「一条公式被拆成多个 span → `$a$$b$`」与「句中 `$$` 导致 Typora 显示源码」两类问题；整行复杂公式才升 `$$…$$`。
+- **CLI 与 GUI 完全对齐**：同一套筛选维度与导出链路；列表命令支持 `--json` / `--json-raw`，可 `|` 给 `export-* --ids-from -`。
+- **限速与熔断**：随机间隔 + 并发上限 + 退避重试；遇 429 / token 失效整体停止（`RiskStop`），不会把账号刷进风控。
+- **发布形态**：`zhixue-cli.exe` / `zhixue-gui.exe` 两个单文件（Python 与 PyMuPDF 已打包；pandoc / Chrome 为外部依赖，缺失时自动降级）。
 
 ---
 
@@ -487,7 +516,10 @@ token 是 JWT，`status` 命令会显示到期时间（通常 24 小时）。过
 - 图形界面的「从 Chrome 自动获取」依赖本机浏览器；在无桌面的服务器上请用 `login` + 手动 token。
 - 图形界面若整体发虚，说明进程没拿到 DPI 感知（极少数被外部启动器注入 `__COMPAT_LAYER` 的情况）；直接在 cmd/PowerShell 里跑 `python zhixue_downloader.py --gui` 即可。
 - 试卷库/错题本的下拉框在「加载全部试卷」之后才有内容——选项是从已加载的试卷里统计出来的。
-- 智学网网页端没有「试卷库」入口（菜单只有 首页/网校/练习中心/错题本），App 版试卷库走移动端专有接口；本工具的试卷库 = 「我的考试」里出现过的试卷，不是全国题库。
+- 导出的 Markdown 里，`$$…$$` 必须是**独占一行**才会被 Typora/VSCode 识别；工具已保证这一点，手工编辑时别把 `$$` 写进句子中间。
+- 单文件 exe 启动要解压到 `%TEMP%`；系统临时目录不可写时会报 `Could not create temporary directory!`，把 `TMP`/`TEMP` 指到可写目录即可。
+- 智学网**网页端没有试卷库入口**；「试卷库(全国)」走的是 App 的移动端接口，需要 AT / AX-UI（约 10 天过期，重新抓包即可）。
+- 公式里的 `\text{}`、`\overrightarrow{}`、`\begin{cases}` 等宏，Typora 自带 KaTeX 不全部支持；报「Undefined control sequence」时是**阅读器**的限制，md 内容本身是合法 LaTeX（导出 PDF/Word 走 Chrome/Word 排版，不受此影响）。
 
 ---
 
