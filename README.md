@@ -479,6 +479,12 @@ token 是 JWT，`status` 命令会显示到期时间（通常 24 小时）。过
 
 ---
 
+## 下载
+
+- **安装版（推荐）**：[`zhixue-downloader-v3.0-setup.exe`](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.0) —— 双击安装，可选目录/桌面快捷方式，自带卸载
+- **绿色版**：`zhixue-downloader-v3.0-win64.zip` —— 解压即用
+- 发布页：<http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.0>
+
 ## 版本 3.0（本次发布）
 
 相对上游原版的一次大改版，重点是把「能用」做成「能天天用」：
