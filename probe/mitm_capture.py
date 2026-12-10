@@ -182,8 +182,7 @@ class Capture:
         if ctx is not None:
             ctx.log.info(f"[zx] 抓包输出目录: {os.path.join(self.capdir, stamp)}")
             ctx.log.info(
-                "[zx] 手机 Wi-Fi 代理指向本机 8080，浏览器访问 http://mitm.it 装证书，"
-                "然后到 App「试卷库」把筛选条件逐个点一遍"
+                "[zx] 手机流量已接入（Wi-Fi 代理或 WireGuard），到 App「试卷库」把筛选条件逐个点一遍"
             )
 
     # ---- 请求 ----

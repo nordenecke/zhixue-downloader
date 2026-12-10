@@ -1,0 +1,17 @@
+{
+ "errorCode": 0,
+ "errorInfo": "操作成功",
+ "result": [
+  {
+   "desc": "Report_https",
+   "icon": "",
+   "id": 0,
+   "linkUrl": "",
+   "name": "zxb",
+   "order": 0,
+   "otherInfo": "{\"productParams\":{\"module\": \"zxb_entry_exam_report\",\"url\":\"https://www.zhixue.com/htmStudentReport/#/report\",\"webViewType\":\"WKWebView\"}, \"openMode\":\"web\"}",
+   "status": 1,
+   "title": "H5报告-https"
+  }
+ ]
+}

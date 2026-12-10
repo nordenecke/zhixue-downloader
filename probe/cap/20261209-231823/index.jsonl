@@ -1,0 +1,1 @@
+{"seq": 1, "method": "POST", "url": "http://log.zhixue.com:9120/httpLog/appRunLog/batchCreate", "status": 500, "ctype": "application/json;charset=UTF-8", "score": 0, "file": "flows/0001_POST_httplog_apprunlog_batchcreate.json"}

@@ -213,9 +213,25 @@ token 是 JWT，`status` 命令会显示到期时间（通常 24 小时）。过
 ### 方案 A：mitmproxy（推荐，已配好脚本）
 
 ```bat
-:: 一条命令起代理（也可以用 probe\run_capture.cmd 双击运行）
-python -c "from mitmproxy.tools.main import mitmdump; mitmdump()" -p 8080 -s probe/mitm_capture.py --set capdir=probe/cap
+:: 双击 probe\run_capture.cmd 即可；等价命令：
+python probe\capture_launcher.py
+
+:: 只看诊断和步骤、不起代理（排查连不上时用）
+python probe\capture_launcher.py --dry-run
+
+:: Android 走 USB，绕开 Wi-Fi 和防火墙
+python probe\capture_launcher.py --adb
 ```
+
+启动器会打印本机 IP、标注哪个是手机该填的、并自检防火墙。**手机连不上 90% 是 Windows 防火墙**：Wi-Fi 被识别成「公用网络」时默认禁止入站，在管理员 PowerShell 里放行一次即可：
+
+```powershell
+New-NetFirewallRule -DisplayName "zx-capture-8080" -Direction Inbound -Protocol TCP -LocalPort 8080 -Action Allow -Profile Any
+# 或者把 Wi-Fi 改成专用网络（首次监听时会弹「允许访问」）
+Set-NetConnectionProfile -InterfaceAlias WLAN -NetworkCategory Private
+```
+
+验证连通性：手机浏览器打开 `http://<电脑IP>:8080`，能看到 mitmproxy 的报错页就说明通了（不是 `http://mitm.it`）。
 
 1. 手机与电脑连同一个 Wi-Fi，手机 HTTP 代理设成「电脑 IP:8080」（`ipconfig` 看 IPv4）。
 2. 手机浏览器打开 `http://mitm.it` 装证书：Android 装「user 证书」够先用；iOS 装完还要去「设置 → 通用 → 关于本机 → 证书信任设置」打开完全信任。
@@ -232,6 +248,43 @@ Chrome/Edge F12 → Network → 操作一遍 → 右键「Save all as HAR with c
 ```bash
 python probe/har_extract.py capture.har -o probe/cap/har
 python probe/cap_report.py probe/cap/har --show-keys
+```
+
+### App 绕过系统代理时（已确认智学网会绕过）
+
+2026-12-09 实测：智学网 App 的原生接口（`www.zhixue.com` / `app.zhixue.com`）**不走系统代理**，
+代理模式下只能看到它的日志上报（`log.zhixue.com:9120`）。两种办法：
+
+**办法 1：WireGuard 模式（能直接看到 HTTPS 明文）**
+
+```bash
+python probe\capture_launcher.py --wg
+# 或 .\probe\run_capture.cmd --wg
+```
+
+首次要放行 UDP 入站（管理员 PowerShell 执行一次）：
+
+```powershell
+New-NetFirewallRule -DisplayName "zx-capture-wg" -Direction Inbound -Protocol UDP -LocalPort 51820 -Action Allow -Profile Any
+```
+
+然后手机装 WireGuard → + → 扫终端里的二维码 → 连上；**手机 Wi-Fi 代理要关掉**（VPN 已经接管流量）。
+
+**办法 2：不用解密 HTTPS，读 App 自己的登录日志（最省事）**
+
+App 会把每个网络请求的 URL 明文写进运行日志，再用 HTTP 上报到
+`log.zhixue.com:9120/httpLog/appRunLog/batchCreate`（这条路走系统代理，不需要证书）。
+开着代理模式在 App 里点一遍试卷库，等 1～2 分钟让它批量上报，然后：
+
+```bash
+python probe/log_urls.py probe/cap/<抓包目录>
+```
+
+会列出 App 真实调过的全部接口，并把 App 的 JWT 存到 `app_token.txt`。App 的 token 与网页
+`XToken` 不通用（JWT 里 `uid` 是 40 位 hex，有效期约 24 小时），可以拿它直接试接口：
+
+```bash
+python probe/app_api_probe.py --cap probe/cap/<抓包目录>
 ```
 
 ### 抓不到时的排查

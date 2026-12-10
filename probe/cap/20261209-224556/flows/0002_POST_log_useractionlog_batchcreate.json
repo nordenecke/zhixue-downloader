@@ -1,0 +1,32 @@
+{
+  "seq": 2,
+  "time": "2026-12-09 22:49:10",
+  "method": "POST",
+  "url": "https://www.zhixue.com/log/userActionLog/batchCreate",
+  "status": 200,
+  "request_headers": {
+    "Content-Type": "application/octet-stream",
+    "Content-Length": "1193",
+    "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 10; ELE-AL00 Build/HUAWEIELE-AL00)",
+    "Host": "www.zhixue.com",
+    "Connection": "Keep-Alive",
+    "Accept-Encoding": "gzip"
+  },
+  "request_body": "\u001f\b\u0000\u0000\u0000\u0000\u0000\u0000\u0000íOoãD\u0014À¿\n2×6±ã½ lÝuÚ¸*iP·+Ë±'É$þ·¶C\u0012WX$8±\u0015 ±\u0012\u0007\u0010\u0002!¤¥G$`ù2¨M÷ÄW`&vKÓ´´dAJarh2ï=Ïø½ù½ñzö93\btÓEÜ\u001awüü§£\u0017ßN^>ãV¨t\u0007\u0011ö=¢(zvècÛ9%ÇK¼Bô­Ðôl¢ºß(6Ë\u001a\u0011X]ÓóCD\u0010\u0002\b\u0000Dèø[{¸ÏY!2cTÇt\u001c(«Â\u0017$\u0019\u0005qs}{àÐáÉ\u0006¹\u0000{äB?(ù6\u0015¾DÚ»(Ô¼¶OºÛç¦Võq@\r\"7\"úh`Y(h;ûµÂ\r\"\u0014bzP\u0004ôCoJ\u0010\u0015¨ªr¨c¿¨sh\\\u0001èí\"ÞÂ\u001dXÃ¥J·uÏ¢m­hPÇ\u00155G Ù¬\u0011¡6®&;=½Y\u001eïö´Âî½òHç·]½g»º«Áêz××kp·×\u0018Vë\u000e®6+¸ZÒ\"ÍÝ)X%MªÖ-QïõGÕzQ¨ØlÞ\u0005ZÏ\u001féIßZ×Þ³íZNÐ\u0003ûNåA+°ùÀfycÐ\tJwu)´â¶9Õ¶\u0005ÚvRã\u000e÷Äa2Sý\u001fp'7íªy;X¹\u0002&ÈËà\u001cLác#0;È0­2<C\u0014sDQÛ,\u000bÈ]üb,©;\u000b\u0013¢\u0000ù\u001c!}»\u001fOgÚ0±\u0011Å\u0003{|-%8ÒÑ(ãp®»\rÏº³8>r\u0011ë8\u0017¨áç¨\tQä\u000fB\u000bÕÍÎtÔ\u0007ÅmãNQ×ËÛÆý­jÙ íëa:íD³éCîá\u001eÇ\u000b\u0005¨÷¸G\fµeugQÔxu¦0JFÃ\u0011ÄE\ba£ØÄ\u0017±_¬âi\u001cä!E2N«%@ï)¤UZ7h-ï¹$±\u001c3rïæ]¿\u001dïÆîj2Z\r\u0011¹È³óoæÑöië­Ø÷\u0019îà\b\u0013s\u001c÷\u0006\u0000\b6 _¼:.ñ;5\"ÚÜòiNýé¦è|d~ó©Ø\"Á9¢dÂ ôßÁ\u001eMæS\u0005L\u0015h\u0014ð6.\u001f/\u0002T5\u000b2©3´Ý2#ÔD­¬hÏTäÏ5-oR1Å\u001cn;ã\u0018õsÈ\tÒ)ÏE®\u0019Æ\u000e2C\u000f{ìªÑ|BÖãøR\u001d[ÕE×\"IPÙº:«ÿú¡7ÝxÑg\u0014/C\u0006Å²ºó\u001aP(7ÝlÍ³Á6[·Ç\b\u0004Y 8KÈè²Å\u001b8\u000e\u000b /\u0015 (@ý?¥ØÕ¨@¾1!l\u0011¾Íî,H\bÙFB­!+\t\u0011\"±êA1\u0007Ä\u001e,+\bE\tJ\u0002«î\u0017\u000f LÌø\u001b¼úÏ®©U^PQ¡ \u00002.}#ß6±¦1\rC?¤¯ð\u0007±ï1¶Ò×¸ãÏ\u000f©Ø²ü\u0017¶ë·\u001cÌ²siÝY\f.\tHª ÿCç*Î ¼|6ùùW>?9<üý\u000fO\u000e|÷ôèã>xzrøÙoï¾7sàb\u0006LF×Rº³ ]\u0002àÅ,]®Wß\u0013¢L¾|r\u001e°_?9zÿã\u0017_O¾úáÌavËÜY\u00103²{-Hl\u0011ctý+t©\u0002dVÀ.\u001c@\nÂk§g2bÙùÎÎG\u0004èÏcÆN\tº¾ª\u0004 zH%=]üFy³¼ZÜ\u0004;ø\u0003È¢d\u000b¯,\u0000\u0000",
+  "response_headers": {
+    "Date": "Wed, 09 Dec 2026 14:49:10 GMT",
+    "Content-Type": "application/json;charset=UTF-8",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "Set-Cookie": "aliyungf_tc=6743c7137a9cae8696eb0ce1ec8aeace581f029297baf39454317b4554ec5195; Path=/; HttpOnly, JSESSIONID=8BB6738E0989CA6995BB721DAE5F8452; Path=/log/; Secure; HttpOnly",
+    "Server": "Tengine",
+    "userEnv": "online",
+    "ZXChecksum": "1",
+    "Strict-Transport-Security": "max-age=31536000;"
+  },
+  "content_type": "application/json;charset=UTF-8",
+  "response_body": {
+    "errorCode": 0
+  },
+  "score": 0
+}

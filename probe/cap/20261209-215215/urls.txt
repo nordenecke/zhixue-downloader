@@ -1,0 +1,57 @@
+https://ali-bg.zhixue.com/api-parentErrorBook/app/errorbook/parent/getErrorBookTopicIncNum
+    /api-parentErrorBook/app/errorbook/parent/getErrorBookTopicIncNum?token=<JWT>
+https://ali-bg.zhixue.com/api-parentReport/app/home/diagnosePlan/subjectPermission
+    /api-parentReport/app/home/diagnosePlan/subjectPermission?token=<JWT>
+https://ali-bg.zhixue.com/api-parentReport/myPage/getMyOrderPkgInfo
+    /api-parentReport/myPage/getMyOrderPkgInfo?studentId=1500000100275880990&token=<JWT>
+https://ali-bg.zhixue.com/api-parentReport/stuGoods/list
+    /api-parentReport/stuGoods/list?token=<JWT>
+https://ali-bg.zhixue.com/api-parentReport/taskCenter/getStudentTotalCredit
+    /api-parentReport/taskCenter/getStudentTotalCredit?token=<JWT>
+https://app.zhixue.com/study/home/getSysConfig
+    /study/home/getSysConfig?childrenId=1500000100275880990&token=<JWT>
+https://app.zhixue.com/study/home/menu
+    /study/home/menu?token=<JWT>&tag=PAR_COMPANION_STUDY
+    /study/home/menu?token=<JWT>&tag=STU_APP_REPORT
+    /study/home/menu?token=<JWT>&tag=STU_ZXB_SOBOT
+https://www.zhixue.com/api-study-route/route/remake/index/courseDelivery
+    /api-study-route/route/remake/index/courseDelivery?schoolId=2300000001000059358&gradeCode=12&token=<JWT>
+https://www.zhixue.com/apppocket/app/authorization/getAuthorizationStatus
+    /apppocket/app/authorization/getAuthorizationStatus?token=<JWT>
+https://www.zhixue.com/apppocket/app/common/getNewMenuList
+    /apppocket/app/common/getNewMenuList
+https://www.zhixue.com/apppocket/app/common/getUserCertifyInfo
+    /apppocket/app/common/getUserCertifyInfo?token=<JWT>
+https://www.zhixue.com/apppocket/course/getGoodCoursesForContainer
+    /apppocket/course/getGoodCoursesForContainer
+https://www.zhixue.com/apppocket/course/user/getRemindOfAttendCourse
+    /apppocket/course/user/getRemindOfAttendCourse
+https://www.zhixue.com/container/app/checkModuleUpdate
+    /container/app/checkModuleUpdate?tag=APP_MODULE_UPDATE_TAG&token=<JWT>
+https://www.zhixue.com/container/app/common/getBannerList
+    /container/app/common/getBannerList?token=<JWT>&hasDefault=false&tag=PAR_APP_ADV
+https://www.zhixue.com/container/app/common/getModuleList
+    /container/app/common/getModuleList
+https://www.zhixue.com/container/app/common/getMyHasNewMessages
+    /container/app/common/getMyHasNewMessages
+https://www.zhixue.com/container/app/common/getNewBannerList
+    /container/app/common/getNewBannerList?token=<JWT>&hasDefault=true&tag=HOME_HEAD_CARD
+https://www.zhixue.com/container/app/common/getPopupsList
+    /container/app/common/getPopupsList?tag=STU_APP_DEFAULT&token=<JWT>
+https://www.zhixue.com/container/app/config/getEntryConfig
+    /container/app/config/getEntryConfig
+https://www.zhixue.com/container/app/config/getParentAppEntryConfig
+    /container/app/config/getParentAppEntryConfig
+https://www.zhixue.com/container/app/getAppConfig
+    /container/app/getAppConfig?token=<JWT>
+https://www.zhixue.com/container/app/getAppConfigByCode
+    /container/app/getAppConfigByCode?code=HTTPDNS_ENABLE
+    /container/app/getAppConfigByCode?code=HTTPDNS_ENABLEerror
+https://www.zhixue.com/container/app/getProtocol
+    /container/app/getProtocol
+https://www.zhixue.com/container/app/login/casLogin
+    /container/app/login/casLogin
+https://www.zhixue.com/container/app/sns/getMyHasNewPost
+    /container/app/sns/getMyHasNewPost
+https://www.zhixue.com/zhixuebao/base/common/getUserInfo
+    /zhixuebao/base/common/getUserInfo?token=<JWT>
