@@ -44,6 +44,18 @@ MULTI_SPACE = re.compile(r"[ \t\u00a0]{2,}")
 BLANK_LINES = re.compile(r"\n{3,}")
 
 
+# 判定 data-latex 里装的是不是公式：靠 LaTeX 特征，而不是长度。
+# （旧实现用「长度 > 120 就当纯文本」，于是 \begin{cases} 这类长公式直接丢了 $…$ 包裹，
+#  Typora/VSCode 里就原样显示 \frac、\overrightarrow。）
+_MATH_SIGNALS = re.compile(r"\\[A-Za-z]+|\\begin\{|\^\{|_\{|\\frac|\\sqrt")
+
+
+def _looks_like_math(text: str) -> bool:
+    if not text or len(text) > 800:
+        return False
+    return bool(_MATH_SIGNALS.search(text))
+
+
 def latex_from_img(attrs: dict) -> str:
     raw = attrs.get("data-latex") or ""
     if not raw:
@@ -51,8 +63,13 @@ def latex_from_img(attrs: dict) -> str:
     text = unquote(raw)
     if not text:
         return ""
-    # 智学网的公式图常把整段文字也走 latex，过长的不当公式处理
-    return f"${text}$" if len(text) <= 120 else text
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return ""
+    if _looks_like_math(text):
+        return f"${text}$"
+    # 兜底：OCR 出来的整段文字（没有 LaTeX 特征）保持纯文本
+    return text
 
 
 class _Converter(HTMLParser):
@@ -348,16 +365,26 @@ def _wants_display(body: str, threshold: int = 60) -> bool:
 _INLINE_MATH = re.compile(r"(?<!\$)\$(?!\$)([^$\n]{1,600}?)(?<!\$)\$(?!\$)")
 
 
+WHOLE_LINE_MATH = re.compile(r"^(?<!\$)\$(?!\$)([^$\n]{1,600}?)(?<!\$)\$(?!\$)$")
+
+
 def promote_display_math(text: str, threshold: int = 60) -> str:
-    """把复杂的行内 $…$ 提升成行间 $$…$$；短公式原样保留。"""
+    """把**独占一行**的复杂行内公式提升成行间 $$…$$。
+
+    句子里夹着的公式一律保持 `$…$`：Typora / VSCode 的数学解析器只认「$$ 独占一行」
+    的行间块，写在句子中间的 `则$$…$$，取…` 会整段退化成源码（这是线上反馈的坑）。
+    """
     if "$" not in text:
         return text
-
-    def _sub(match: "re.Match[str]") -> str:
-        body = match.group(1)
-        return f"$${body.strip()}$$" if _wants_display(body, threshold) else match.group(0)
-
-    return _INLINE_MATH.sub(_sub, text)
+    out: List[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        match = WHOLE_LINE_MATH.match(stripped)
+        if match and _wants_display(match.group(1), threshold):
+            out.extend(["$$", match.group(1).strip(), "$$"])
+        else:
+            out.append(line)
+    return "\n".join(out)
 
 
 IMG_MD = re.compile(r"!\[([^\]]*)\]\((https?://[^)\s]+)\)")
