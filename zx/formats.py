@@ -407,8 +407,12 @@ def split_markers(text: str) -> List[Tuple[str, str]]:
     return segments
 
 
-def merge_pdfs(paths: Sequence[Path], dest: Path) -> int:
-    """按顺序合并 PDF，返回总页数。"""
+def merge_pdfs(paths: Sequence[Path], dest: Path, page_numbers: bool = True) -> int:
+    """按顺序合并 PDF，返回总页数。
+
+    ``page_numbers``：给横向（扫描件）页右上角叠一个很小的「n / 总数」水印，
+    不影响满页排版——只是叠加在图片上，不参与布局。
+    """
     import fitz  # PyMuPDF
 
     out = fitz.open()
@@ -416,8 +420,27 @@ def merge_pdfs(paths: Sequence[Path], dest: Path) -> int:
         for part in paths:
             with fitz.open(str(part)) as doc:
                 out.insert_pdf(doc)
+        total = out.page_count
+        if page_numbers:
+            for i in range(total):
+                page = out[i]
+                if page.rect.width <= page.rect.height:
+                    continue  # 只给横向扫描页加，竖版文字页保持干净
+                label = f"{i + 1} / {total}"
+                size = 8.0
+                width = fitz.get_text_length(label, fontname="helv", fontsize=size)
+                x = page.rect.width - 8 - width
+                y = page.rect.height - 7
+                page.insert_text(
+                    (x, y),
+                    label,
+                    fontname="helv",
+                    fontsize=size,
+                    color=(0.45, 0.45, 0.45),
+                    fill_opacity=0.75,
+                )
         out.save(str(dest))
-        return out.page_count
+        return total
     finally:
         out.close()
 
