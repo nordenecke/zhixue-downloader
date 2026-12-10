@@ -183,6 +183,8 @@ python zhixue_downloader.py [--config 路径] [--gui]
 
 ### 试卷库(全国)：App 题库
 
+每行最右边有「导出」列，点一下只下这一份（勾选多行再点「导出选中试卷」则批量）；按当前格式设置与目录树规则输出。
+
 App 里的试卷库是移动端接口（`api.zzclass.com/api-rr/secretpaper/zx/*`），网页登录态调不到，需要抓一次手机上的请求拿到 **AT**（JWT，约 10 天有效）与 **AX-UI**（设备号）：
 
 ```bash

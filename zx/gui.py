@@ -193,7 +193,10 @@ class CheckTree(ttk.Frame):
         self._values: Dict[str, Dict[str, Any]] = {}
         self._payload: Dict[str, Any] = {}
         self.tree.bind("<Button-1>", self._on_click, add="+")
+        self.tree.bind("<Motion>", self._on_motion, add="+")
         self.on_change: Optional[Callable[[], None]] = None
+        #: (iid, "#列号") -> True 表示已处理，别再做默认动作
+        self.on_cell_click: Optional[Callable[[str, str], bool]] = None
 
     # -- 数据 ---------------------------------------------------------------
     def add(self, iid: str, values: Dict[str, Any], payload: Any = None, checked: bool = False) -> None:
@@ -246,16 +249,38 @@ class CheckTree(ttk.Frame):
             self.on_change()
 
     # -- 事件 ---------------------------------------------------------------
+    def column_id(self, key: str) -> str:
+        """列 key → Treeview 的 "#n" 标识。"""
+        keys = [c[0] for c in self.columns]
+        return f"#{keys.index(key) + 1}" if key in keys else ""
+
     def _on_click(self, event) -> Optional[str]:
         if self.tree.identify_region(event.x, event.y) != "cell":
-            return None
-        if self.tree.identify_column(event.x) != "#1":
             return None
         iid = self.tree.identify_row(event.y)
         if not iid:
             return None
-        self.set_checked(iid, self._values[iid].get("sel") != "☑")
-        return "break"
+        column = self.tree.identify_column(event.x)
+        if column == "#1":
+            self.set_checked(iid, self._values[iid].get("sel") != "☑")
+            return "break"
+        if self.on_cell_click is not None and self.on_cell_click(iid, column):
+            return "break"
+        return None
+
+    def _on_motion(self, event) -> None:
+        """鼠标移到可点击的「导出」列时换成手型。"""
+        if self.on_cell_click is None:
+            return
+        target = ""
+        if self.tree.identify_region(event.x, event.y) == "cell":
+            column = self.tree.identify_column(event.x)
+            if column and column != "#1":
+                target = "hand2"
+        try:
+            self.tree.configure(cursor=target)
+        except tk.TclError:
+            pass
 
 
 # ---------------------------------------------------------------- 主窗口
@@ -539,10 +564,12 @@ class App(tk.Tk):
                 ("topics", "题数", 60, "center"),
                 ("score", "总分", 70, "center"),
                 ("year", "年份", 70, "center"),
+                ("op", "导出", 52, "center"),
             ],
             scale=self.scale,
         )
         self.lib_tree.on_change = self.refresh_library_count
+        self.lib_tree.on_cell_click = self._on_library_cell
         self.lib_tree.pack(fill="both", expand=True)
 
     # ---- 数据 -----------------------------------------------------------
@@ -738,6 +765,7 @@ class App(tk.Tk):
                     "topics": str(paper.topic_count or ""),
                     "score": "",
                     "year": ms_to_text(paper.date_ms)[:4] if paper.date_ms else "",
+                    "op": "导出",
                 },
                 payload=paper,
             )
@@ -748,6 +776,19 @@ class App(tk.Tk):
         selected = self.lib_tree.checked_count() if total else 0
         self.lib_count.configure(text=f"共 {total} 份 · 已选 {selected}")
 
+    def _on_library_cell(self, iid: str, column: str) -> bool:
+        """点「导出」列 = 只导出这一份试卷。"""
+        if column != self.lib_tree.column_id("op"):
+            return False
+        paper = self.lib_tree.payload(iid)
+        if paper is None:
+            return False
+        if self._busy:
+            self.log("还有任务在跑，先等它结束")
+            return True
+        self._export_papers([paper], "导出单份")
+        return True
+
     def on_export_library(self) -> None:
         iids = self.lib_tree.checked()
         if not iids:
@@ -755,6 +796,11 @@ class App(tk.Tk):
             return
         papers = [self.lib_tree.payload(iid) for iid in iids]
         papers = [p for p in papers if p is not None]
+        self._export_papers(papers, "导出试卷库")
+
+    def _export_papers(self, papers: List[Any], task_name: str) -> None:
+        if not papers:
+            return
         root = self.config_data.output_dir / "paperlib"
         grade_name = self.lib_grade.get()
         province_name = self.lib_province.get()
@@ -792,9 +838,11 @@ class App(tk.Tk):
                 self.log(f"  ✗ {paper.title}：{reason}")
             self.set_progress(len(papers), len(papers))
             pdfs = sum(1 for r in index if r.get("pdf_bytes"))
-            self.log(f"导出试卷库结束：成功 {len(index)} 份（PDF {pdfs} 个），失败 {len(failed)} 份 → {root}")
+            self.log(
+                f"{task_name}结束：成功 {len(index)} 份（PDF {pdfs} 个），失败 {len(failed)} 份 → {root}"
+            )
 
-        self.run_task(work, "导出试卷库")
+        self.run_task(work, task_name)
 
     def _build_error_tab(self) -> None:
         tab = ttk.Frame(self.notebook, padding=8)
