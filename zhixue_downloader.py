@@ -28,13 +28,19 @@ import threading
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import requests
 from tqdm import tqdm
 
 from zx.api import AuthError, ZhixueClient, ZhixueError, jwt_expiry
 from zx.config import Config
+from zx.labels import (
+    exam_type_label,
+    exam_year_label,
+    grade_from_exam_name,
+    region_label,
+)
 from zx.throttle import RiskStop
 from zx.export import ExportOptions, export_exam, export_single_paper
 
@@ -509,6 +515,159 @@ def export_options(cfg: Config, args: argparse.Namespace) -> ExportOptions:
     )
 
 
+# --------------------------------------------------------------------------- #
+# 列表 / 过滤 / 输出（GUI 与 CLI 共用同一套标签规则）
+# --------------------------------------------------------------------------- #
+def _multi(value: Any) -> List[str]:
+    """--subject 数学,物理 或重复传参都支持。"""
+    if not value:
+        return []
+    items: List[str] = []
+    for chunk in value if isinstance(value, (list, tuple)) else [value]:
+        items.extend(part.strip() for part in str(chunk).split(",") if part.strip())
+    return items
+
+
+def _hit(text: str, patterns: Sequence[str]) -> bool:
+    if not patterns:
+        return True
+    low = (text or "").lower()
+    return any(p.lower() in low for p in patterns)
+
+
+def make_rows(cfg: Config, client: ZhixueClient, args: argparse.Namespace,
+              need_errors: Optional[bool] = None) -> List[Dict[str, Any]]:
+    """把 (考试, 试卷) 摊平成可过滤、可序列化的行；GUI 的列含义与此一致。"""
+    exams = load_exams(cfg, client, int(getattr(args, "years", 3) or 3))
+    exam_years = _multi(getattr(args, "exam_year", None))
+    exam_types = _multi(getattr(args, "type", None))
+    subjects = _multi(getattr(args, "subject", None))
+    grades = _multi(getattr(args, "grade", None))
+    regions = _multi(getattr(args, "region", None))
+    schools = _multi(getattr(args, "school", None))
+    keyword = str(getattr(args, "keyword", None) or "").strip()
+    limit = int(getattr(args, "limit", 0) or 0)
+
+    profile: Dict[str, Any] = {}
+    try:
+        profile = client.account_profile()
+    except Exception:  # noqa: BLE001 - 画像拿不到就按考试名兜底
+        profile = {}
+    profile_grade = str(profile.get("gradeName") or "")
+    profile_school = str(profile.get("schoolName") or "")
+    profile_region = region_label(str(profile.get("schoolCode") or "")) if profile else ""
+
+    rows: List[Dict[str, Any]] = []
+    for exam in exams:
+        exam_id = str(exam.get("examId") or "")
+        exam_name = str(exam.get("examName") or "")
+        grade = profile_grade or grade_from_exam_name(exam_name)
+        region = profile_region
+        school = profile_school
+        year = exam_year_label(exam)
+        etype = exam_type_label(exam)
+        if not _hit(year, exam_years) or not _hit(etype, exam_types):
+            continue
+        if not _hit(grade, grades) or not _hit(region, regions) or not _hit(school, schools):
+            continue
+        if keyword and not (_hit(exam_name, [keyword])):
+            # 关键词也可能只命中试卷名，交给下面按试卷再判一次
+            pass
+        try:
+            papers = client.papers(exam_id)
+        except ZhixueError as exc:
+            print(f"跳过《{exam_name}》：{exc.message}", file=sys.stderr)
+            continue
+        for paper in papers:
+            subject = str(paper.get("subjectName") or "")
+            paper_name = str(paper.get("paperName") or "")
+            if not _hit(subject, subjects):
+                continue
+            if keyword and not (_hit(paper_name, [keyword]) or _hit(exam_name, [keyword])
+                                or _hit(subject, [keyword])):
+                continue
+            if need_errors is not None:
+                try:
+                    topics = client.error_book(exam_id, str(paper.get("paperId")))
+                except ZhixueError:
+                    continue
+                if bool(topics) != bool(need_errors):
+                    continue
+                error_count = len(topics)
+            else:
+                error_count = None
+            rows.append(
+                {
+                    "examId": exam_id,
+                    "examName": exam_name,
+                    "paperId": str(paper.get("paperId") or ""),
+                    "paperName": paper_name,
+                    "subject": subject,
+                    "grade": grade,
+                    "year": year,
+                    "region": region,
+                    "school": school,
+                    "examType": etype,
+                    "examDate": format_time(exam.get("examCreateDateTime")),
+                    "userScore": paper.get("userScore"),
+                    "standardScore": paper.get("standardScore"),
+                    "errorCount": error_count,
+                }
+            )
+            if limit and len(rows) >= limit:
+                return rows
+    return rows
+
+
+def emit_rows(rows: Sequence[Dict[str, Any]], args: argparse.Namespace, columns) -> None:
+    """--json 时只吐 JSON（便于管道），否则打印表格。"""
+    if getattr(args, "json", False):
+        print(_json_text(list(rows), args))
+        return
+    for i, row in enumerate(rows, 1):
+        cells = [str(row.get(key) or "") for key in columns]
+        print(f"{i:3d}. " + "  ".join(c for c in cells if c))
+
+
+def _json_text(payload: Any, args: argparse.Namespace) -> str:
+    """默认 ASCII 转义：Windows 控制台/管道任何编码下都不会乱码；--json-raw 保留中文。"""
+    ensure_ascii = not getattr(args, "json_raw", False)
+    return json.dumps(payload, ensure_ascii=ensure_ascii)
+
+
+def _log(args: argparse.Namespace, msg: str) -> None:
+    """--json 时把过程日志写到 stderr，保证 stdout 只有 JSON。"""
+    print(msg, file=sys.stderr if getattr(args, "json", False) else sys.stdout, flush=True)
+
+
+def read_ids(source: str) -> List[Dict[str, str]]:
+    """从文件/stdin 读取要导出的 (examId, paperId)：支持 JSON 数组、JSON 行、examId paperId。"""
+    raw = sys.stdin.read() if source == "-" else Path(source).expanduser().read_text(encoding="utf-8")
+    text = raw.strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        data = json.loads(text)
+        return [
+            {"examId": str(d.get("examId") or ""), "paperId": str(d.get("paperId") or "")}
+            for d in data
+            if isinstance(d, dict)
+        ]
+    out: List[Dict[str, str]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("{"):
+            d = json.loads(line)
+            out.append({"examId": str(d.get("examId") or ""), "paperId": str(d.get("paperId") or "")})
+            continue
+        parts = re.split(r"[\s,:]+", line)
+        if len(parts) >= 2:
+            out.append({"examId": parts[0], "paperId": parts[1]})
+    return out
+
+
 def resolve_root(cfg: Config, args: argparse.Namespace) -> Path:
     raw = getattr(args, "root", None)
     return Path(raw).expanduser() if raw else cfg.output_dir
@@ -536,22 +695,169 @@ def cmd_exams(cfg: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_papers(cfg: Config, args: argparse.Namespace) -> int:
+    """列出「我的试卷」并支持学科/年级/年份/地区/类型/学校/关键词过滤。"""
+    client = ensure_client(cfg)
+    rows = make_rows(cfg, client, args)
+    emit_rows(rows, args, ("examDate", "subject", "grade", "paperName", "year", "examType"))
+    _log(args, f"共 {len(rows)} 份试卷。")
+    return 0
+
+
+def cmd_errors(cfg: Config, args: argparse.Namespace) -> int:
+    """列出有错题本的试卷（等同 GUI「错题本」页的扫描结果）。"""
+    client = ensure_client(cfg)
+    rows = make_rows(cfg, client, args, need_errors=True)
+    emit_rows(rows, args, ("examDate", "subject", "paperName", "errorCount", "examName"))
+    _log(args, f"共 {len(rows)} 份含错题的试卷。")
+    return 0
+
+
+def _exams_index(cfg: Config, client: ZhixueClient, args: argparse.Namespace) -> Dict[str, Dict[str, Any]]:
+    exams = load_exams(cfg, client, int(getattr(args, "years", 3) or 3))
+    return {str(e.get("examId") or ""): e for e in exams}
+
+
+def run_exports(cfg: Config, client: ZhixueClient, rows, root: Path,
+                options: ExportOptions, args: argparse.Namespace, kind: str) -> int:
+    """按行导出试卷 / 错题本（GUI 里「导出选中」的 CLI 版）。"""
+    exams = _exams_index(cfg, client, args)
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for row in rows:
+        grouped.setdefault(row["examId"], []).append(row)
+    total = images = topics = 0
+    failures: List[Dict[str, str]] = []
+    for exam_id, items in grouped.items():
+        exam = exams.get(exam_id) or {"examId": exam_id, "examName": items[0]["examName"]}
+        try:
+            papers = {str(p.get("paperId")): p for p in client.papers(exam_id)}
+        except ZhixueError as exc:
+            failures.append({"paperId": "", "paperName": items[0]["examName"], "reason": exc.message})
+            continue
+        for row in items:
+            paper = papers.get(row["paperId"]) or {
+                "paperId": row["paperId"], "paperName": row["paperName"],
+                "subjectName": row["subject"],
+            }
+            _log(args, f">>> {row['examName']} / {row['subject']} {row['paperName']}")
+            try:
+                result = export_single_paper(client, exam, paper, root, options,
+                                             lambda m: _log(args, m))
+            except ZhixueError as exc:
+                failures.append({"paperId": row["paperId"], "paperName": row["paperName"],
+                                 "reason": exc.message})
+                continue
+            total += 1
+            images += result.images
+            topics += result.topics
+    summary = {
+        "kind": kind, "papers": total, "images": images, "topics": topics,
+        "failed": len(failures), "failures": failures, "root": str(root),
+    }
+    if getattr(args, "json", False):
+        print(_json_text(summary, args))
+    else:
+        label = "份错题本" if kind == "errors" else "份试卷"
+        print(f"\n共导出 {total} {label}，{topics} 道错题，{images} 张图片 → {root}")
+        for item in failures:
+            print(f"  FAIL {item['paperName']}：{item['reason']}")
+    return 0 if total else 1
+
+
+def _rows_from_args(cfg: Config, client: ZhixueClient, args: argparse.Namespace,
+                    need_errors: Optional[bool]) -> List[Dict[str, Any]]:
+    ids_source = getattr(args, "ids_from", None)
+    if ids_source:
+        wanted = read_ids(ids_source)
+        rows = make_rows(cfg, client, args, need_errors=None)
+        wanted_ids = {f"{w.get('examId','')}|{w.get('paperId','')}" for w in wanted}
+        picked = [r for r in rows if f"{r['examId']}|{r['paperId']}" in wanted_ids]
+        if need_errors:
+            picked = [r for r in picked if r.get("errorCount")]
+        return picked
+    rows = make_rows(cfg, client, args, need_errors=need_errors)
+
+    wanted = _multi(getattr(args, "ids", None))
+    if wanted:
+        keys = [w.lower() for w in wanted]
+        rows = [
+            r for r in rows
+            if any(str(r["paperId"]).lower().startswith(k)
+                   or str(r["examId"]).lower().startswith(k) for k in keys)
+        ]
+
+    index_arg = getattr(args, "index", None)
+    if index_arg:
+        picks = set(parse_range(str(index_arg), len(rows)))
+        rows = [row for pos, row in enumerate(rows, 1) if pos in picks]
+
+    return rows
+
+
 def cmd_export_exam(cfg: Config, args: argparse.Namespace) -> int:
     client = ensure_client(cfg)
     exams = load_exams(cfg, client, int(getattr(args, "years", 3) or 3))
-    exam = pick_exam(exams, args)
-    if not exam:
-        print("没有找到指定考试，可先用 exams 命令查看列表。")
-        return 1
+    targets: List[Dict[str, Any]] = []
+    if getattr(args, "all", False):
+        types = _multi(getattr(args, "type", None))
+        years = _multi(getattr(args, "exam_year", None))
+        targets = [
+            e for e in exams
+            if _hit(exam_type_label(e), types) and _hit(exam_year_label(e), years)
+        ]
+        if not targets:
+            print("没有匹配的考试。")
+            return 1
+    elif getattr(args, "ids", None):
+        wanted = [w.strip().lower() for w in str(args.ids).split(",") if w.strip()]
+        for exam in exams:
+            eid = str(exam.get("examId") or "").lower()
+            if any(eid == w or eid.startswith(w) for w in wanted):
+                targets.append(exam)
+        if not targets:
+            print("没有找到指定考试，可先用 exams 命令查看列表。")
+            return 1
+    else:
+        exam = pick_exam(exams, args)
+        if not exam:
+            print("没有找到指定考试，可先用 exams 命令查看列表。")
+            return 1
+        targets = [exam]
+
     root = resolve_root(cfg, args)
     root.mkdir(parents=True, exist_ok=True)
-    log = lambda msg: print(msg, flush=True)  # noqa: E731
-    result = export_exam(client, exam, root, export_options(cfg, args), log)
-    print(f"\n完成：{result.summary}")
-    print(f"目录：{result.root}")
-    if result.failed_images:
-        print(f"有 {len(result.failed_images)} 张图片下载失败（详见 json 的 failedImages）。")
-    return 0
+    options = export_options(cfg, args)
+    log = lambda msg: _log(args, msg)  # noqa: E731
+    done: List[Dict[str, Any]] = []
+    failures: List[Dict[str, str]] = []
+    for exam in targets:
+        log(f">>> 导出考试：{exam.get('examName')}")
+        try:
+            result = export_exam(client, exam, root, options, log)
+        except ZhixueError as exc:
+            failures.append({"examName": str(exam.get("examName")), "reason": exc.message})
+            continue
+        done.append(
+            {
+                "examId": exam.get("examId"),
+                "examName": exam.get("examName"),
+                "root": str(result.root),
+                "summary": result.summary,
+                "failedImages": len(result.failed_images),
+            }
+        )
+        if not getattr(args, "json", False):
+            print(f"\n完成：{result.summary}")
+            print(f"目录：{result.root}")
+            if result.failed_images:
+                print(f"有 {len(result.failed_images)} 张图片下载失败（详见 json 的 failedImages）。")
+    if getattr(args, "json", False):
+        print(_json_text({"exams": done, "failures": failures}, args))
+    elif len(targets) > 1:
+        print(f"\n共导出 {len(done)}/{len(targets)} 场考试 → {root}")
+        for item in failures:
+            print(f"  FAIL {item['examName']}：{item['reason']}")
+    return 0 if done else 1
 
 
 def iter_papers(
@@ -593,20 +899,9 @@ def cmd_export_papers(cfg: Config, args: argparse.Namespace) -> int:
     root = resolve_root(cfg, args)
     root.mkdir(parents=True, exist_ok=True)
     options = export_options(cfg, args)
-    total, images = 0, 0
-    for exam, paper in iter_papers(cfg, client, args):
-        subject = str(paper.get("subjectName") or "")
-        name = str(paper.get("paperName") or "")
-        print(f'\n>>> {exam.get("examName")} / {subject} {name}')
-        try:
-            result = export_single_paper(client, exam, paper, root, options, lambda m: print(m, flush=True))
-        except ZhixueError as exc:
-            print(f"  失败：{exc.message}")
-            continue
-        total += 1
-        images += result.images
-    print(f"\n共导出 {total} 份试卷，{images} 张图片 → {root}")
-    return 0
+    rows = _rows_from_args(cfg, client, args, need_errors=None)
+    _log(args, f"匹配 {len(rows)} 份试卷，开始导出…")
+    return run_exports(cfg, client, rows, root, options, args, "papers")
 
 
 def cmd_export_errors(cfg: Config, args: argparse.Namespace) -> int:
@@ -615,21 +910,9 @@ def cmd_export_errors(cfg: Config, args: argparse.Namespace) -> int:
     root.mkdir(parents=True, exist_ok=True)
     options = export_options(cfg, args)
     options.sheets = False  # 只要错题本
-    total, topics, images = 0, 0, 0
-    for exam, paper in iter_papers(cfg, client, args, need_errorbook=True):
-        subject = str(paper.get("subjectName") or "")
-        name = str(paper.get("paperName") or "")
-        print(f'\n>>> {exam.get("examName")} / {subject} {name}')
-        try:
-            result = export_single_paper(client, exam, paper, root, options, lambda m: print(m, flush=True))
-        except ZhixueError as exc:
-            print(f"  失败：{exc.message}")
-            continue
-        total += 1
-        topics += result.topics
-        images += result.images
-    print(f"\n共导出 {total} 份错题本，{topics} 道错题，{images} 张图片 → {root}")
-    return 0
+    rows = _rows_from_args(cfg, client, args, need_errors=True)
+    _log(args, f"匹配 {len(rows)} 份含错题的试卷，开始导出…")
+    return run_exports(cfg, client, rows, root, options, args, "errors")
 
 
 def library_client(cfg: Config, args: argparse.Namespace):
@@ -651,26 +934,40 @@ def library_client(cfg: Config, args: argparse.Namespace):
 
 
 def cmd_library(cfg: Config, args: argparse.Namespace) -> int:
-    """下载 App「试卷库」里的真题试卷（PDF）。"""
-    from zx.secretpaper import SecretPaperError, find_by_name, safe_filename, copy_capture_hint
+    """下载 App「试卷库」里的真题试卷；--subject 可传多个（数理化语外生）。"""
+    from zx.secretpaper import SecretPaperError, find_by_name, copy_capture_hint
+    from zx.throttle import RiskStop
 
     client = library_client(cfg, args)
     try:
         subjects = client.subjects()
         cond = client.conditions()
     except SecretPaperError as exc:
-        print(f"接口出错：{exc}")
+        print(f"接口出错：{exc}", file=sys.stderr)
         if exc.code in (3001, 3002):
-            print(copy_capture_hint())
+            print(copy_capture_hint(), file=sys.stderr)
         return 3
 
     grade_code = find_by_name(cond["grades"], getattr(args, "grade", "") or "")
-    subject_code = find_by_name(subjects, getattr(args, "subject", "") or "")
-    year_code = find_by_name(cond["years"], getattr(args, "year", "") or "")
-    # 省份/城市字段名是 areaId/areaName，先归一化再匹配
+    subject_names = _multi(getattr(args, "subject", None))
+    year_names = _multi(getattr(args, "year", None))
+    subject_codes = [(name, find_by_name(subjects, name)) for name in subject_names] or [("", "")]
+    year_codes = [(name, find_by_name(cond["years"], name)) for name in year_names] or [("", "")]
+
     prov_opts = [{"code": str(p.get("areaId") or ""), "name": str(p.get("areaName") or "")}
                  for p in cond["provinces"]]
-    province_code = find_by_name(prov_opts, getattr(args, "province", "") or "")
+    # 「全部/全国/所有」这类词当作不筛选，避免拼出非法 provinceId（服务端 200001）
+    _all_words = {"", "全部", "全国", "所有", "全部省份"}
+    prov_arg = (getattr(args, "province", "") or "").strip()
+    if prov_arg in _all_words:
+        prov_arg = ""
+    city_arg = (getattr(args, "city", "") or "").strip()
+    if city_arg in _all_words:
+        city_arg = ""
+    year_arg = (getattr(args, "year", "") or "").strip()
+    if year_arg in _all_words:
+        year_arg = ""
+    province_code = find_by_name(prov_opts, prov_arg)
     city_code = ""
     if getattr(args, "city", ""):
         try:
@@ -678,57 +975,104 @@ def cmd_library(cfg: Config, args: argparse.Namespace) -> int:
                          for c in client.cities(province_code)]
             city_code = find_by_name(city_opts, args.city) if province_code else ""
         except SecretPaperError as exc:
-            print(f"取城市列表失败：{exc}")
+            print(f"取城市列表失败：{exc}", file=sys.stderr)
 
-    # 省份是该接口的必填项；没指定就逐个省查一遍（全国汇总）
     if province_code:
         targets = [province_code]
     else:
         targets = [str(p.get("areaId")) for p in cond["provinces"]]
-        print(f"未指定省份：将逐个查 {len(targets)} 个省级行政区（约 {len(targets)} 次请求）")
+        _log(args, f"未指定省份：将逐个查 {len(targets)} 个省级行政区")
 
-    print("筛选：年级=%s 学科=%s 年份=%s 省份=%s 城市=%s 关键词=%s" % (
-        grade_code or "全部", subject_code or "全部", year_code or "全部",
+    _log(args, "筛选：年级=%s 学科=%s 年份=%s 省份=%s 城市=%s 关键词=%s" % (
+        grade_code or "全部",
+        ",".join(n for n, _ in subject_codes) or "全部",
+        ",".join(n for n, _ in year_codes) or "全部",
         getattr(args, "province", "") or ("全国" if not province_code else ""),
         getattr(args, "city", "") or "全部", getattr(args, "keyword", "") or "无"))
 
-    limit = int(getattr(args, "limit", 0) or 0)
     keyword = (getattr(args, "keyword", "") or "").strip()
+    limit_per = int(getattr(args, "limit_per_subject", 0) or 0)
+    limit_total = int(getattr(args, "limit", 0) or 0)
     rows: List[Any] = []
     seen = set()
+    errors: List[str] = []
+    blocked = ""
     try:
-        for prov in targets:
-            try:
-                for paper in client.iter_papers(limit=limit, province_id=prov, city_id=city_code,
-                                                grade_code=grade_code, subject_code=subject_code,
-                                                year_code=year_code):
-                    if keyword and keyword not in paper.title:
-                        continue
-                    if paper.id in seen:
-                        continue
-                    seen.add(paper.id)
-                    rows.append(paper)
-                    print(f"  {len(rows):3d}. [{paper.province_name or prov}] {paper.title}"
-                          f"  [{paper.exam_type_txt}]  {paper.topic_count} 题")
-                    if limit and len(rows) >= limit:
+        for subj_name, subj_code in subject_codes:
+            per_subject = 0
+            for _year_name, year_code in year_codes:
+                for prov in targets:
+                    # 只取还缺的条数，避免为了 1 条而翻遍整个省的全部页
+                    need = 0
+                    if limit_per:
+                        need = limit_per - per_subject
+                    if limit_total:
+                        remain = limit_total - len(rows)
+                        need = min(need, remain) if need else remain
+                    try:
+                        # 上游 pageSize 太小时会直接返回空表（实测 limit<=10 拿不到数据），
+                        # 至少按 20 请求，再在循环里按 need 截断
+                        for paper in client.iter_papers(
+                            limit=max(need, 20) if need else 0,
+                            province_id=prov, city_id=city_code,
+                            grade_code=grade_code, subject_code=subj_code, year_code=year_code,
+                        ):
+                            if keyword and keyword not in paper.title:
+                                continue
+                            if paper.id in seen:
+                                continue
+                            seen.add(paper.id)
+                            rows.append(paper)
+                            per_subject += 1
+                            _log(args, f"  {len(rows):4d}. [{paper.province_name or prov}] "
+                                       f"{paper.title}  [{paper.exam_type_txt}]  {paper.topic_count} 题")
+                            if limit_per and per_subject >= limit_per:
+                                break
+                            if limit_total and len(rows) >= limit_total:
+                                break
+                    except RiskStop as exc:
+                        blocked = str(exc)
+                        errors.append(f"省 {prov}: {exc}")
+                        _log(args, f"  ⛔ {exc} —— 停止后续查询")
+                    except SecretPaperError as exc:
+                        errors.append(f"省 {prov}: {exc}")
+                        _log(args, f"  省 {prov} 查询失败：{exc}")
+                    if blocked:
                         break
-            except SecretPaperError as exc:
-                print(f"  省 {prov} 查询失败：{exc}")
-            if limit and len(rows) >= limit:
+                    if (limit_per and per_subject >= limit_per) or (limit_total and len(rows) >= limit_total):
+                        break
+                if blocked:
+                    break
+                if (limit_per and per_subject >= limit_per) or (limit_total and len(rows) >= limit_total):
+                    break
+            if limit_total and len(rows) >= limit_total:
                 break
     except SecretPaperError as exc:
-        print(f"取列表失败：{exc}")
+        print(f"取列表失败：{exc}", file=sys.stderr)
         return 3
 
-    if not rows:
-        print("没有匹配的试卷。")
-        return 0
-    print(f"\n共 {len(rows)} 份。")
+    if getattr(args, "json", False):
+        preview = [
+            {"id": p.id, "title": p.title, "province": p.province_name,
+             "examType": p.exam_type_txt, "topics": p.topic_count}
+            for p in rows
+        ]
+        if getattr(args, "list_only", False):
+            print(_json_text(preview, args))
+            return 0
+    elif not rows:
+        if getattr(args, "json", False):
+            print("[]")
+        else:
+            print("没有匹配的试卷。")
+        return 5 if blocked else 0
+    if not getattr(args, "json", False):
+        print(f"\n共 {len(rows)} 份。")
 
     root = Path(getattr(args, "out", "") or cfg.get("output_dir") or "out/paperlib")
     root.mkdir(parents=True, exist_ok=True)
     if getattr(args, "list_only", False):
-        print(f"（--list-only：只列清单，未下载；目录 {root}）")
+        _log(args, f"（--list-only：只列清单，未下载；目录 {root}）")
         return 0
 
     from zx.paperlib import download_many, write_index
@@ -742,13 +1086,26 @@ def cmd_library(cfg: Config, args: argparse.Namespace) -> int:
         formats=tuple(export_options(cfg, args).formats),
     )
     write_index(root, index, {
-        "年级": grade_code, "学科": subject_code, "年份": year_code,
+        "年级": grade_code,
+        "学科": ",".join(n for n, _ in subject_codes),
+        "年份": ",".join(n for n, _ in year_codes),
         "省份": getattr(args, "province", ""), "城市": getattr(args, "city", ""),
     })
-    for paper, reason in failed:
-        print(f"  FAIL {paper.title}：{reason}")
     saved = sum(1 for r in index if r.get("pdf_bytes"))
-    print(f"\n完成：成功 {len(index)} 份（PDF {saved} 个），失败 {len(failed)} 份 → {root}")
+    if getattr(args, "json", False):
+        print(_json_text({
+            "downloaded": len(index), "pdf": saved, "failed": len(failed),
+            "root": str(root),
+            "failures": [{"title": p.title, "reason": why} for p, why in failed][:50],
+            "queryErrors": errors[:20],
+        }, args))
+    else:
+        for paper, reason in failed:
+            print(f"  FAIL {paper.title}：{reason}")
+        print(f"\n完成：成功 {len(index)} 份（PDF {saved} 个），失败 {len(failed)} 份 → {root}")
+    if blocked:
+        print(f"注意：{blocked}（已停止继续查询，可稍后重跑，已下载的会跳过）", file=sys.stderr)
+        return 5
     return 0
 
 
@@ -795,6 +1152,26 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--no-sheets", action="store_true", help="不下载答题卡原卷")
         p.add_argument("--no-errors", action="store_true", help="不下载错题本")
         p.add_argument("--threads", type=int, help="图片并发数（默认 6）")
+        p.add_argument("--json", action="store_true", help="只输出 JSON（便于管道），日志走 stderr")
+        p.add_argument("--json-raw", dest="json_raw", action="store_true",
+                       help="JSON 里保留中文（默认转义成 \\uXXXX，穿过 PowerShell 不乱码）")
+
+    def add_filters(p: argparse.ArgumentParser, *, keyword: bool = True,
+                    ids: bool = False, school: bool = True) -> None:
+        """与 GUI 试卷库一致的筛选维度；多个值用逗号分隔。"""
+        p.add_argument("--subject", help="学科，如 数学,物理")
+        p.add_argument("--grade", help="年级，如 高三")
+        p.add_argument("--exam-year", dest="exam_year", help="年份，如 2025,2026")
+        p.add_argument("--region", help="地区，如 江苏")
+        if school:
+            p.add_argument("--school", help="学校名，如 第九中学")
+        p.add_argument("--type", help="类型，如 月考,周测,期中")
+        if keyword:
+            p.add_argument("--keyword", help="关键词（考试名/试卷名/学科）")
+        p.add_argument("--limit", type=int, default=0, help="最多多少条（0 = 不限）")
+        if ids:
+            p.add_argument("--ids-from", dest="ids_from", metavar="FILE|-",
+                           help="从文件/stdin 读取要导出的 examId+paperId 清单（JSON 或 examId paperId）")
 
     p_login = sub.add_parser("login", help="从本机 Chrome 自动获取登录态")
     p_login.add_argument("--wait", type=int, default=180, help="等待登录的秒数（默认 180）")
@@ -805,33 +1182,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_exam = sub.add_parser("export-exam", help="导出整场考试（含各科试卷与错题本）")
     add_common(p_exam)
     p_exam.add_argument("--id", help="按 examId 精确指定")
+    p_exam.add_argument("--ids", help="多个 examId，逗号分隔（支持 8 位前缀）")
+    p_exam.add_argument("--all", action="store_true", help="导出匹配到的全部考试")
     p_exam.add_argument("--index", help="按 exams 列表里的序号（从 1 开始）")
     p_exam.add_argument("--keyword", help="按考试名称关键词匹配")
+    p_exam.add_argument("--type", help="按考试类型过滤（配合 --all），如 月考,周测")
+    p_exam.add_argument("--exam-year", dest="exam_year", help="按年份过滤（配合 --all）")
 
-    p_papers = sub.add_parser("export-papers", help="批量导出试卷库里的试卷")
-    add_common(p_papers)
-    p_papers.add_argument("--keyword", help="只导出名称含该关键词的考试/试卷")
-    p_papers.add_argument("--limit", type=int, help="最多导出多少份")
+    p_list = sub.add_parser("papers", help="列出我的试卷（可按学科/年级/年份/地区/类型/学校过滤）")
+    add_common(p_list)
+    add_filters(p_list)
 
-    p_errors = sub.add_parser("export-errors", help="批量导出错题本（只含有错题的卷）")
-    add_common(p_errors)
-    p_errors.add_argument("--keyword", help="只导出名称含该关键词的考试/试卷")
-    p_errors.add_argument("--limit", type=int, help="最多导出多少份")
+    p_err_list = sub.add_parser("errors", help="列出有错题本的试卷")
+    add_common(p_err_list)
+    add_filters(p_err_list)
+
+    for _name, _help in (("export-papers", "批量导出试卷（按筛选条件，默认全部）"),
+                         ("export-errors", "批量导出错题本（只含有错题的卷）")):
+        _p = sub.add_parser(_name, help=_help)
+        add_common(_p)
+        add_filters(_p, ids=True)
+        _p.add_argument("--all", action="store_true", help="导出全部匹配到的（也是默认行为）")
+        _p.add_argument("--ids", help="paperId / examId 前缀，逗号分隔")
+        _p.add_argument("--index", help="按 papers/errors 列表里的序号，如 1,3-5")
 
     p_lib = sub.add_parser("library", help="下载 App 试卷库（真题/模拟卷 PDF）")
     p_lib.add_argument("--harvest", metavar="CAPDIR", help="从抓包目录提取 axToken / AX-UI 并写入配置")
     p_lib.add_argument("--ax-token", dest="ax_token", help="直接指定 axToken（AT 头）")
     p_lib.add_argument("--ax-ui", dest="ax_ui", help="直接指定 AX-UI 设备号")
     p_lib.add_argument("--grade", help="年级，如 高三 或 12")
-    p_lib.add_argument("--subject", help="学科，如 数学 或 02")
-    p_lib.add_argument("--year", help="年份，如 2026")
+    p_lib.add_argument("--subject", nargs="+",
+                       help="学科，可传多个：数学 物理 化学 语文 英语 生物")
+    p_lib.add_argument("--year", help="年份，如 2026（可逗号分隔多个）")
+    p_lib.add_argument("--limit-per-subject", dest="limit_per_subject", type=int, default=0,
+                       help="每个学科最多下多少份（默认 0 = 不限）")
+    p_lib.add_argument("--json", action="store_true", help="只输出 JSON（便于管道）")
     p_lib.add_argument("--province", help="省份，如 江苏 或 881")
     p_lib.add_argument("--city", help="城市，如 南京市")
     p_lib.add_argument("--keyword", help="只保留标题含该词的试卷")
     p_lib.add_argument("--limit", type=int, default=0, help="最多多少份（默认 0 = 不限）")
     p_lib.add_argument("--list-only", dest="list_only", action="store_true", help="只列清单不下载")
     p_lib.add_argument("--no-images", dest="images", action="store_false", help="不下载封面图")
-    p_lib.add_argument("--out", help="输出目录（默认 out/paperlib）")
+    p_lib.add_argument("--out", "--root", dest="out", help="输出目录（默认 out/paperlib，--root 同义）")
     p_lib.add_argument(
         "--formats", nargs="+", choices=["json", "md", "docx", "pdf"], help="额外导出格式"
     )
@@ -862,6 +1254,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "login": cmd_login,
         "status": cmd_status,
         "exams": cmd_exams,
+        "papers": cmd_papers,
+        "errors": cmd_errors,
         "export-exam": cmd_export_exam,
         "export-papers": cmd_export_papers,
         "export-errors": cmd_export_errors,

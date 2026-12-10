@@ -164,9 +164,139 @@ python zhixue_downloader.py [--config 路径] [--gui]
 | `--retries 4` | 失败重试次数（指数退避） |
 
 `export-exam` 选考试三选一：`--index 3`（按 `exams` 的序号）、`--id <examId>`、`--keyword 期中`。
-`export-papers` / `export-errors` 支持 `--keyword` 过滤和 `--limit N` 限量。
+`export-papers` / `export-errors` 支持 `--all`（默认行为）、`--ids <前缀,前缀>`、`--index 1,3-5`、
+`--keyword` 过滤和 `--limit N` 限量。
+
+### 筛选维度（与图形界面完全一致）
+
+`export-papers` / `export-errors` 与 GUI 的「我的试卷 / 错题本」用同一套维度，多个值用逗号分隔：
+
+| 参数 | 说明 | 例 |
+| --- | --- | --- |
+| `--subject` | 学科 | `--subject 数学,物理` |
+| `--grade` | 年级 | `--grade 高三` |
+| `--exam-year` | 年份 | `--exam-year 2025,2026` |
+| `--region` | 地区（按学校名匹配） | `--region 江苏` |
+| `--school` | 学校名 | `--school 第九中学` |
+| `--type` | 类型 | `--type 月考,周测` |
+
+### 管道与过滤联动
+
+`--json` 输出**纯 JSON 到 stdout**（日志走 stderr），可以直接喂给下一个命令：
+
+```powershell
+# 先看有哪些物理卷
+.\dist\zhixue-cli.exe papers --subject 物理 --json
+
+# 只导出数学前 5 份，接着喂给导出命令（--ids-from - 从 stdin 读）
+.\dist\zhixue-cli.exe papers --subject 数学 --limit 5 --json |
+  .\dist\zhixue-cli.exe export-papers --ids-from - --formats md --root out\math
+
+# 用 PowerShell 自己过滤：只要 2026 年的、含「周测」的
+.\dist\zhixue-cli.exe papers --json | ConvertFrom-Json |
+  Where-Object { $_.examName -like '*周测*' } |
+  ConvertTo-Json | .\dist\zhixue-cli.exe export-papers --ids-from - --formats pdf
+
+# 只取 id 列，配 xargs / ForEach-Object
+.\dist\zhixue-cli.exe errors --json | ConvertFrom-Json | % { $_.paperId }
+```
+
+> `--json-raw` 关闭 ASCII 转义（默认 `\u4e00` 形式，PowerShell/cmd 里更安全）。
+
+退出码：`0` 成功、`2` 用法错误、`3` 接口/登录失败、`4` 导出失败、`5` 触发限流或风控自动停止。
 
 ---
+
+## 打包成 exe（发布版）
+
+```
+pip install -r requirements.txt pyinstaller
+python build_exe.py                 # 两个都打：dist\zhixue-cli.exe + dist\zhixue-gui.exe
+python build_exe.py --only cli      # 只打命令行版
+python build_exe.py --only gui      # 只打图形版
+```
+
+打出来的东西：
+
+| 文件 | 体积（参考） | 说明 |
+| --- | --- | --- |
+| `dist\zhixue-cli.exe` | 约 43 MB | 命令行版，控制台程序，参数与源码版完全一致 |
+| `dist\zhixue-gui.exe` | 约 47 MB | 图形版，无控制台，双击即用 |
+
+重新打包前先关掉正在运行的 `zhixue-cli.exe` / `zhixue-gui.exe`，否则会报 `PermissionError: ... dist\zhixue-cli.exe`。
+
+打包要点：
+
+- **Python 依赖已全部打进 exe**（requests / PyMuPDF / tqdm / tkinter / websocket-client 等），目标机不需要装 Python。
+- **pandoc 和 Chrome 是外部程序，不打进 exe**：Word 导出需要 pandoc，PDF 排版需要 pandoc + 本机 Chrome。目标机缺它们时 Word/PDF 会自动降级（Word→无、PDF→图片版），并在报告里说明原因。
+- 试卷库默认有条数上限（避免触发上游风控），要跑全量时设 `ZX_LIBRARY_SCALE=3000` 或更大。
+- 配置默认读 **exe 所在目录的 `zhixue_config.json`**（其次当前目录、`~/.zhixue-downloader/`），也可以 `zhixue-cli.exe --config D:\path\cfg.json status`；GUI 在「设置」页保存。
+- **单文件 exe 首次启动会解压到 `%TEMP%`**：如果被杀软/组策略挡住会报 `Could not create temporary directory!`，指定一个可写目录即可：
+  ```powershell
+  setx TMP "D:\tmp" & setx TEMP "D:\tmp"      # 或者临时：$env:TMP="D:\tmp"
+  ```
+- 打包产物在 `dist/`、中间件在 `build/`，两个目录都已 `.gitignore`。
+
+## 发布前校验（PowerShell）
+
+```powershell
+$env:TMP = "$PWD\out\.tmp"; New-Item -ItemType Directory -Force $env:TMP | Out-Null
+
+# 1) 程序能起来、版本对
+.\dist\zhixue-cli.exe --version
+.\dist\zhixue-gui.exe                       # 能出现窗口即通过
+
+# 2) 配置与登录态
+.\dist\zhixue-cli.exe status
+
+# 3) JSON 输出可以被 PowerShell 解析（管道契约）
+(.\dist\zhixue-cli.exe papers --limit 3 --json | ConvertFrom-Json).Count
+
+# 4) 管道联动：上游列表 → 下游导出
+.\dist\zhixue-cli.exe papers --subject 物理 --limit 2 --json |
+  .\dist\zhixue-cli.exe export-papers --ids-from - --formats md --root out\verify-pipe
+
+# 5) 外部依赖是否齐全
+.\dist\zhixue-cli.exe status | Select-String "导出依赖"
+```
+
+通过标准：
+
+| 检查项 | 期望 |
+| --- | --- |
+| `--version` | 打印 `智学网下载器 3.0` |
+| GUI 启动 | 窗口出现、日志显示「导出环境就绪」 |
+| `status` | 「登录态：有效」「校验：通过」 |
+| JSON 管道 | 数字 > 0，无 BOM、无中文提示混入 |
+| 管道导出 | `out\verify-pipe` 下出现 md 文件，返回码 0 |
+| 依赖自检 | 「Word 用 pandoc，PDF 用 pandoc + Chrome」 |
+
+验收结果与问题清单见 [docs/发布评估报告.md](docs/发布评估报告.md)。
+
+## 管道与筛选联动
+
+命令行版所有「列表类」命令都支持 `--json`，可以直接接到别的命令上：
+
+```powershell
+# 用 powershell 过滤再导出
+.\zhixue-cli.exe papers --json | ConvertFrom-Json |
+  Where-Object { $_.subject -eq "物理" -and $_.year -eq "2026" } |
+  ForEach-Object { $_.paperId } | Set-Content ids.txt
+.\zhixue-cli.exe export-papers --ids-from ids.txt --formats md
+
+# 一条管道走完
+.\zhixue-cli.exe papers --grade 高三 --year 2026 --json |
+  .\zhixue-cli.exe export-papers --ids-from - --formats md docx --root out\pipe
+
+# 文档/错题本同理
+.\zhixue-cli.exe errors --json | .\zhixue-cli.exe export-errors --ids-from - --formats pdf --root out\err
+```
+
+约定：
+
+- `--json` 输出**纯 JSON**（提示信息走 stderr），可直接 `ConvertFrom-Json`；中文默认转义（`\u4e2d`），要原样中文加 `--json-raw`。
+- `--ids-from -` 从 stdin 读 JSON（数组、`{"rows": [...]}`、`{"papers": [...]}` 都认）或 ids 文本；也可以用 `--index 1,3-5` 按行号选。
+- 返回码：`0` 成功、`2` 参数/配置错误、`3` 登录态失效或限流中止、`5` 被风控中止（稍后重试）。
 
 ## 图形界面
 

@@ -13,11 +13,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -97,12 +99,44 @@ def find_pandoc() -> Optional[str]:
 
 
 # --------------------------------------------------------------------- Word
+_REMOTE_IMG = re.compile(r"!\[[^\]]*\]\(\s*<?(https?://[^)\s>]+)>?[^)]*\)")
+_REMOTE_IMG_HTML = re.compile(
+    r"<img\b[^>]*\bsrc=\"\s*https?://[^\"]*\"[^>]*>", re.IGNORECASE
+)
+
+
+def strip_remote_images(text: str) -> Tuple[str, int]:
+    """把没下载下来的远程图片换成一句提示。
+
+    原因：pandoc 的 ``--embed-resources`` 会去抓 http(s) 图片，Windows 上
+    证书链走 Haskell 的 X509 实现，抓不到就**整个进程报错退出**，连本地图
+    都渲不出来。所以渲染前先把远程图片摘掉，只留说明。
+    """
+    count = 0
+
+    def _drop(_match: "re.Match[str]") -> str:
+        nonlocal count
+        count += 1
+        return "_（该图片未能下载，源文件里保留了链接）_"
+
+    text = _REMOTE_IMG.sub(_drop, text)
+    # 错题详情里偶尔是裸 HTML <img src="https://…">，pandoc 同样会去抓
+    text, html_count = _REMOTE_IMG_HTML.subn(_drop, text)
+    return text, count + html_count
+
+
 def md_to_docx(md_path: Path, docx_path: Path) -> Tuple[bool, str]:
     """md → docx（pandoc）。返回 (成功?, 说明)。"""
     pandoc = find_pandoc()
     if not pandoc:
         return False, "没找到 pandoc（装一个，或改成只导 Markdown）"
     md_path, docx_path = Path(md_path).resolve(), Path(docx_path).resolve()
+    text = md_path.read_text(encoding="utf-8")
+    clean, dropped = strip_remote_images(text)
+    if dropped:
+        tmp = Path(tempfile.mkdtemp(prefix="zxdocx-")) / md_path.name
+        tmp.write_text(clean, encoding="utf-8")
+        md_path = tmp
     cmd = [
         pandoc,
         "-f",
@@ -271,6 +305,9 @@ header#title-block-header { display: none; }
 
 
 def _run(cmd: Sequence[str], cwd: Optional[Path] = None, timeout: int = 180) -> Tuple[int, str]:
+    flags = 0
+    if os.name == "nt":  # 打包成 --windowed 的 exe 时不要给子进程开控制台
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     try:
         proc = subprocess.run(
             list(cmd),
@@ -280,10 +317,91 @@ def _run(cmd: Sequence[str], cwd: Optional[Path] = None, timeout: int = 180) -> 
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            creationflags=flags,
         )
     except (OSError, subprocess.SubprocessError) as exc:  # noqa: BLE001
         return -1, str(exc)
     return proc.returncode, (proc.stderr or proc.stdout or "")
+
+
+# 图片引用：Markdown ![](...) 与 raw HTML <img src="...">
+_IMG_MD = re.compile(r"!\[[^\]]*\]\(\s*<?([^)\s>]+)>?[^)]*\)")
+_IMG_HTML = re.compile(r"""(<img[^>]+src=["\'])([^"\']+)(["\'])""", re.IGNORECASE)
+
+
+def _shrink_for_pdf(md_path: Path, workdir: Path, base: Path) -> Optional[Path]:
+    """把 md 里引用的本地图片压成 JPEG 副本，返回指向副本的临时 md（失败返回 None）。
+
+    扫描件/题目图原图动辄 2–6 MB，直接嵌进 PDF 会做出 100 MB 的单卷；这里按长边
+    ``ZX_PDF_MAX_PX``（默认 2000）缩放、``ZX_PDF_JPEG_Q``（默认 85）重编码，体积降一个量级。
+    """
+    try:
+        from PIL import Image
+    except Exception:  # noqa: BLE001 - 没装 Pillow 就保持原样
+        return None
+    text = md_path.read_text(encoding="utf-8")
+    text, _dropped = strip_remote_images(text)  # 远程图会让 pandoc --embed-resources 崩掉
+    mapping: Dict[str, str] = {}
+    max_px = int(os.environ.get("ZX_PDF_MAX_PX") or 2000)
+    quality = int(os.environ.get("ZX_PDF_JPEG_Q") or 85)
+
+    refs = list(_IMG_MD.findall(text)) + [m[1] for m in _IMG_HTML.findall(text)]
+    for ref in dict.fromkeys(refs):
+        if ref.startswith(("http://", "https://", "data:", "#")):
+            continue
+        src = (base / ref).resolve()
+        if not src.is_file() or src.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp", ".bmp"):
+            continue
+        try:
+            with Image.open(src) as im:
+                im = im.convert("RGB")
+                width, height = im.size
+                scale = min(1.0, max_px / max(width, height))
+                if scale < 1.0:
+                    im = im.resize((max(1, int(width * scale)), max(1, int(height * scale))), Image.LANCZOS)
+                target = workdir / "img" / (hashlib.md5(ref.encode("utf-8")).hexdigest()[:12] + ".jpg")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                im.save(target, "JPEG", quality=quality, optimize=True, progressive=True)
+            mapping[ref] = os.path.relpath(target, workdir).replace(os.sep, "/")
+        except Exception:  # noqa: BLE001 - 单张失败就跳过，不影响整份文档
+            continue
+
+    if not mapping:
+        return None
+    for old, new in mapping.items():
+        text = text.replace(f"]({old})", f"]({new})")
+        pattern = re.compile(
+            r'(<img[^>]+src=["\'])' + re.escape(old) + r'(["\'])', re.IGNORECASE
+        )
+        text = pattern.sub(lambda m: m.group(1) + new + m.group(2), text)
+    out = workdir / md_path.name
+    out.write_text(text, encoding="utf-8")
+    return out
+
+
+def compress_pdf(path: Path, dpi_threshold: int = 200, dpi_target: int = 150,
+                 quality: int = 80) -> Tuple[int, int]:
+    """把 PDF 里的图片重压成 150dpi JPEG，返回 (压缩前, 压缩后) 字节数。
+
+    Chrome 打印会把放大后的位图按无损的方式塞进 PDF，一份 22 页的错题本能到 100 MB；
+    这里只重压「分辨率高于 dpi_threshold」的图，扫描件（≈188dpi）不会被二次劣化。
+    """
+    try:
+        import fitz
+    except Exception:  # noqa: BLE001
+        return 0, 0
+    path = Path(path)
+    before = path.stat().st_size if path.exists() else 0
+    try:
+        doc = fitz.open(path)
+        doc.rewrite_images(dpi_threshold=dpi_threshold, dpi_target=dpi_target, quality=quality)
+        tmp = path.with_name(path.stem + ".__tmp.pdf")
+        doc.save(tmp, garbage=4, deflate=True)
+        doc.close()
+        tmp.replace(path)
+    except Exception:  # noqa: BLE001 - 压缩失败就保留原文件
+        return before, before
+    return before, path.stat().st_size
 
 
 def md_to_pdf(
@@ -297,6 +415,10 @@ def md_to_pdf(
     base = md_path.parent
     html_path = base / (md_path.stem + ".__render.html")
     css_path = base / (md_path.stem + ".__render.css")
+    shrink_dir = Path(tempfile.mkdtemp(prefix="zxpdf-"))
+    profile: Optional[Path] = None
+    source_md = _shrink_for_pdf(md_path, shrink_dir, base) or md_path
+    resource_dir = source_md.parent
     html_path.write_text("", encoding="utf-8")
     try:
         css_path.write_text(css or _PDF_CSS, encoding="utf-8")
@@ -311,7 +433,7 @@ def md_to_pdf(
                 "--standalone",
                 "--embed-resources",
                 "--resource-path",
-                str(base),
+                str(resource_dir),
                 "--css",
                 css_path.name,
                 "--metadata",
@@ -320,16 +442,17 @@ def md_to_pdf(
                 "lang=zh-CN",
                 "-o",
                 str(html_path),
-                str(md_path),
+                str(source_md),  # 用压缩副本：远程图已剔除、图片已缩过
             ],
-            cwd=base,
+            cwd=resource_dir,
         )
         if rc != 0:
             return False, f"pandoc 转 HTML 失败：{msg.strip().splitlines()[-1] if msg.strip() else rc}"
 
         chrome = find_chrome()
         if chrome:
-            profile = base / ".__zx_chrome_profile"
+            # 每次渲染用独立 profile：并发跑两个进程时不会抢同一个 Chrome 锁
+            profile = Path(tempfile.mkdtemp(prefix="zxpdf-profile-"))
             rc, msg = _run(
                 [
                     chrome,
@@ -338,6 +461,9 @@ def md_to_pdf(
                     "--no-first-run",
                     "--no-default-browser-check",
                     "--disable-extensions",
+                    "--no-sandbox",
+                    "--disable-crash-reporter",
+                    "--disable-breakpad",
                     "--no-pdf-header-footer",
                     f"--user-data-dir={profile}",
                     "--virtual-time-budget=4000",
@@ -347,6 +473,7 @@ def md_to_pdf(
                 timeout=240,
             )
             if pdf_path.exists() and pdf_path.stat().st_size > 1024:
+                compress_pdf(pdf_path)
                 return True, "chrome"
             shutil.rmtree(profile, ignore_errors=True)
             if rc != 0:
@@ -357,6 +484,7 @@ def md_to_pdf(
             from weasyprint import HTML  # 延迟导入，缺 GTK 时不影响其它格式
 
             HTML(filename=str(html_path)).write_pdf(str(pdf_path))
+            compress_pdf(pdf_path)
             return True, "weasyprint"
         return False, "没有可用的 PDF 渲染器（装 Chrome，或 pip install weasyprint）"
     finally:
@@ -365,7 +493,9 @@ def md_to_pdf(
                 temp.unlink()
             except OSError:
                 pass
-        shutil.rmtree(base / ".__zx_chrome_profile", ignore_errors=True)
+        if profile:
+            shutil.rmtree(profile, ignore_errors=True)
+        shutil.rmtree(shrink_dir, ignore_errors=True)
 
 
 _MARK = re.compile(r"<!--ZX:(LAND|PORT)-->")

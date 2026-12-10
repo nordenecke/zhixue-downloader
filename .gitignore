@@ -15,3 +15,7 @@ zhixue_config.json
 
 # 抓包结果含登录凭据，绝不提交
 probe/cap/
+
+# 打包产物
+build/
+dist/

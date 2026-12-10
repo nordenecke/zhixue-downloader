@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -93,6 +94,24 @@ def download_one(
     return row
 
 
+def _load_done(root: Path) -> Dict[str, Dict[str, Any]]:
+    """读上次的 index.json，返回 {paperId: row}，用于断点续跑（已下过的直接跳过）。"""
+    path = root / "index.json"
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    rows = payload.get("papers") if isinstance(payload, dict) else None
+    out: Dict[str, Dict[str, Any]] = {}
+    for row in rows or []:
+        pid = str(row.get("paperId") or "")
+        if pid and (row.get("pdf_bytes") or not row.get("pdf")):
+            out[pid] = row
+    return out
+
+
 def download_many(
     client: SecretPaperClient,
     papers: Sequence[Paper],
@@ -108,12 +127,16 @@ def download_many(
     root.mkdir(parents=True, exist_ok=True)
     index: List[Dict[str, Any]] = []
     failed: List[tuple[Paper, str]] = []
+    done = _load_done(root)
     total = len(papers)
     for i, paper in enumerate(papers, 1):
         if should_stop and should_stop():
             break
         if on_progress:
             on_progress(i, total, paper.title)
+        if paper.id in done:
+            index.append(done[paper.id])
+            continue
         try:
             row = download_one(
                 client,
@@ -147,8 +170,11 @@ def _write_paper_docs(
             if src.exists():
                 dst = assets / src.name
                 if not dst.exists():
-                    dst.write_bytes(src.read_bytes())
+                    shutil.move(str(src), str(dst))  # 只留一份，别在目录里复制
+                elif src.exists():
+                    src.unlink()
                 img_rel = f"{assets.name}/{src.name}"
+                row["封面"] = img_rel
         except OSError:
             img_rel = ""
     pdf_name = f"{base}.pdf"
@@ -185,11 +211,33 @@ def _write_paper_docs(
     )
 
 
+def _load_done_rows(root: Path) -> Dict[str, Dict[str, Any]]:
+    """读现有 index.json 的 rows（保持顺序），用于多次运行累积同一份清单。"""
+    path = root / "index.json"
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for row in (payload.get("papers") if isinstance(payload, dict) else None) or []:
+        key = str(row.get("paperId") or row.get("标题") or "")
+        if key:
+            out[key] = row
+    return out
+
+
 def write_index(root: Path, rows: Sequence[Dict[str, Any]], filters: Dict[str, str]) -> None:
     """写 index.json + index.md（Markdown 里带 PDF 与封面的相对链接）。"""
     if not rows:
         return
-    clean = [{k: v for k, v in r.items() if not k.startswith("_")} for r in rows]
+    merged = _load_done_rows(root)
+    for row in rows:
+        merged[str(row.get("paperId") or row.get("标题") or "")] = {
+            k: v for k, v in row.items() if not k.startswith("_")
+        }
+    clean = list(merged.values())
     for i, row in enumerate(clean, 1):
         row["序号"] = i
     payload = {

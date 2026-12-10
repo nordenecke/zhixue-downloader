@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -49,8 +50,14 @@ def config_path(explicit: str | os.PathLike | None = None) -> Path:
     local = Path(DEFAULT_CONFIG_NAME)
     if local.exists():
         return local.resolve()
-    beside = Path(__file__).resolve().parent.parent / DEFAULT_CONFIG_NAME
-    return beside
+    return app_dir() / DEFAULT_CONFIG_NAME
+
+
+def app_dir() -> Path:
+    """程序所在目录：打包成 exe 后是 exe 所在目录，源码运行时是仓库根目录。"""
+    if getattr(sys, "frozen", False):  # PyInstaller
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
 
 
 class Config(dict):
