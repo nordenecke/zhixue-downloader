@@ -45,9 +45,9 @@ def safe_part(name: Any, limit: int = 60) -> str:
 
 
 def short_grade(label: Any) -> str:
-    """「高三年级」→「高三」，「初二年级」→「初二」。"""
+    """「高三年级」→「高三」，「初二年级」→「初二」；「未分级」这类占位保持原样。"""
     text = str(label or "").strip()
-    text = re.sub(r"(年级|级)?$", "", text)
+    text = re.sub(r"年级$", "", text)
     return text
 
 

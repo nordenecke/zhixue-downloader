@@ -29,6 +29,11 @@ from urllib.parse import urlparse
 
 import requests
 
+# 下载失败（如 OSS 归档对象 403）时把会过期的签名图片链接换成提示文本
+_REMOTE_IMG_MD = re.compile(
+    r"!\[[^\]]*\]\(\s*<?(https?://[^)\s>]+)>?[^)]*\)"
+)
+
 from . import formats as fmt
 from .throttle import RiskStop, Throttle, TransientError
 
@@ -511,6 +516,11 @@ def export_paper(
                     if mapping_url not in pdf_images:
                         pdf_images.append(mapping_url)
                     image_total += 1
+            # 没下下来的图（例如 OSS 归档对象 403 InvalidObjectState）别把会过期的
+            # 签名链接留在 md 里，换成一行提示，保证离线可读
+            text = _REMOTE_IMG_MD.sub(
+                lambda m: f"> ⚠ 图片未能下载：{m.group(1).split('/')[2]}", text
+            )
             section.append(text)
         md_parts.extend(['<div class="page-break"></div>', ""])
         md_parts.extend(section)
