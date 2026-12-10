@@ -35,6 +35,7 @@ from tqdm import tqdm
 
 from zx.api import AuthError, ZhixueClient, ZhixueError, jwt_expiry
 from zx.config import Config
+from zx.htmlmd import set_math_display
 from zx.labels import (
     exam_type_label,
     exam_year_label,
@@ -1152,6 +1153,13 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--no-sheets", action="store_true", help="不下载答题卡原卷")
         p.add_argument("--no-errors", action="store_true", help="不下载错题本")
         p.add_argument("--threads", type=int, help="图片并发数（默认 6）")
+        p.add_argument(
+            "--math-display",
+            dest="math_display",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="复杂公式转成行间 $$…$$（默认跟随配置，默认开）；--no-math-display 保持纯行内",
+        )
         p.add_argument("--json", action="store_true", help="只输出 JSON（便于管道），日志走 stderr")
         p.add_argument("--json-raw", dest="json_raw", action="store_true",
                        help="JSON 里保留中文（默认转义成 \\uXXXX，穿过 PowerShell 不乱码）")
@@ -1245,6 +1253,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         value = getattr(args, opt, None)
         if value is not None:
             cfg[key] = value
+
+    # 行间公式开关：命令行显式指定优先，否则跟随配置（默认开）
+    math_display = getattr(args, "math_display", None)
+    if math_display is None:
+        math_display = cfg.get("math_display", True)
+    set_math_display(bool(math_display))
 
     if getattr(args, "gui", False):
         return cmd_gui(cfg, args)

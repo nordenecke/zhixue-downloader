@@ -28,6 +28,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from . import chrome as chrome_mod
 from . import formats as fmt
+from .htmlmd import set_math_display
 from .api import AuthError, ZhixueClient, ZhixueError, jwt_expiry
 from .throttle import RiskStop, Throttle
 from .config import Config
@@ -234,6 +235,7 @@ class App(tk.Tk):
     def __init__(self, config: Optional[Config] = None):
         super().__init__()
         self.config_data = config or Config.load()
+        set_math_display(bool(self.config_data.get("math_display", True)))
         self.client: Optional[ZhixueClient] = None
         self._throttle_obj: Optional[Throttle] = None
         self.exams: List[Dict[str, Any]] = []
@@ -864,6 +866,7 @@ class App(tk.Tk):
         self.docx_var = tk.BooleanVar(value="docx" in self.config_data.formats)
         self.pdf_var = tk.BooleanVar(value="pdf" in self.config_data.formats)
         self.tree_var = tk.BooleanVar(value=bool(self.config_data.get("tree_dirs", True)))
+        self.math_display_var = tk.BooleanVar(value=bool(self.config_data.get("math_display", True)))
         self.images_var = tk.BooleanVar(value=bool(self.config_data["download_images"]))
         self.sheets_var = tk.BooleanVar(value=True)
         self.errorbooks_var = tk.BooleanVar(value=True)
@@ -882,6 +885,12 @@ class App(tk.Tk):
             tree_row, text="按筛选建目录树（学科/年级/年份/地区）", variable=self.tree_var
         ).pack(side="left")
         add_row("目录结构", tree_row)
+        math_row = ttk.Frame(form)
+        ttk.Checkbutton(
+            math_row, text="复杂公式转成行间 $$…$$（关掉则全部保持行内 $…$）",
+            variable=self.math_display_var,
+        ).pack(side="left")
+        add_row("公式排版", math_row)
 
         self.threads_var = tk.IntVar(value=int(self.config_data.get("image_threads") or 6))
         threads = ttk.Frame(form)
@@ -1262,6 +1271,9 @@ class App(tk.Tk):
             pending()
 
     def _export_options(self, *, sheets: bool, errorbooks: bool) -> ExportOptions:
+        if hasattr(self, "math_display_var"):
+            # 界面上刚改的勾选立刻生效，不必先点「保存设置」
+            set_math_display(bool(self.math_display_var.get()))
         formats: List[str] = []
         if self.json_var.get():
             formats.append("json")
@@ -1743,6 +1755,8 @@ class App(tk.Tk):
             formats.append("pdf")
         self.config_data["formats"] = formats or ["json", "md"]
         self.config_data["tree_dirs"] = bool(self.tree_var.get())
+        self.config_data["math_display"] = bool(self.math_display_var.get())
+        set_math_display(bool(self.math_display_var.get()))
         self.config_data["download_images"] = bool(self.images_var.get())
         self.config_data["image_threads"] = int(self.threads_var.get() or 6)
         self.config_data["chrome_profile"] = self.profile_var.get().strip()

@@ -252,8 +252,13 @@ class _Converter(HTMLParser):
         self._emit("\n\n" + "\n".join(lines) + "\n\n")
 
 
-def html_to_markdown(html: str, collect_images: Optional[List[str]] = None) -> str:
-    """HTML → Markdown。``collect_images`` 传入列表时会收集其中所有图片地址。"""
+def html_to_markdown(
+    html: str, collect_images: Optional[List[str]] = None, math_display: Optional[bool] = None
+) -> str:
+    """HTML → Markdown。``collect_images`` 传入列表时会收集其中所有图片地址。
+
+    ``math_display`` 为 None 时跟随 :func:`get_math_display` 的全局开关。
+    """
     if not html:
         return ""
     if (html or "").strip().startswith("http") and " " not in html.strip():
@@ -273,6 +278,10 @@ def html_to_markdown(html: str, collect_images: Optional[List[str]] = None) -> s
         collect_images.extend(parser.images)
     text = MULTI_SPACE.sub(" ", text)
     text = normalize_math(text)
+    if math_display is None:
+        math_display = MATH_DISPLAY
+    if math_display:
+        text = promote_display_math(text)
     text = BLANK_LINES.sub("\n\n", text)
     lines = [line.rstrip() for line in text.split("\n")]
     return "\n".join(lines).strip()
@@ -298,6 +307,57 @@ def normalize_math(text: str) -> str:
     text = _MATH_PAD_RIGHT.sub(r"$\1$", text)
     # 遗留的空公式 $ $ 直接去掉
     return text.replace("$ $", " ")
+
+
+# ---------------------------------------------------------------- 行间公式
+# 站点把长公式整段塞进一个行内 $…$，在 Typora 里会被挤成一行、看不清层次。
+# 这里给一个默认打开的兼容开关：复杂/超长的行内公式提升为 $$…$$（行间），
+# 短公式仍保持 $…$，保证「a 的取值是 3」这种句子里的符号不换行。
+MATH_DISPLAY = True
+
+# 命中即视为行间公式（与长度无关）
+_ALWAYS_DISPLAY = ("\\begin{", "\\end{", "\\\\", "\\displaystyle", "\\qquad", "&")
+# 命中两个以上视为行间公式（单个 \frac 太常见，仍算行内）
+_DISPLAY_HINTS = ("\\frac", "\\sum", "\\int", "\\prod", "\\oint", "\\lim", "\\left\\{")
+
+
+def set_math_display(enabled: bool) -> None:
+    """全局开关：复杂行内公式是否提升为 $$…$$。GUI / CLI 启动时设置一次。"""
+    global MATH_DISPLAY
+    MATH_DISPLAY = bool(enabled)
+
+
+def get_math_display() -> bool:
+    return MATH_DISPLAY
+
+
+def _wants_display(body: str, threshold: int = 60) -> bool:
+    text = body.strip()
+    if not text:
+        return False
+    if any(hint in text for hint in _ALWAYS_DISPLAY):
+        return True
+    if len(text) >= threshold:
+        return True
+    if text.count("\\frac") >= 2:
+        return True
+    return sum(text.count(hint) for hint in _DISPLAY_HINTS) >= 2
+
+
+# 只匹配单行内、且不与 $$ 相邻的 $…$
+_INLINE_MATH = re.compile(r"(?<!\$)\$(?!\$)([^$\n]{1,600}?)(?<!\$)\$(?!\$)")
+
+
+def promote_display_math(text: str, threshold: int = 60) -> str:
+    """把复杂的行内 $…$ 提升成行间 $$…$$；短公式原样保留。"""
+    if "$" not in text:
+        return text
+
+    def _sub(match: "re.Match[str]") -> str:
+        body = match.group(1)
+        return f"$${body.strip()}$$" if _wants_display(body, threshold) else match.group(0)
+
+    return _INLINE_MATH.sub(_sub, text)
 
 
 IMG_MD = re.compile(r"!\[([^\]]*)\]\((https?://[^)\s]+)\)")

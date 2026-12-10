@@ -93,6 +93,15 @@ python zhixue_downloader.py --gui
 
 「设置 → 导出内容」里勾选，**试卷、错题本、整场考试、试卷库(全国) 全部生效**；命令行用 `--formats`。
 
+**公式排版**：「设置 → 公式排版」控制 Markdown 里的公式写法，默认开启——
+
+| 开关 | Markdown 效果 |
+| --- | --- |
+| 开（默认） | 复杂公式（含 `\\begin{}`、`\\displaystyle`，或 2 个以上 `\\frac`，或长度 ≥ 60，或 `\\sum`/`\\int`+分式组合）转成行间 `$$…$$`，Typora 里独占一行、能看清分式层次；`$\theta$`、`$a=3$` 这类短公式仍是行内 `$…$` |
+| 关 | 全部保持行内 `$…$`，一句里的公式不换行、不打断句子 |
+
+命令行：`--math-display` / `--no-math-display`（不写就跟随配置文件里的 `math_display`）。作用于 `export-exam / export-papers / export-errors`；`library` 生成的 md 只有标题、封面和链接，不含公式，所以不带该开关。
+
 | 格式 | 产物 | 说明 |
 | --- | --- | --- |
 | JSON | `*.json` | 原始字段全保留；图片写成 `"@/<文档名>.assets/img_001.jpg"`（`@/` = 文档所在目录） |
@@ -150,6 +159,7 @@ python zhixue_downloader.py [--config 路径] [--gui]
 | `--root DIR` | 导出目录，默认取配置里的 `output_dir` |
 | `--formats json md` | 导出格式，默认两种都要 |
 | `--no-images` | 不下载图片，只保留原始链接（省流量） |
+| `--no-math-display` | 公式全部保持行内 `$…$`（默认会把复杂公式转成行间 `$$…$$`） |
 | `--no-sheets` | 不下载答题卡原卷 |
 | `--no-errors` | 不导出错题本 |
 | `--threads N` | 图片并发数，默认 6 |

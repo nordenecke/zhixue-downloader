@@ -30,6 +30,7 @@ DEFAULTS: Dict[str, Any] = {
     "output_dir": "",
     "formats": ["json", "md"],
     "download_images": True,
+    "math_display": True,          # 复杂行内公式是否转成行间 $$…$$（默认开）
     "image_threads": 6,
     # 反爬节流：随机间隔（秒）、并发上限、失败重试次数
     "throttle_min_delay": 0.35,
