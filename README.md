@@ -281,7 +281,7 @@ $env:TMP = "$PWD\out\.tmp"; New-Item -ItemType Directory -Force $env:TMP | Out-N
 | 管道导出 | `out\verify-pipe` 下出现 md 文件，返回码 0 |
 | 依赖自检 | 「Word 用 pandoc，PDF 用 pandoc + Chrome」 |
 
-验收结果与问题清单见 [docs/发布评估报告.md](docs/发布评估报告.md)。
+验收结果与问题清单见 [docs/发布评估报告.md](docs/发布评估报告.md)；**面向使用者的图文教程见 [docs/产品使用手册.md](docs/产品使用手册.md)**（同目录另有一份排版好的 `产品使用手册.pdf`，可直接打印/分发）。
 
 ## 管道与筛选联动
 

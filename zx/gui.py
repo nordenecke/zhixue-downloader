@@ -1260,7 +1260,7 @@ class App(tk.Tk):
                 {
                     "date": ms_to_text(exam.get("examCreateDateTime")),
                     "name": exam.get("examName") or exam_id,
-                    "type": exam.get("examType") or "",
+                    "type": exam_type_label(exam),
                     "score": score_text,
                 },
                 payload=exam,
