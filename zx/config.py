@@ -29,6 +29,13 @@ DEFAULTS: Dict[str, Any] = {
     "formats": ["json", "md"],
     "download_images": True,
     "image_threads": 6,
+    # 反爬节流：随机间隔（秒）、并发上限、失败重试次数
+    "throttle_min_delay": 0.35,
+    "throttle_max_delay": 1.1,
+    "throttle_concurrency": 2,
+    "throttle_retries": 4,
+    "axToken": "",                 # 试卷库（App）用的 zzclass JWT，抓包后 --harvest 写入
+    "axId": "",                    # 试卷库设备号 AX-UI
     "chrome_profile": "",          # 留空表示用 <程序目录>/chrome-profile
     "debug_port": 0,               # 0 表示自动分配
 }

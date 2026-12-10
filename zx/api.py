@@ -29,6 +29,8 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional
 
 import requests
 
+from .throttle import RiskStop, Throttle, TransientError, looks_like_rate_limit
+
 WWW = "https://www.zhixue.com"
 MHW = "https://mhw.zhixue.com"
 AUTH_SALT = "iflytek!@#123student"
@@ -98,6 +100,7 @@ class ZhixueClient:
         retries: int = 2,
         log=None,
         session_id: str = "",
+        throttle: Optional[Throttle] = None,
     ):
         self.token = (token or "").strip()
         self.uid = str(uid or "").strip()
@@ -105,6 +108,8 @@ class ZhixueClient:
         self.session_id = (session_id or "").strip()
         self.timeout = timeout
         self.retries = retries
+        # 共享限速器：随机间隔 + 并发上限 + 退避重试 + 风控熔断
+        self.throttle = throttle or Throttle(retries=retries)
         self._log = log or (lambda *_: None)
         self._local = threading.local()
 
@@ -159,6 +164,16 @@ class ZhixueClient:
         return headers
 
     # ------------------------------------------------------------------ 请求
+    # ------------------------------------------------------------------ 熔断
+    def _auth_stop(self, code: Any, message: str, path: str) -> "AuthError":
+        """登录态失效：标记熔断，避免继续用坏 token 刷接口。"""
+        self.throttle.trip(f"登录态失效（{code}）：{message or '请重新登录'}", kind="auth")
+        return AuthError(code, message, path)
+
+    def _note_rate(self, code: Any, message: str) -> None:
+        if code == 429 or looks_like_rate_limit(message):
+            self.throttle.trip(f"被限流（{code} {message}），已停止", kind="rate")
+
     def _request(
         self,
         method: str,
@@ -168,8 +183,7 @@ class ZhixueClient:
         json_body: Optional[Dict[str, Any]] = None,
         headers: Optional[Dict[str, str]] = None,
     ) -> requests.Response:
-        last_error: Optional[Exception] = None
-        for attempt in range(self.retries + 1):
+        def once() -> requests.Response:
             try:
                 response = self._session().request(
                     method,
@@ -179,14 +193,23 @@ class ZhixueClient:
                     headers=headers,
                     timeout=self.timeout,
                 )
-                response.encoding = "utf-8"
-                return response
-            except requests.RequestException as exc:  # 网络抖动重试
-                last_error = exc
-                if attempt >= self.retries:
-                    break
-                time.sleep(0.8 * (attempt + 1))
-        raise ZhixueError("NETWORK", f"网络请求失败：{last_error}", url)
+            except requests.RequestException as exc:  # 网络抖动：交给退避重试
+                raise TransientError(str(exc)) from exc
+            response.encoding = "utf-8"
+            if response.status_code == 429:
+                raise RiskStop("请求太频繁（HTTP 429），已停止后续请求", kind="rate", code=429)
+            if response.status_code >= 500:
+                raise TransientError(f"HTTP {response.status_code}")
+            return response
+
+        try:
+            return self.throttle.call(once)
+        except RiskStop:
+            raise
+        except TransientError as exc:
+            raise ZhixueError(
+                "NETWORK", f"网络请求失败：{exc}（已重试 {self.throttle.retries} 次）", url
+            ) from exc
 
     def _parse(self, response: requests.Response, path: str) -> Dict[str, Any]:
         try:
@@ -202,9 +225,11 @@ class ZhixueClient:
         data = self._parse(response, path)
         code = data.get("errorCode")
         if code == CODE_AUTH_EXPIRED:
-            raise AuthError(code, str(data.get("errorInfo") or "登录态失效"), path)
+            raise self._auth_stop(code, str(data.get("errorInfo") or "登录态失效"), path)
         if not _ok_codes(code):
-            raise ZhixueError(code, str(data.get("errorInfo") or ""), path)
+            message = str(data.get("errorInfo") or "")
+            self._note_rate(code, message)
+            raise ZhixueError(code, message, path)
         return data.get("result")
 
     def _app_get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Any:
@@ -215,9 +240,11 @@ class ZhixueClient:
         data = self._parse(response, path)
         code = data.get("code", data.get("errorCode"))
         if code == CODE_AUTH_EXPIRED:
-            raise AuthError(code, str(data.get("info") or data.get("errorInfo") or ""), path)
+            raise self._auth_stop(code, str(data.get("info") or data.get("errorInfo") or ""), path)
         if not _ok_codes(code):
-            raise ZhixueError(code, str(data.get("info") or data.get("errorInfo") or ""), path)
+            message = str(data.get("info") or data.get("errorInfo") or "")
+            self._note_rate(code, message)
+            raise ZhixueError(code, message, path)
         return data.get("result")
 
     def _app_post(
@@ -239,9 +266,11 @@ class ZhixueClient:
         data = self._parse(response, path)
         code = data.get("code", data.get("errorCode"))
         if code == CODE_AUTH_EXPIRED:
-            raise AuthError(code, str(data.get("info") or data.get("errorInfo") or ""), path)
+            raise self._auth_stop(code, str(data.get("info") or data.get("errorInfo") or ""), path)
         if not _ok_codes(code):
-            raise ZhixueError(code, str(data.get("info") or data.get("errorInfo") or ""), path)
+            message = str(data.get("info") or data.get("errorInfo") or "")
+            self._note_rate(code, message)
+            raise ZhixueError(code, message, path)
         return data.get("result")
 
     # ------------------------------------------------------------- 账号/校验

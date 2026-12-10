@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -33,6 +34,7 @@ from tqdm import tqdm
 
 from zx.api import AuthError, ZhixueClient, ZhixueError, jwt_expiry
 from zx.config import Config
+from zx.throttle import RiskStop
 from zx.export import ExportOptions, export_exam, export_single_paper
 
 VERSION = "3.0"
@@ -615,6 +617,122 @@ def cmd_export_errors(cfg: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def library_client(cfg: Config, args: argparse.Namespace):
+    """按配置/参数构造试卷库客户端；--harvest 会先把 token 写进配置文件。"""
+    from zx.secretpaper import SecretPaperClient, harvest_tokens
+
+    capdir = getattr(args, "harvest", None)
+    if capdir:
+        token, ui = harvest_tokens(capdir)
+        cfg["axToken"], cfg["axId"] = token, ui
+        cfg.save()
+        print(f"已从 {capdir} 提取 axToken（{len(token)} 字符）和 AX-UI（{ui or '空'}），已写入配置文件")
+    token = getattr(args, "ax_token", None) or str(cfg.get("axToken") or "")
+    ui = getattr(args, "ax_ui", None) or str(cfg.get("axId") or "")
+    if not token:
+        from zx.secretpaper import copy_capture_hint
+        raise SystemExit(f"缺少 axToken。\n{copy_capture_hint()}")
+    return SecretPaperClient(token, ui)
+
+
+def cmd_library(cfg: Config, args: argparse.Namespace) -> int:
+    """下载 App「试卷库」里的真题试卷（PDF）。"""
+    from zx.secretpaper import SecretPaperError, find_by_name, safe_filename, copy_capture_hint
+
+    client = library_client(cfg, args)
+    try:
+        subjects = client.subjects()
+        cond = client.conditions()
+    except SecretPaperError as exc:
+        print(f"接口出错：{exc}")
+        if exc.code in (3001, 3002):
+            print(copy_capture_hint())
+        return 3
+
+    grade_code = find_by_name(cond["grades"], getattr(args, "grade", "") or "")
+    subject_code = find_by_name(subjects, getattr(args, "subject", "") or "")
+    year_code = find_by_name(cond["years"], getattr(args, "year", "") or "")
+    # 省份/城市字段名是 areaId/areaName，先归一化再匹配
+    prov_opts = [{"code": str(p.get("areaId") or ""), "name": str(p.get("areaName") or "")}
+                 for p in cond["provinces"]]
+    province_code = find_by_name(prov_opts, getattr(args, "province", "") or "")
+    city_code = ""
+    if getattr(args, "city", ""):
+        try:
+            city_opts = [{"code": str(c.get("areaId") or ""), "name": str(c.get("areaName") or "")}
+                         for c in client.cities(province_code)]
+            city_code = find_by_name(city_opts, args.city) if province_code else ""
+        except SecretPaperError as exc:
+            print(f"取城市列表失败：{exc}")
+
+    # 省份是该接口的必填项；没指定就逐个省查一遍（全国汇总）
+    if province_code:
+        targets = [province_code]
+    else:
+        targets = [str(p.get("areaId")) for p in cond["provinces"]]
+        print(f"未指定省份：将逐个查 {len(targets)} 个省级行政区（约 {len(targets)} 次请求）")
+
+    print("筛选：年级=%s 学科=%s 年份=%s 省份=%s 城市=%s 关键词=%s" % (
+        grade_code or "全部", subject_code or "全部", year_code or "全部",
+        getattr(args, "province", "") or ("全国" if not province_code else ""),
+        getattr(args, "city", "") or "全部", getattr(args, "keyword", "") or "无"))
+
+    limit = int(getattr(args, "limit", 0) or 0)
+    keyword = (getattr(args, "keyword", "") or "").strip()
+    rows: List[Any] = []
+    seen = set()
+    try:
+        for prov in targets:
+            try:
+                for paper in client.iter_papers(limit=limit, province_id=prov, city_id=city_code,
+                                                grade_code=grade_code, subject_code=subject_code,
+                                                year_code=year_code):
+                    if keyword and keyword not in paper.title:
+                        continue
+                    if paper.id in seen:
+                        continue
+                    seen.add(paper.id)
+                    rows.append(paper)
+                    print(f"  {len(rows):3d}. [{paper.province_name or prov}] {paper.title}"
+                          f"  [{paper.exam_type_txt}]  {paper.topic_count} 题")
+                    if limit and len(rows) >= limit:
+                        break
+            except SecretPaperError as exc:
+                print(f"  省 {prov} 查询失败：{exc}")
+            if limit and len(rows) >= limit:
+                break
+    except SecretPaperError as exc:
+        print(f"取列表失败：{exc}")
+        return 3
+
+    if not rows:
+        print("没有匹配的试卷。")
+        return 0
+    print(f"\n共 {len(rows)} 份。")
+
+    root = Path(getattr(args, "out", "") or cfg.get("output_dir") or "out/paperlib")
+    root.mkdir(parents=True, exist_ok=True)
+    if getattr(args, "list_only", False):
+        print(f"（--list-only：只列清单，未下载；目录 {root}）")
+        return 0
+
+    from zx.paperlib import download_many, write_index
+
+    index, failed = download_many(
+        client, rows, root, grade_label=grade_code,
+        with_images=getattr(args, "images", True),
+    )
+    write_index(root, index, {
+        "年级": grade_code, "学科": subject_code, "年份": year_code,
+        "省份": getattr(args, "province", ""), "城市": getattr(args, "city", ""),
+    })
+    for paper, reason in failed:
+        print(f"  FAIL {paper.title}：{reason}")
+    saved = sum(1 for r in index if r.get("pdf_bytes"))
+    print(f"\n完成：成功 {len(index)} 份（PDF {saved} 个），失败 {len(failed)} 份 → {root}")
+    return 0
+
+
 def cmd_gui(cfg: Config, args: argparse.Namespace) -> int:
     from zx.gui import main as gui_main
 
@@ -635,6 +753,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", help="配置文件路径（默认 ./zhixue_config.json）")
     parser.add_argument("--gui", action="store_true", help="打开图形界面")
     parser.add_argument("-v", "--version", action="version", version=f"智学网下载器 {VERSION}")
+
+    th = parser.add_argument_group("限速（防封号）")
+    th.add_argument("--delay-min", type=float, help="请求最小间隔秒（默认 0.35）")
+    th.add_argument("--delay-max", type=float, help="请求最大间隔秒（默认 1.1）")
+    th.add_argument("--concurrency", type=int, help="同时进行的请求数（默认 2）")
+    th.add_argument("--retries", type=int, help="失败重试次数（默认 4）")
 
     sub = parser.add_subparsers(dest="command")
 
@@ -669,6 +793,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_errors.add_argument("--keyword", help="只导出名称含该关键词的考试/试卷")
     p_errors.add_argument("--limit", type=int, help="最多导出多少份")
 
+    p_lib = sub.add_parser("library", help="下载 App 试卷库（真题/模拟卷 PDF）")
+    p_lib.add_argument("--harvest", metavar="CAPDIR", help="从抓包目录提取 axToken / AX-UI 并写入配置")
+    p_lib.add_argument("--ax-token", dest="ax_token", help="直接指定 axToken（AT 头）")
+    p_lib.add_argument("--ax-ui", dest="ax_ui", help="直接指定 AX-UI 设备号")
+    p_lib.add_argument("--grade", help="年级，如 高三 或 12")
+    p_lib.add_argument("--subject", help="学科，如 数学 或 02")
+    p_lib.add_argument("--year", help="年份，如 2026")
+    p_lib.add_argument("--province", help="省份，如 江苏 或 881")
+    p_lib.add_argument("--city", help="城市，如 南京市")
+    p_lib.add_argument("--keyword", help="只保留标题含该词的试卷")
+    p_lib.add_argument("--limit", type=int, default=0, help="最多多少份（默认 0 = 不限）")
+    p_lib.add_argument("--list-only", dest="list_only", action="store_true", help="只列清单不下载")
+    p_lib.add_argument("--no-images", dest="images", action="store_false", help="不下载封面图")
+    p_lib.add_argument("--out", help="输出目录（默认 out/paperlib）")
+
     return parser
 
 
@@ -676,6 +815,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     setup_console()
     args = build_parser().parse_args(argv)
     cfg = Config.load(getattr(args, "config", None))
+    for opt, key in (
+        ("delay_min", "throttle_min_delay"),
+        ("delay_max", "throttle_max_delay"),
+        ("concurrency", "throttle_concurrency"),
+        ("retries", "throttle_retries"),
+    ):
+        value = getattr(args, opt, None)
+        if value is not None:
+            cfg[key] = value
 
     if getattr(args, "gui", False):
         return cmd_gui(cfg, args)
@@ -688,6 +836,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "export-exam": cmd_export_exam,
         "export-papers": cmd_export_papers,
         "export-errors": cmd_export_errors,
+        "library": cmd_library,
     }
     if command in handlers:
         return handlers[command](cfg, args)
@@ -698,6 +847,12 @@ if __name__ == "__main__":
     while True:
         try:
             code = main()
+        except RiskStop as exc:
+            print(f"\n⛔ 已自动停止：{exc}")
+            print("   为避免账号被限流/风控，本工具不会继续重试。")
+            print("   · token 失效 → 重新登录 / 重新抓包提取 AT")
+            print("   · 请求过频 → 调大间隔：--delay-min 0.8 --delay-max 2.0")
+            code = 4
         except AuthError as exc:
             print(f"\n登录态问题：{exc.message}")
             code = 2

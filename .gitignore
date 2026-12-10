@@ -12,3 +12,6 @@ tools/
 venv/
 zhixue_config.json
 智学网导出/
+
+# 抓包结果含登录凭据，绝不提交
+probe/cap/

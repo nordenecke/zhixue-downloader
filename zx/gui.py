@@ -28,6 +28,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from . import chrome as chrome_mod
 from .api import AuthError, ZhixueClient, ZhixueError, jwt_expiry
+from .throttle import RiskStop, Throttle
 from .config import Config
 from .export import (
     ExportOptions,
@@ -263,6 +264,7 @@ class App(tk.Tk):
         super().__init__()
         self.config_data = config or Config.load()
         self.client: Optional[ZhixueClient] = None
+        self._throttle_obj: Optional[Throttle] = None
         self.exams: List[Dict[str, Any]] = []
         self.paper_rows: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
         self.error_state: Dict[str, Optional[int]] = {}
@@ -340,6 +342,7 @@ class App(tk.Tk):
         self.notebook.pack(fill="both", expand=True, padx=10, pady=4)
         self._build_exam_tab()
         self._build_paper_tab()
+        self._build_library_tab()
         self._build_error_tab()
         self._build_settings_tab()
 
@@ -399,7 +402,7 @@ class App(tk.Tk):
 
     def _build_paper_tab(self) -> None:
         tab = ttk.Frame(self.notebook, padding=8)
-        self.notebook.add(tab, text="  试卷库  ")
+        self.notebook.add(tab, text="  我的试卷  ")
 
         bar = ttk.Frame(tab)
         bar.pack(fill="x", pady=(0, 6))
@@ -460,6 +463,337 @@ class App(tk.Tk):
         )
         self.paper_tree.on_change = self.refresh_counts
         self.paper_tree.pack(fill="both", expand=True)
+
+    # ------------------------------------------------------- 试卷库（全国）
+    def _lib_box(
+        self,
+        parent: Any,
+        label: str,
+        variable: tk.StringVar,
+        width: int,
+        callback: Optional[Callable[[], None]] = None,
+    ) -> ttk.Combobox:
+        ttk.Label(parent, text=f"{label}：").pack(side="left", padx=(10, 2))
+        box = ttk.Combobox(
+            parent, textvariable=variable, state="readonly", width=width, values=[ALL_VALUE]
+        )
+        box.pack(side="left")
+        if callback:
+            box.bind("<<ComboboxSelected>>", lambda _e: callback())
+        return box
+
+    def _build_library_tab(self) -> None:
+        tab = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(tab, text="  试卷库(全国)  ")
+
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x", pady=(0, 6))
+        row1 = ttk.Frame(bar)
+        row1.pack(fill="x")
+        row2 = ttk.Frame(bar)
+        row2.pack(fill="x", pady=(4, 0))
+
+        self.btn_lib_filters = ttk.Button(
+            row1, text="加载筛选项", command=self.on_load_library_filters
+        )
+        self.btn_lib_filters.pack(side="left")
+        self.btn_lib_query = ttk.Button(row1, text="查询试卷", command=self.on_query_library)
+        self.btn_lib_query.pack(side="left", padx=(4, 0))
+
+        self.lib_province = tk.StringVar(value=ALL_VALUE)
+        self.lib_province_box = self._lib_box(
+            row1, "省份", self.lib_province, 9, self.on_library_province_changed
+        )
+        self.lib_city = tk.StringVar(value=ALL_VALUE)
+        self.lib_city_box = self._lib_box(row1, "城市", self.lib_city, 9)
+        self.lib_year = tk.StringVar(value=ALL_VALUE)
+        self.lib_year_box = self._lib_box(row1, "年份", self.lib_year, 8)
+        self.lib_count = ttk.Label(row1, text="", style="Hint.TLabel")
+        self.lib_count.pack(side="right")
+
+        self.lib_grade = tk.StringVar(value=ALL_VALUE)
+        self.lib_grade_box = self._lib_box(row2, "年级", self.lib_grade, 6)
+        self.lib_subject = tk.StringVar(value=ALL_VALUE)
+        self.lib_subject_box = self._lib_box(row2, "学科", self.lib_subject, 8)
+        self.lib_filter = tk.StringVar()
+        ttk.Label(row2, text="关键词").pack(side="left", padx=(10, 2))
+        ttk.Entry(row2, textvariable=self.lib_filter, width=14).pack(side="left")
+        ttk.Button(
+            row2, text="全选(当前筛选)", command=lambda: self.lib_tree.set_all(True, True)
+        ).pack(side="left", padx=6)
+        ttk.Button(row2, text="清空选择", command=lambda: self.lib_tree.set_all(False)).pack(side="left")
+        ttk.Button(row2, text="导出选中试卷", command=self.on_export_library).pack(side="left", padx=6)
+        ttk.Label(
+            row2, text="来源：App 试卷库（AT / AX-UI 见设置）", style="Hint.TLabel"
+        ).pack(side="right")
+
+        self.lib_tree = CheckTree(
+            tab,
+            [
+                ("sel", "", 30, "center"),
+                ("province", "省份", 90, "center"),
+                ("grade", "年级", 80, "center"),
+                ("subject", "学科", 70, "center"),
+                ("title", "试卷", 460, "w"),
+                ("type", "类型", 80, "center"),
+                ("topics", "题数", 60, "center"),
+                ("score", "总分", 70, "center"),
+                ("year", "年份", 70, "center"),
+            ],
+            scale=self.scale,
+        )
+        self.lib_tree.on_change = self.refresh_library_count
+        self.lib_tree.pack(fill="both", expand=True)
+
+    # ---- 数据 -----------------------------------------------------------
+    def _library_client(self) -> Any:
+        from zx.secretpaper import SecretPaperClient
+
+        token = str(self.config_data.get("axToken") or "")
+        ax_id = str(self.config_data.get("axId") or "")
+        if not token:
+            raise ValueError(
+                "还没配置试卷库 token。\n\n"
+                "抓包（probe\\run_capture.cmd --decrypt）后运行：\n"
+                "  python zhixue_downloader.py library --harvest \"probe\\cap\\<目录>\"\n"
+                "或在「设置」里手动填 AT / AX-UI。"
+            )
+        return SecretPaperClient(token, ax_id, throttle=self._throttle())
+
+    def _lib_options(self) -> Dict[str, List[Dict[str, str]]]:
+        """把 conditions 归一化成 [{code,name}]。"""
+        from zx.secretpaper import find_by_name  # noqa: F401 - 保持导入一致性
+
+        cond = self.lib_conditions or {}
+        return {
+            "provinces": [
+                {"code": str(p.get("areaId") or ""), "name": str(p.get("areaName") or "")}
+                for p in cond.get("provinces") or []
+            ],
+            "grades": [
+                {"code": str(g.get("code") or ""), "name": str(g.get("name") or "")}
+                for g in cond.get("grades") or []
+            ],
+            "years": [
+                {"code": str(y.get("code") or ""), "name": str(y.get("name") or "")}
+                for y in cond.get("years") or []
+            ],
+            "subjects": [
+                {"code": str(x.get("code") or ""), "name": str(x.get("name") or "")}
+                for x in (self.lib_subjects or [])
+            ],
+        }
+
+    def _fill_library_options(self) -> None:
+        opts = self._lib_options()
+        self.lib_province_box["values"] = [ALL_VALUE] + [o["name"] for o in opts["provinces"]]
+        self.lib_grade_box["values"] = [ALL_VALUE] + [o["name"] for o in opts["grades"]]
+        self.lib_year_box["values"] = [ALL_VALUE] + [o["name"] for o in opts["years"]]
+        self.lib_subject_box["values"] = [ALL_VALUE] + [o["name"] for o in opts["subjects"]]
+
+    def on_load_library_filters(self) -> None:
+        def work() -> None:
+            try:
+                client = self._library_client()
+                self.lib_subjects = client.subjects()
+                self.lib_conditions = client.conditions()
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"加载筛选项失败：{exc}")
+                return
+            opts = self._lib_options()
+            self.log(
+                "试卷库筛选项：%d 省 / %d 年级 / %d 年份 / %d 学科"
+                % (len(opts["provinces"]), len(opts["grades"]), len(opts["years"]), len(opts["subjects"]))
+            )
+            self._queue.put(("after", self._fill_library_options))
+
+        self.run_task(work, "加载试卷库筛选项")
+
+    def on_library_province_changed(self) -> None:
+        name = self.lib_province.get()
+        if name == ALL_VALUE:
+            self.lib_city_box["values"] = [ALL_VALUE]
+            self.lib_city.set(ALL_VALUE)
+            return
+        from zx.secretpaper import find_by_name
+
+        opts = self._lib_options()
+        province_code = find_by_name(opts["provinces"], name)
+        if not province_code:
+            return
+
+        def work() -> None:
+            try:
+                cities = self._library_client().cities(province_code)
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"取城市失败：{exc}")
+                return
+            names = [ALL_VALUE] + [str(c.get("areaName") or "") for c in cities if c.get("areaName")]
+
+            def apply() -> None:
+                self.lib_city_box["values"] = names
+                self.lib_city.set(ALL_VALUE)
+
+            self._queue.put(("after", apply))
+
+        self.run_task(work, f"加载 {name} 城市")
+
+    def on_query_library(self) -> None:
+        province_name = self.lib_province.get()
+        city_name = self.lib_city.get()
+        grade_name = self.lib_grade.get()
+        subject_name = self.lib_subject.get()
+        year_name = self.lib_year.get()
+        keyword = self.lib_filter.get().strip()
+        limit = 200
+
+        def work() -> None:
+            from zx.secretpaper import find_by_name
+
+            try:
+                client = self._library_client()
+                if not self.lib_conditions:
+                    self.lib_subjects = client.subjects()
+                    self.lib_conditions = client.conditions()
+                    self._queue.put(("after", self._fill_library_options))
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"查询失败：{exc}")
+                return
+
+            opts = self._lib_options()
+
+            def code_of(value: str, options: List[Dict[str, Any]]) -> str:
+                """「全部」/空 → 空串（接口拿 '全部' 当 code 会查不到东西）。"""
+                if not value or value == ALL_VALUE:
+                    return ""
+                return find_by_name(options, value)
+
+            province_code = code_of(province_name, opts["provinces"])
+            grade_code = code_of(grade_name, opts["grades"])
+            year_code = code_of(year_name, opts["years"])
+            subject_code = code_of(subject_name, opts["subjects"])
+            city_code = ""
+            if province_code and city_name != ALL_VALUE:
+                try:
+                    cities = client.cities(province_code)
+                    city_code = find_by_name(
+                        [{"code": str(c.get("areaId") or ""), "name": str(c.get("areaName") or "")}
+                         for c in cities], city_name
+                    )
+                except Exception:  # noqa: BLE001
+                    city_code = ""
+
+            targets = [province_code] if province_code else [o["code"] for o in opts["provinces"]]
+            self.log(
+                "查询试卷库：省份=%s 城市=%s 年级=%s 学科=%s 年份=%s 关键词=%s（上限 %d 份）"
+                % (province_name, city_name, grade_name, subject_name, year_name, keyword or "无", limit)
+            )
+            rows: List[Any] = []
+            seen = set()
+            for i, pv in enumerate(targets, 1):
+                if self._cancel.is_set():
+                    self.log("已中止")
+                    break
+                if len(targets) > 1:
+                    self.set_status(f"遍历省份 {i}/{len(targets)}")
+                try:
+                    for paper in client.iter_papers(
+                        limit=limit,
+                        province_id=pv,
+                        city_id=city_code,
+                        grade_code=grade_code,
+                        subject_code=subject_code,
+                        year_code=year_code,
+                    ):
+                        if keyword and keyword not in paper.title:
+                            continue
+                        if paper.id in seen:
+                            continue
+                        seen.add(paper.id)
+                        rows.append(paper)
+                        if len(rows) >= limit:
+                            break
+                except Exception as exc:  # noqa: BLE001
+                    self.log(f"  省份 {pv} 查询失败：{exc}")
+                if len(rows) >= limit:
+                    self.log(f"已达上限 {limit} 份，停止继续查询")
+                    break
+            self.lib_rows = rows
+            self.log(f"查到 {len(rows)} 份试卷")
+            self._queue.put(("after", self.fill_library_tree))
+
+        self.run_task(work, "查询试卷库")
+
+    def fill_library_tree(self) -> None:
+        self.lib_tree.clear()
+        for index, paper in enumerate(self.lib_rows):
+            self.lib_tree.add(
+                f"L{index}",
+                {
+                    "province": paper.province_name,
+                    "grade": paper.grade_name,
+                    "subject": paper.subject_name,
+                    "title": paper.title,
+                    "type": paper.exam_type_txt,
+                    "topics": str(paper.topic_count or ""),
+                    "score": "",
+                    "year": ms_to_text(paper.date_ms)[:4] if paper.date_ms else "",
+                },
+                payload=paper,
+            )
+        self.refresh_library_count()
+
+    def refresh_library_count(self) -> None:
+        total = len(self.lib_rows)
+        selected = self.lib_tree.checked_count() if total else 0
+        self.lib_count.configure(text=f"共 {total} 份 · 已选 {selected}")
+
+    def on_export_library(self) -> None:
+        iids = self.lib_tree.checked()
+        if not iids:
+            messagebox.showinfo(APP_TITLE, "先勾选要导出的试卷")
+            return
+        papers = [self.lib_tree.payload(iid) for iid in iids]
+        papers = [p for p in papers if p is not None]
+        root = self.config_data.output_dir / "paperlib"
+        grade_name = self.lib_grade.get()
+        province_name = self.lib_province.get()
+        subject_name = self.lib_subject.get()
+        year_name = self.lib_year.get()
+
+        def work() -> None:
+            from zx.paperlib import download_many, write_index
+
+            try:
+                client = self._library_client()
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"导出失败：{exc}")
+                return
+            index, failed = download_many(
+                client,
+                papers,
+                root,
+                grade_label="" if grade_name == ALL_VALUE else grade_name,
+                with_images=True,
+                on_progress=lambda i, total, title: (
+                    self.set_progress(i - 1, total),
+                    self.set_status(f"下载试卷 {i}/{total}"),
+                ),
+                should_stop=self._cancel.is_set,
+            )
+            write_index(root, index, {
+                "省份": "" if province_name == ALL_VALUE else province_name,
+                "年级": "" if grade_name == ALL_VALUE else grade_name,
+                "学科": "" if subject_name == ALL_VALUE else subject_name,
+                "年份": "" if year_name == ALL_VALUE else year_name,
+            })
+            for paper, reason in failed:
+                self.log(f"  ✗ {paper.title}：{reason}")
+            self.set_progress(len(papers), len(papers))
+            pdfs = sum(1 for r in index if r.get("pdf_bytes"))
+            self.log(f"导出试卷库结束：成功 {len(index)} 份（PDF {pdfs} 个），失败 {len(failed)} 份 → {root}")
+
+        self.run_task(work, "导出试卷库")
 
     def _build_error_tab(self) -> None:
         tab = ttk.Frame(self.notebook, padding=8)
@@ -545,6 +879,26 @@ class App(tk.Tk):
         ttk.Label(threads, text="  张图片并发（默认 6）", style="Hint.TLabel").pack(side="left")
         add_row("图片并发", threads)
 
+        self.delay_min_var = tk.DoubleVar(value=float(self.config_data.get("throttle_min_delay") or 0.35))
+        self.delay_max_var = tk.DoubleVar(value=float(self.config_data.get("throttle_max_delay") or 1.1))
+        self.concurrency_var = tk.IntVar(value=int(self.config_data.get("throttle_concurrency") or 2))
+        self.retries_var = tk.IntVar(value=int(self.config_data.get("throttle_retries") or 4))
+        throttle_row = ttk.Frame(form)
+        ttk.Label(throttle_row, text="间隔").pack(side="left")
+        ttk.Spinbox(throttle_row, from_=0, to=10, increment=0.05, width=5,
+                    textvariable=self.delay_min_var).pack(side="left", padx=(4, 2))
+        ttk.Label(throttle_row, text="~").pack(side="left")
+        ttk.Spinbox(throttle_row, from_=0, to=30, increment=0.05, width=5,
+                    textvariable=self.delay_max_var).pack(side="left", padx=(2, 10))
+        ttk.Label(throttle_row, text="秒  并发").pack(side="left")
+        ttk.Spinbox(throttle_row, from_=1, to=8, width=4,
+                    textvariable=self.concurrency_var).pack(side="left", padx=(4, 10))
+        ttk.Label(throttle_row, text="重试").pack(side="left")
+        ttk.Spinbox(throttle_row, from_=0, to=10, width=4,
+                    textvariable=self.retries_var).pack(side="left", padx=(4, 6))
+        ttk.Label(throttle_row, text="次（遇到 429/token 失效会自动停）", style="Hint.TLabel").pack(side="left")
+        add_row("请求限速", throttle_row)
+
         self.profile_var = tk.StringVar(
             value=str(self.config_data.get("chrome_profile") or chrome_mod.default_profile_dir())
         )
@@ -556,6 +910,23 @@ class App(tk.Tk):
             form,
             text="自动获取登录态会用一个独立的 Chrome 窗口（不影响你平时的 Chrome）。\n"
             "第一次需要在这个窗口里登录智学网，登录态会保存在上面的目录，之后一键即可。",
+            style="Hint.TLabel",
+            justify="left",
+        ).grid(row=row, column=1, sticky="w", pady=(0, 8))
+        row += 1
+
+        self.ax_token_var = tk.StringVar(value=str(self.config_data.get("axToken") or ""))
+        self.ax_ui_var = tk.StringVar(value=str(self.config_data.get("axId") or ""))
+        ax_frame = ttk.Frame(form)
+        ttk.Entry(ax_frame, textvariable=self.ax_token_var, width=52).pack(side="left")
+        ttk.Label(ax_frame, text="  AX-UI", style="Hint.TLabel").pack(side="left")
+        ttk.Entry(ax_frame, textvariable=self.ax_ui_var, width=16).pack(side="left", padx=(4, 6))
+        ttk.Button(ax_frame, text="从抓包提取", command=self.on_harvest_tokens).pack(side="left")
+        add_row("试卷库 token", ax_frame)
+        ttk.Label(
+            form,
+            text="「试卷库(全国)」用的是 App 接口，需要抓包得到的 AT / AX-UI（约 10 天过期，过期后重新抓一次）。\n"
+            "抓包：probe\\run_capture.cmd --decrypt → App 里打开试卷库点几下 → 回来 Ctrl+C，再点「从抓包提取」。",
             style="Hint.TLabel",
             justify="left",
         ).grid(row=row, column=1, sticky="w", pady=(0, 8))
@@ -646,6 +1017,9 @@ class App(tk.Tk):
             return
         self._busy = True
         self._cancel.clear()
+        # 上个任务可能因风控/失效熔断，开新任务前先复位（配置里的节奏保持不变）
+        self._throttle().reset()
+        self.client = None
         self._busy_buttons(True)
         self.set_status(title)
         self.log(f"— {title} —")
@@ -653,6 +1027,17 @@ class App(tk.Tk):
         def wrapper() -> None:
             try:
                 target()
+            except RiskStop as exc:
+                self._cancel.set()
+                self._queue.put(
+                    (
+                        "error",
+                        f"⛔ 已自动停止：{exc}\n\n"
+                        "为避免账号被限流/风控，本工具不会继续重试。\n"
+                        "· token 失效 → 点『从 Chrome 自动获取』或到「设置」重新抓包\n"
+                        "· 请求过频 → 等几分钟再跑，或在「设置 → 请求限速」把间隔调大",
+                    )
+                )
             except AuthError as exc:
                 self._queue.put(("error", f"登录态失效：{exc.message}\n请重新『从 Chrome 自动获取』"))
             except ZhixueError as exc:
@@ -674,6 +1059,12 @@ class App(tk.Tk):
         self.log("已请求中止…")
 
     # ------------------------------------------------------------- 登录态
+    def _throttle(self) -> Throttle:
+        """全局共享的限速/熔断器。"""
+        if self._throttle_obj is None:
+            self._throttle_obj = Throttle.from_config(self.config_data)
+        return self._throttle_obj
+
     def _client(self) -> ZhixueClient:
         if self.client is None:
             self.client = ZhixueClient(
@@ -681,6 +1072,7 @@ class App(tk.Tk):
                 self.config_data.uid,
                 log=self.log,
                 session_id=str(self.config_data.get("tlsysSessionId") or ""),
+                throttle=self._throttle(),
             )
         return self.client
 
@@ -1250,6 +1642,37 @@ class App(tk.Tk):
         if path:
             self.profile_var.set(path)
 
+    def _newest_capture_dir(self) -> Optional[Path]:
+        root = Path(__file__).resolve().parent.parent / "probe" / "cap"
+        if not root.exists():
+            return None
+        dirs = [d for d in root.iterdir() if d.is_dir()]
+        return max(dirs, key=lambda d: d.stat().st_mtime) if dirs else None
+
+    def on_harvest_tokens(self) -> None:
+        """从最新抓包目录里提取 AT / AX-UI 并填进设置。"""
+        from zx.secretpaper import harvest_tokens
+
+        cap = self._newest_capture_dir()
+        if cap is None:
+            messagebox.showinfo(APP_TITLE, "没找到抓包目录 probe\\cap\\<时间戳>，先用 run_capture.cmd 抓一次")
+            return
+        if not messagebox.askokcancel(
+            APP_TITLE, f"从最新抓包提取 token？\n\n{cap}\n\n（提取后记得点『保存设置』）"
+        ):
+            return
+        try:
+            token, ui = harvest_tokens(cap)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_TITLE, f"提取失败：{exc}")
+            return
+        self.ax_token_var.set(token)
+        self.ax_ui_var.set(ui)
+        self.config_data["axToken"] = token
+        self.config_data["axId"] = ui
+        self.config_data.save()
+        self.log(f"已提取试卷库 token（{token[:12]}…），AX-UI={ui}，已保存")
+
     def save_settings(self) -> None:
         self.config_data["output_dir"] = self.dir_var.get().strip()
         formats = []
@@ -1261,6 +1684,17 @@ class App(tk.Tk):
         self.config_data["download_images"] = bool(self.images_var.get())
         self.config_data["image_threads"] = int(self.threads_var.get() or 6)
         self.config_data["chrome_profile"] = self.profile_var.get().strip()
+        if hasattr(self, "delay_min_var"):
+            lo = float(self.delay_min_var.get())
+            hi = max(lo, float(self.delay_max_var.get()))
+            self.config_data["throttle_min_delay"] = round(lo, 2)
+            self.config_data["throttle_max_delay"] = round(hi, 2)
+            self.config_data["throttle_concurrency"] = max(1, int(self.concurrency_var.get()))
+            self.config_data["throttle_retries"] = max(0, int(self.retries_var.get()))
+            self._throttle_obj = None  # 下次请求按新参数重建
+        if hasattr(self, "ax_token_var"):
+            self.config_data["axToken"] = self.ax_token_var.get().strip()
+            self.config_data["axId"] = self.ax_ui_var.get().strip()
         target = self.config_data.save()
         self.log(f"设置已保存：{target}")
 

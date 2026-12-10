@@ -29,6 +29,8 @@ from urllib.parse import urlparse
 
 import requests
 
+from .throttle import RiskStop, Throttle, TransientError
+
 from .api import NoTopicData, ZhixueClient, ZhixueError
 from .htmlmd import html_to_markdown, IMG_MD
 
@@ -146,9 +148,21 @@ class ExportResult:
 class ImageDownloader:
     """线程池下载图片，按 URL 去重，按内容哈希命名。"""
 
-    def __init__(self, log: Callable[[str], None] = lambda *_: None, threads: int = 6):
+    def __init__(
+        self,
+        log: Callable[[str], None] = lambda *_: None,
+        threads: int = 6,
+        throttle: Optional[Throttle] = None,
+    ):
         self.log = log
         self.threads = max(1, int(threads))
+        # 图片走 CDN，节奏可以快一点，但同样有并发上限与硬熔断
+        self.throttle = throttle or Throttle(
+            min_delay=0.05,
+            max_delay=0.2,
+            concurrency=min(self.threads, 4),
+            retries=2,
+        )
         self.session = requests.Session()
         self.session.trust_env = False
         self.session.verify = False
@@ -157,15 +171,26 @@ class ImageDownloader:
         self.count = 0
 
     def _fetch(self, url: str, target_dir: Path, index: int) -> Optional[Path]:
-        try:
-            response = self.session.get(
+        def once() -> requests.Response:
+            resp = self.session.get(
                 url,
                 timeout=(10, 40),
                 headers={"User-Agent": UA, "Referer": "https://www.zhixue.com/"},
                 stream=True,
             )
-        except requests.RequestException as exc:
-            self.failed.append(f"{url} ({exc.__class__.__name__})")
+            if resp.status_code == 429:
+                raise RiskStop("图片下载被限流（HTTP 429），已停止", kind="rate", code=429)
+            if resp.status_code >= 500:
+                raise TransientError(f"HTTP {resp.status_code}")
+            return resp
+
+        try:
+            response = self.throttle.call(once)
+        except RiskStop as exc:
+            self.failed.append(f"{url} ({exc})")
+            return None
+        except (TransientError, requests.RequestException) as exc:
+            self.failed.append(f"{url} ({exc.__class__.__name__}: {exc})")
             return None
         if response.status_code != 200:
             self.failed.append(f"{url} (HTTP {response.status_code})")
@@ -212,6 +237,8 @@ class ImageDownloader:
                 for index, url in enumerate(todo, start=self.count + 1)
             }
             for future in as_completed(futures):
+                if self.throttle.is_stopped:
+                    break
                 url = futures[future]
                 try:
                     path = future.result()
@@ -490,7 +517,9 @@ def export_exam(
     folder = safe_name(f"{exam_name}_{exam_id[:8]}")
     exam_dir = root / folder
     exam_dir.mkdir(parents=True, exist_ok=True)
-    downloader = ImageDownloader(log=log, threads=options.threads)
+    downloader = ImageDownloader(
+        log=log, threads=options.threads, throttle=getattr(client, "throttle", None)
+    )
     result = ExportResult(root=exam_dir)
 
     log(f"考试：{exam_name}")
@@ -621,7 +650,9 @@ def export_single_paper(
     paper_name = str(paper.get("paperName") or paper.get("title") or subject)
     exam_dir = root / safe_name(f"{exam_name}_{exam_id[:8]}", 100)
     paper_dir = exam_dir / safe_name(f"{subject}_{paper_name}", 100)
-    downloader = ImageDownloader(log=log, threads=options.threads)
+    downloader = ImageDownloader(
+        log=log, threads=options.threads, throttle=getattr(client, "throttle", None)
+    )
     meta, topics, images = export_paper(
         client, exam, paper, paper_dir, downloader, options, log
     )

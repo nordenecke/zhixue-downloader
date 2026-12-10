@@ -135,7 +135,7 @@ def firewall_hint(port: int, profile: str, ip: str) -> list[str]:
     return lines
 
 
-def banner(ip: str, port: int, capdir: str, profile: str, use_adb: bool) -> None:
+def banner(ip: str, port: int, capdir: str, profile: str, use_adb: bool, decrypt: bool = False) -> None:
     print("=" * 62)
     print("  智学网 App 抓包")
     print("=" * 62)
@@ -149,14 +149,25 @@ def banner(ip: str, port: int, capdir: str, profile: str, use_adb: bool) -> None
     print(f"\n第 2 步  先用手机浏览器打开 {check_url} 验证能连通")
     print("            能看到 mitmproxy 的报错页/证书提示 = 通了；一直转圈 = 看下面「连不上怎么办」")
     print("\n第 3 步  手机浏览器打开 http://mitm.it 装证书")
+    print("            鸿蒙：设置 → 隐私和安全 → 更多安全设置 → 加密和凭据")
+    print("                  → 从存储设备安装 → CA 证书（可能要求先设锁屏密码）")
+    print("            装完到「受信任的凭据 → 用户」里确认能看到 mitmproxy")
+    print("            mitm.it 打不开时：把电脑上的 ~/.mitmproxy/mitmproxy-ca-cert.cer 传到手机再装")
     print("            Android：装 user 证书一般就够；App 不认时需要 root 装进系统证书")
     print("            iOS：装完再去 设置-通用-关于本机-证书信任设置，打开完全信任")
-    print("            （默认解密 zhixue / zzclass / cycore，其余噪音域名直通；"
-          "保存过滤器默认 zhixue,zzclass,cycore）")
-    print("\n第 4 步  打开智学网 App → 试卷库（智学主接口已直通，登录不会再失败）：")
+    if decrypt:
+        print("            ★ 解密模式：智学域名全部解密 —— 手机没装好证书会全站报网络错误")
+    else:
+        print("            （默认只截明文的 log.zhixue.com，其余 zhixue/zzclass 直通，App 不会报错；"
+              "保存过滤器 zhixue,zzclass,cycore）")
+    if decrypt:
+        print("\n第 4 步  打开智学网 App → 试卷库（已解密，接口地址会被记录）：")
+    else:
+        print("\n第 4 步  打开智学网 App → 试卷库（默认模式只截明文日志）：")
     print("            年级、学科、年份、地区 每个筛选各点一次")
     print("            往下翻两页，再点开一份试卷")
-    print("            然后 退出 App 再重新打开一次（触发行为日志上报，接口 URL 在日志里）")
+    if not decrypt:
+        print("            注意：默认模式下智学接口是直通的，抓不到接口地址，只用于验证连通性")
     print("\n第 5 步  回到这个窗口按 Ctrl+C 结束")
     print(f"\n抓包结果写到：{os.path.abspath(capdir)}\\<时间戳>\\")
     print("抓完把最新那个目录发我（含 index.jsonl 和 flows）。")
@@ -251,7 +262,8 @@ NOISE_HOSTS = (
 
 # 智学主接口（www/app/ali-bg）会校验证书，用户证书过不去 → 直通，避免 App 登录失败。
 # 只有明文的 log.zhixue.com:9120 仍然解密（它带 App 行为日志，里面有全部请求 URL）。
-DEFAULT_BYPASS = NOISE_HOSTS + r"|^(?!log\.zhixue\.com$).*zhixue\.com$"
+# 注意：mitmproxy 的 ignore_hosts 是拿「host:port」去匹配的，写 $ 锚点会永远匹配不上。
+DEFAULT_BYPASS = NOISE_HOSTS + r"|^(?!log\.zhixue\.com).*zhixue\.com"
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="起 mitmproxy 抓智学网 App")
@@ -268,8 +280,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--adb", action="store_true", help="Android USB：先执行 adb reverse")
     parser.add_argument("--wg", action="store_true",
                         help="WireGuard 模式：App 绕过系统代理时用它（手机装 WireGuard App 扫码）")
+    parser.add_argument(
+        "--textonly", action="store_true",
+        help="明文模式：一个 HTTPS 都不解密（App 不受证书影响），只截 log.zhixue.com 的明文日志")
+    parser.add_argument(
+        "--decrypt", "--all", dest="decrypt", action="store_true",
+        help="解密智学全部域名（手机已安装并信任 mitm 证书时才用；没装证书会全站报网络错误）")
     parser.add_argument("--dry-run", action="store_true", help="只打印诊断与步骤，不起代理")
     args = parser.parse_args(argv)
+
+    if args.decrypt:
+        args.bypass = NOISE_HOSTS
+
+    if args.textonly:
+        # 纯血鸿蒙等「用户证书不被信任」的场景：TLS 全部隧道直通，只处理明文 HTTP。
+        args.bypass = r"^(?!log\.zhixue\.com).*"
+        args.hostfilter = "zhixue"
+
 
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
@@ -306,7 +333,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.wg:
         return run_wireguard(args, ips[0] if ips else "127.0.0.1")
 
-    banner(ips[0] if ips else "<本机IP>", args.port, args.capdir, profile, args.adb)
+    banner(ips[0] if ips else "<本机IP>", args.port, args.capdir, profile, args.adb,
+           decrypt=args.decrypt)
+    if args.textonly:
+        print("★ 明文模式：所有 HTTPS 都隧道直通（App 不会报证书错误），")
+        print("  只截 http://log.zhixue.com:9120 的日志上报。手机不用装证书。\n")
 
     if args.dry_run:
         print("（--dry-run：没有启动代理）")
