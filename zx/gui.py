@@ -27,6 +27,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from . import chrome as chrome_mod
+from . import formats as fmt
 from .api import AuthError, ZhixueClient, ZhixueError, jwt_expiry
 from .throttle import RiskStop, Throttle
 from .config import Config
@@ -325,6 +326,7 @@ class App(tk.Tk):
         self._build_notebook()
         self._build_status()
         self.after(120, self._drain_queue)
+        self.after(400, self.check_export_tools)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.refresh_login_state()
 
@@ -483,10 +485,12 @@ class App(tk.Tk):
                 ("paper", "试卷", 340, "w"),
                 ("score", "得分", 90, "center"),
                 ("exam", "考试", 280, "w"),
+                ("op", "导出", 52, "center"),
             ],
             scale=self.scale,
         )
         self.paper_tree.on_change = self.refresh_counts
+        self.paper_tree.on_cell_click = self._on_paper_cell
         self.paper_tree.pack(fill="both", expand=True)
 
     # ------------------------------------------------------- 试卷库（全国）
@@ -880,10 +884,12 @@ class App(tk.Tk):
                 ("paper", "试卷", 430, "w"),
                 ("topics", "错题数", 80, "center"),
                 ("exam", "考试", 300, "w"),
+                ("op", "导出", 52, "center"),
             ],
             scale=self.scale,
         )
         self.error_tree.on_change = self.refresh_counts
+        self.error_tree.on_cell_click = self._on_error_cell
         self.error_tree.pack(fill="both", expand=True)
 
     def _build_settings_tab(self) -> None:
@@ -1452,6 +1458,7 @@ class App(tk.Tk):
                     "paper": paper.get("paperName") or paper.get("title") or "",
                     "score": f"{num(paper.get('userScore'))} / {num(paper.get('standardScore'))}",
                     "exam": exam.get("examName") or "",
+                    "op": "导出",
                 },
                 payload=(exam, paper),
             )
@@ -1578,6 +1585,28 @@ class App(tk.Tk):
         options = self._export_options(sheets=True, errorbooks=False)
         self._export_items(items, root, options, "导出试卷")
 
+    def _on_paper_cell(self, iid: str, column: str) -> bool:
+        if self.paper_tree.column_id("op") != column:
+            return False
+        payload = self.paper_tree.payload(iid)
+        if payload is None:
+            return False
+        root = self.config_data.output_dir / "试卷库"
+        options = self._export_options(sheets=True, errorbooks=False)
+        self._export_items([payload], root, options, "导出单份")
+        return True
+
+    def _on_error_cell(self, iid: str, column: str) -> bool:
+        if self.error_tree.column_id("op") != column:
+            return False
+        payload = self.error_tree.payload(iid)
+        if payload is None:
+            return False
+        root = self.config_data.output_dir / "错题本"
+        options = self._export_options(sheets=False, errorbooks=True)
+        self._export_items([payload], root, options, "导出单份错题本")
+        return True
+
     def _export_items(self, items, root: Path, options: ExportOptions, title: str) -> None:
         def work() -> None:
             total = len(items)
@@ -1618,6 +1647,7 @@ class App(tk.Tk):
                     "paper": paper.get("paperName") or paper.get("title") or "",
                     "topics": topics,
                     "exam": exam.get("examName") or "",
+                    "op": "导出",
                 },
                 payload=(exam, paper),
             )
@@ -1698,6 +1728,22 @@ class App(tk.Tk):
         self._export_items(items, root, options, "导出错题本")
 
     # ------------------------------------------------------------- 设置
+    def check_export_tools(self) -> None:
+        """启动自检：Word / PDF 依赖是否齐，缺就给安装命令。"""
+        try:
+            tips = fmt.missing_tools()
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"导出依赖自检失败：{exc}")
+            return
+        if not tips:
+            tools = fmt.check_tools()
+            engine = "Chrome" if tools.get("pdf_engine") == "chrome" else "WeasyPrint"
+            self.log(f"导出环境就绪：Word 用 pandoc，PDF 用 pandoc + {engine}")
+            return
+        self.log("导出依赖不完整（JSON / Markdown 仍可用）：")
+        for tip in tips:
+            self.log(f"  · {tip}")
+
     def choose_output_dir(self) -> None:
         path = filedialog.askdirectory(initialdir=self.dir_var.get() or str(Path.home()))
         if path:

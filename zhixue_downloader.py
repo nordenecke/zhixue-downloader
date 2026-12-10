@@ -325,6 +325,17 @@ def cmd_status(cfg: Config, args: argparse.Namespace) -> int:
         print(f"校验：{'通过' if ok else '失败（token 无效或已过期）'}")
     except Exception as exc:  # noqa: BLE001
         print(f"校验出错：{exc}")
+    from zx import formats as fmt
+
+    tips = fmt.missing_tools()
+    if tips:
+        print("导出依赖：")
+        for tip in tips:
+            print(f"  · {tip}")
+    else:
+        tools = fmt.check_tools()
+        engine = "Chrome" if tools.get("pdf_engine") == "chrome" else "WeasyPrint"
+        print(f"导出依赖：齐全（Word 用 pandoc，PDF 用 pandoc + {engine}）")
     return 0
 
 

@@ -158,6 +158,201 @@ def guess_grade(*texts: Any) -> str:
     return ""
 
 
+# ------------------------------------------------------------------ 工具链
+_CHROME_HINTS = (
+    "chrome",
+    "chrome.exe",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    str(Path.home() / "AppData/Local/Google/Chrome/Application/chrome.exe"),
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+)
+
+
+def find_chrome() -> Optional[str]:
+    """找 Chrome / Edge（用来把 HTML 打成 PDF）。"""
+    env = os.environ.get("ZX_CHROME") or os.environ.get("CHROME_PATH")
+    if env and Path(env).exists():
+        return env
+    for hint in _CHROME_HINTS:
+        if os.sep in hint:
+            if Path(hint).exists():
+                return hint
+        else:
+            found = shutil.which(hint)
+            if found:
+                return found
+    return None
+
+
+def has_weasyprint() -> bool:
+    try:
+        import weasyprint  # noqa: F401
+    except Exception:  # noqa: BLE001 - 缺 DLL 时 ImportError/OSError 都算没有
+        return False
+    return True
+
+
+def _has_pymupdf() -> bool:
+    try:
+        import fitz  # noqa: F401
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def check_tools() -> Dict[str, Any]:
+    """启动自检：返回各项依赖的可用性与人话说明。"""
+    pandoc = find_pandoc()
+    chrome = find_chrome()
+    weasy = has_weasyprint()
+    mupdf = _has_pymupdf()
+    if pandoc and chrome:
+        engine = "chrome"
+    elif pandoc and weasy:
+        engine = "weasyprint"
+    else:
+        engine = ""
+    return {
+        "pandoc": pandoc,
+        "chrome": chrome,
+        "weasyprint": weasy,
+        "pymupdf": mupdf,
+        "pdf_engine": engine,
+        "ok": bool(pandoc and engine and mupdf),
+    }
+
+
+def missing_tools() -> List[str]:
+    """缺什么、怎么装（给界面/命令行提示用）。"""
+    tools = check_tools()
+    tips: List[str] = []
+    if not tools["pandoc"]:
+        tips.append("缺 pandoc：Word 导出与 PDF 排版都不可用 → winget install JohnMacFarlane.Pandoc")
+    if not tools["pdf_engine"]:
+        if not tools["chrome"]:
+            tips.append("缺 Chrome/Edge：PDF 排版不可用 → 装 Chrome，或设置环境变量 ZX_CHROME 指向浏览器")
+        elif not tools["weasyprint"]:
+            tips.append("缺 weasyprint：PDF 排版不可用 → pip install weasyprint（需 GTK 运行时）")
+    if not tools["pymupdf"]:
+        tips.append("缺 PyMuPDF：图片版 PDF 不可用 → pip install pymupdf")
+    return tips
+
+
+_PDF_CSS = """
+@page { size: A4; margin: 16mm 14mm; }
+body { font-family: "Microsoft YaHei", "微软雅黑", "SimSun", serif; font-size: 10.5pt; line-height: 1.65; color: #111; }
+h1 { font-size: 17pt; margin: 0 0 10pt; }
+h2 { font-size: 13pt; margin: 16pt 0 6pt; border-bottom: 1px solid #ddd; padding-bottom: 3pt; }
+h3 { font-size: 11.5pt; margin: 12pt 0 4pt; }
+table { border-collapse: collapse; width: 100%; margin: 6pt 0; font-size: 9.5pt; }
+th, td { border: 1px solid #bbb; padding: 3pt 6pt; text-align: left; }
+img { max-width: 100%; max-height: 88vh; height: auto; }
+h1, h2, h3 { break-after: avoid-page; page-break-after: avoid; }
+p, table, pre { break-inside: avoid; }
+pre, code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 9pt; }
+blockquote { margin: 6pt 0; padding: 4pt 8pt; border-left: 3px solid #ccc; color: #555; }
+header#title-block-header { display: none; }
+"""
+
+
+def _run(cmd: Sequence[str], cwd: Optional[Path] = None, timeout: int = 180) -> Tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            list(cmd),
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:  # noqa: BLE001
+        return -1, str(exc)
+    return proc.returncode, (proc.stderr or proc.stdout or "")
+
+
+def md_to_pdf(md_path: Path, pdf_path: Path, doc_title: str = "") -> Tuple[bool, str]:
+    """Markdown → PDF（文字 + 图片 + 公式混排）：pandoc 转 HTML，再用 Chrome/weasyprint 打印。"""
+    md_path, pdf_path = Path(md_path).resolve(), Path(pdf_path).resolve()
+    pandoc = find_pandoc()
+    if not pandoc:
+        return False, "没找到 pandoc（Word/PDF 排版需要它，winget install JohnMacFarlane.Pandoc）"
+    base = md_path.parent
+    html_path = base / (md_path.stem + ".__render.html")
+    css_path = base / (md_path.stem + ".__render.css")
+    html_path.write_text("", encoding="utf-8")
+    try:
+        css_path.write_text(_PDF_CSS, encoding="utf-8")
+        rc, msg = _run(
+            [
+                pandoc,
+                "-f",
+                "markdown+tex_math_dollars+pipe_tables+raw_html",
+                "-t",
+                "html5",
+                "--mathml",
+                "--standalone",
+                "--embed-resources",
+                "--resource-path",
+                str(base),
+                "--css",
+                css_path.name,
+                "--metadata",
+                f"title={doc_title or '智学网导出'}",
+                "--metadata",
+                "lang=zh-CN",
+                "-o",
+                str(html_path),
+                str(md_path),
+            ],
+            cwd=base,
+        )
+        if rc != 0:
+            return False, f"pandoc 转 HTML 失败：{msg.strip().splitlines()[-1] if msg.strip() else rc}"
+
+        chrome = find_chrome()
+        if chrome:
+            profile = base / ".__zx_chrome_profile"
+            rc, msg = _run(
+                [
+                    chrome,
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-extensions",
+                    "--no-pdf-header-footer",
+                    f"--user-data-dir={profile}",
+                    "--virtual-time-budget=4000",
+                    f"--print-to-pdf={pdf_path}",
+                    html_path.as_uri(),
+                ],
+                timeout=240,
+            )
+            if pdf_path.exists() and pdf_path.stat().st_size > 1024:
+                return True, "chrome"
+            shutil.rmtree(profile, ignore_errors=True)
+            if rc != 0:
+                last = msg.strip().splitlines()[-1] if msg.strip() else str(rc)
+                return False, f"Chrome 打印 PDF 失败：{last}"
+
+        if has_weasyprint():
+            from weasyprint import HTML  # 延迟导入，缺 GTK 时不影响其它格式
+
+            HTML(filename=str(html_path)).write_pdf(str(pdf_path))
+            return True, "weasyprint"
+        return False, "没有可用的 PDF 渲染器（装 Chrome，或 pip install weasyprint）"
+    finally:
+        for temp in (html_path, css_path):
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+        shutil.rmtree(base / ".__zx_chrome_profile", ignore_errors=True)
+
+
 # --------------------------------------------------------------------- PDF
 def images_to_pdf(
     out_path: Path,
@@ -263,10 +458,39 @@ def write_outputs(
 
     if "pdf" in wanted:
         pdf_path = base / f"{stem}.pdf"
-        try:
-            pages = images_to_pdf(pdf_path, title=title, rows=rows, images=images)
-            out["pdf"] = pdf_path
-            log(f"  PDF：{pages} 页 → {pdf_path.name}")
-        except Exception as exc:  # noqa: BLE001 - PDF 失败不影响其它格式
-            log(f"  PDF 导出失败：{exc}")
+        if (md_text or "").strip():
+            # 文字 + 图片 + 公式混排：先给 md 补一张封面，再转 PDF
+            source = base / f"{stem}.__pdfsrc.md"
+            cover: List[str] = []
+            body = md_text.lstrip()
+            # md 自身已带标题/信息表时不再补封面，避免重复
+            if body.startswith("#"):
+                title = ""
+                rows = None
+            if title:
+                cover.extend([f"# {title}", ""])
+            if rows:
+                cover.extend(["| 项目 | 内容 |", "| --- | --- |"])
+                cover.extend(f"| {k} | {v} |" for k, v in rows if v not in (None, ""))
+                cover.append("")
+            try:
+                source.write_text("\n".join(cover) + "\n" + md_text, encoding="utf-8")
+                ok, why = md_to_pdf(source, pdf_path, doc_title=title or stem)
+                if ok:
+                    out["pdf"] = pdf_path
+                    log(f"  PDF：排版版（{why}）→ {pdf_path.name}")
+                else:
+                    log(f"  PDF 排版失败：{why}")
+            finally:
+                try:
+                    source.unlink()
+                except OSError:
+                    pass
+        if "pdf" not in out and images:
+            try:
+                pages = images_to_pdf(pdf_path, title=title, rows=rows, images=images)
+                out["pdf"] = pdf_path
+                log(f"  PDF：图片版 {pages} 页 → {pdf_path.name}")
+            except Exception as exc:  # noqa: BLE001 - PDF 失败不影响其它格式
+                log(f"  PDF 导出失败：{exc}")
     return out

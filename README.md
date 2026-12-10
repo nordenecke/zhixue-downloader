@@ -50,8 +50,19 @@
 - 依赖：`pip install requests tqdm pymupdf`
   - 图形界面额外需要 `tkinter`（Windows 官方 Python 自带）
   - 从 Chrome 读登录态额外需要 `websocket-client`（`pip install websocket-client`）
-  - 导出 Word 需要 `pandoc`（`winget install JohnMacFarlane.Pandoc` 或官网装，装完在 PATH 里即可）
-  - 导出 PDF 用 `PyMuPDF`（`pip install pymupdf`），已在上面的依赖里
+  - 导出 Word 需要 **pandoc**（`winget install JohnMacFarlane.Pandoc`，或官网装完确保在 PATH）
+  - 导出 PDF 排版版需要 **pandoc + 一个 Chromium 内核浏览器**（Chrome / Edge，已装则自动找到；
+    也可以 `set ZX_CHROME=D:\\path\\chrome.exe` 指定）
+  - 没有 Chrome 时自动回退 **WeasyPrint**：`pip install weasyprint`（Windows 还需 GTK 运行时，装起来麻烦，不推荐）
+  - 处理图片/拼图片版 PDF 需要 **PyMuPDF**（`pip install pymupdf`），已在上面的依赖里
+
+装完可以自检：
+
+```bash
+python zhixue_downloader.py status      # 末尾会打印「导出依赖」是否齐全
+```
+
+图形界面启动 0.4 秒后也会在日志里自查一次，缺什么会直接给安装命令（JSON/Markdown 不受影响）。
 
 ---
 
@@ -87,7 +98,8 @@ python zhixue_downloader.py --gui
 | JSON | `*.json` | 原始字段全保留；图片写成 `"@/<文档名>.assets/img_001.jpg"`（`@/` = 文档所在目录） |
 | Markdown | `*.md` | Typora 风格，图片放同目录的 `<文档名>.assets/`，正文相对路径引用；`$...$` LaTeX 原样保留 |
 | Word | `*.docx` | 由同名 Markdown 经 pandoc 转换，公式转成 **Word 原生公式**（可编辑），图片一并嵌入 |
-| PDF | `*.pdf` | 考试/试卷：封面（标题+科目/得分/考试/错题数）+ 每张图一页（等比缩放，A4）；试卷库：服务端原始 PDF |
+| PDF | `*.pdf` | 考试/试卷：**文字+图片混排的排版版**（pandoc → HTML → Chrome 打印），标题、信息表、原卷扫描图、错题题干/公式/解析图按顺序流式排版；试卷库：服务端原始 PDF |
+| | | 没有 pandoc/浏览器时，退化成「封面 + 每张图一页」的图片版 |
 
 **目录树**（默认开）：按 `学科/年级/年份/地区` 逐级建目录，缺哪一级就跳过。例如
 
@@ -111,7 +123,8 @@ python zhixue_downloader.py library --province 江苏 --grade 高三 --subject �
        --limit 5 --formats json md docx --out out/paperlib
 ```
 
-> Word 依赖 pandoc（`pandoc -v` 能跑就行）；PDF 依赖 PyMuPDF。任意一种失败只记日志、不影响其它格式。
+> Word 依赖 pandoc（`pandoc -v` 能跑就行）；PDF 排版版依赖 pandoc + Chrome/Edge。
+> 任意一种失败只记日志、不影响其它格式（PDF 排版失败还会自动退成图片版）。
 
 ## 命令行
 
@@ -225,6 +238,11 @@ paperlib/
 - 一个省份 + 一个学科 + 一个年级实测 42 份（江苏·高三·数学），全国同条件预计上百份；GUI 单次查询上限 200 份，命令行用 `--limit` 控制。
 - `AT` 约 10 天过期（JWT `exp`），过期后接口返回 `3001 token已过期`，重新抓包一次再「从抓包提取」。
 - 只下了 PDF 与封面；答案/解析在 `getSecretPaperInfo` 的 `topicInfos` 里，暂未展开成 Markdown。
+
+### 行内「导出」按钮
+
+三张列表（我的试卷 / 试卷库(全国) / 错题本）每行末尾都有 `导出` 单元格，**单击就导出这一份**
+（走设置页里勾选的全部格式与目录树规则），不用勾选、不打断你翻页；`全选(当前筛选) → 导出选中` 仍是批量入口。
 
 ### 科目切换与批量选择
 
