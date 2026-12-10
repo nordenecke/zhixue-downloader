@@ -272,9 +272,32 @@ def html_to_markdown(html: str, collect_images: Optional[List[str]] = None) -> s
     if collect_images is not None:
         collect_images.extend(parser.images)
     text = MULTI_SPACE.sub(" ", text)
+    text = normalize_math(text)
     text = BLANK_LINES.sub("\n\n", text)
     lines = [line.rstrip() for line in text.split("\n")]
     return "\n".join(lines).strip()
+
+
+# 站点把一条公式拆成多个 span，转出来会变成「$a$$b$」「$ a $$ b $」这类畸形，
+# Typora/VSCode 数学解析器会把后半截当普通文本、原样显示 \frac 之类。
+_MATH_SPLIT = re.compile(r"\$([^$\n]{1,400}?)\$\s*\$\s*([^$\n]{1,400}?)\$")
+_MATH_PAD_LEFT = re.compile(r"\$\s+([^$\n]*?)\$")
+_MATH_PAD_RIGHT = re.compile(r"\$([^$\n]*?)\s+\$")
+
+
+def normalize_math(text: str) -> str:
+    """把被拆开的行内公式合回一个 $…$，并去掉定界符里的多余空格。"""
+    if "$" not in text:
+        return text
+    for _ in range(6):
+        merged = _MATH_SPLIT.sub(r"$\1\2$", text)
+        if merged == text:
+            break
+        text = merged
+    text = _MATH_PAD_LEFT.sub(r"$\1$", text)
+    text = _MATH_PAD_RIGHT.sub(r"$\1$", text)
+    # 遗留的空公式 $ $ 直接去掉
+    return text.replace("$ $", " ")
 
 
 IMG_MD = re.compile(r"!\[([^\]]*)\]\((https?://[^)\s]+)\)")
