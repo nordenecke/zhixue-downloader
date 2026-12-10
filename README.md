@@ -481,9 +481,14 @@ token 是 JWT，`status` 命令会显示到期时间（通常 24 小时）。过
 
 ## 下载
 
-- **安装版（推荐）**：[`zhixue-downloader-v3.0-setup.exe`](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.0) —— 双击安装，可选目录/桌面快捷方式，自带卸载
-- **绿色版**：`zhixue-downloader-v3.0-win64.zip` —— 解压即用
-- 发布页：<http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.0>
+- **安装版（推荐）**：[`v3.0.1 发布页`](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.0.1) ——
+  `zhixue-downloader-v3.0-setup.exe`，双击安装（可选目录/桌面快捷方式、自带卸载、静默安装 `/S /DIR=…`）
+- **绿色版**：[`v3.0 发布页`](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.0) ——
+  `zhixue-downloader-v3.0-win64.zip`，解压即用
+- 全部发布：<http://localhost:3000/norden/zhixue-downloader/releases>
+
+> v3.0.1 只修安装器（快捷方式兜底脚本 + App Paths 登记），**应用本体与 v3.0 完全一致**，
+> 已装 v3.0 的可直接覆盖安装，绿色版不用换。
 
 ## 版本 3.0（本次发布）
 
