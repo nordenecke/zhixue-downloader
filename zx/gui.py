@@ -775,6 +775,7 @@ class App(tk.Tk):
                 root,
                 grade_label="" if grade_name == ALL_VALUE else grade_name,
                 with_images=True,
+                formats=tuple(self._export_options(sheets=False, errorbooks=False).formats),
                 on_progress=lambda i, total, title: (
                     self.set_progress(i - 1, total),
                     self.set_status(f"下载试卷 {i}/{total}"),
@@ -861,6 +862,9 @@ class App(tk.Tk):
 
         self.json_var = tk.BooleanVar(value="json" in self.config_data.formats)
         self.md_var = tk.BooleanVar(value="md" in self.config_data.formats)
+        self.docx_var = tk.BooleanVar(value="docx" in self.config_data.formats)
+        self.pdf_var = tk.BooleanVar(value="pdf" in self.config_data.formats)
+        self.tree_var = tk.BooleanVar(value=bool(self.config_data.get("tree_dirs", True)))
         self.images_var = tk.BooleanVar(value=bool(self.config_data["download_images"]))
         self.sheets_var = tk.BooleanVar(value=True)
         self.errorbooks_var = tk.BooleanVar(value=True)
@@ -868,10 +872,17 @@ class App(tk.Tk):
         fmt = ttk.Frame(form)
         ttk.Checkbutton(fmt, text="JSON", variable=self.json_var).pack(side="left", padx=(0, 12))
         ttk.Checkbutton(fmt, text="Markdown", variable=self.md_var).pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(fmt, text="Word", variable=self.docx_var).pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(fmt, text="PDF", variable=self.pdf_var).pack(side="left", padx=(0, 12))
         ttk.Checkbutton(fmt, text="下载图片", variable=self.images_var).pack(side="left", padx=(0, 12))
         ttk.Checkbutton(fmt, text="包含原卷", variable=self.sheets_var).pack(side="left", padx=(0, 12))
         ttk.Checkbutton(fmt, text="包含错题本", variable=self.errorbooks_var).pack(side="left")
         add_row("导出内容", fmt)
+        tree_row = ttk.Frame(form)
+        ttk.Checkbutton(
+            tree_row, text="按筛选建目录树（学科/年级/年份/地区）", variable=self.tree_var
+        ).pack(side="left")
+        add_row("目录结构", tree_row)
 
         self.threads_var = tk.IntVar(value=int(self.config_data.get("image_threads") or 6))
         threads = ttk.Frame(form)
@@ -1257,6 +1268,10 @@ class App(tk.Tk):
             formats.append("json")
         if self.md_var.get():
             formats.append("md")
+        if self.docx_var.get():
+            formats.append("docx")
+        if self.pdf_var.get():
+            formats.append("pdf")
         if not formats:
             formats = ["json", "md"]
         return ExportOptions(
@@ -1265,6 +1280,9 @@ class App(tk.Tk):
             sheets=sheets,
             errorbooks=errorbooks,
             threads=int(self.threads_var.get() or 6),
+            tree=bool(self.tree_var.get()),
+            grade=str((self.profile or {}).get("gradeName") or ""),
+            region=str((self.profile or {}).get("schoolCity") or (self.profile or {}).get("areaName") or ""),
         )
 
     def on_export_exams(self) -> None:
@@ -1680,7 +1698,12 @@ class App(tk.Tk):
             formats.append("json")
         if self.md_var.get():
             formats.append("md")
+        if self.docx_var.get():
+            formats.append("docx")
+        if self.pdf_var.get():
+            formats.append("pdf")
         self.config_data["formats"] = formats or ["json", "md"]
+        self.config_data["tree_dirs"] = bool(self.tree_var.get())
         self.config_data["download_images"] = bool(self.images_var.get())
         self.config_data["image_threads"] = int(self.threads_var.get() or 6)
         self.config_data["chrome_profile"] = self.profile_var.get().strip()

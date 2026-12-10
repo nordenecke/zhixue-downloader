@@ -19,24 +19,27 @@
 | 试卷库(我的) | 跨考试批量导出「我的试卷」，支持关键词筛选 |
 | 试卷库(全国) | 走 App 题库接口，按初中~高三 / 学科 / 年份 / 省份 / 城市筛选，批量下 PDF + 封面 |
 | 错题本批量 | 只挑「有错题的卷」，导出题干、我的答案、正确答案、解析、知识点 |
-| Markdown / JSON | 结构化字段全保留；图片下载到 `images/` 并以相对路径引用 |
+| 四种导出格式 | JSON、Markdown+图片、Word、PDF 任意勾选，含 LaTeX 公式；图片统一放 `<文档名>.assets/`（Typora 风格） |
+| 目录树 | 按 学科/年级/年份/地区 自动建目录（如 `数学/高三/2026/江苏省/`），缺哪级就少哪级 |
 | 图形界面 | 考试列表 / 我的试卷 / 试卷库(全国) / 错题本四张表，勾选行、全选反选、一键导出、进度与日志 |
 
 ### 导出的目录长这样
 
 ```
 智学网导出/
-└── 2027届高三年级期中模拟检测_0fa229c2/
-    ├── exam.md                 # 考试总览：科目成绩表 + 各科试卷索引
-    ├── exam.json               # schema=zhixue.exam/v1，含 exam/report/papers 全量
-    └── 02_数学_2027届高三年级期中模拟检测(数学)/
-        ├── paper.md            # 原卷扫描 + 错题本（题干/我的答案/答案/解析）
-        ├── paper.json          # 同一份内容的机器可读版
-        ├── images/             # img_001_5c8d69f414.png …（按内容哈希命名，可去重）
-        └── 原卷/               # 答题卡扫描页
+└── 2027届高三年级期中模拟检测_0fa229c2/      # 有年级/年份信息时：高三/2026/…/
+    ├── exam.md / exam.json / exam.docx / exam.pdf   # 考试总览（按所选格式）
+    └── 数学/
+        └── 02_期中模拟检测(数学)/
+            ├── paper.md              # 原卷 + 错题本（题干/我的答案/答案/解析，$LaTeX$ 公式原样保留）
+            ├── paper.json            # 机器可读版，图片写成 "@/paper.assets/xxx.jpg"
+            ├── paper.docx            # Word（pandoc 转换，公式是 Word 原生公式）
+            ├── paper.pdf             # 封面 + 每张图一页（答题卡/题目图）
+            └── paper.assets/         # 所有图片都在这：img_001_xxx.jpg …
 ```
 
-`paper.md` 里的每张图片都写成 `![题目图片](images/img_001_xxx.png)`，直接用 Typora / Obsidian / VS Code 打开即可显示。
+`paper.md` 里图片写成 `![原卷第1页](paper.assets/img_003_xxx.jpg)`，Typora / Obsidian / VS Code 打开即可显示；
+`json` 里同一张图写作 `"@/paper.assets/img_003_xxx.jpg"`（`@/` 表示「文档所在目录」）。
 
 ---
 
@@ -44,9 +47,11 @@
 
 - Windows（登录态自动获取依赖本机 Chrome/Edge；纯手动填 token 的话其他系统也能跑）
 - Python 3.9+（实测 3.14）
-- 依赖：`pip install requests tqdm`
+- 依赖：`pip install requests tqdm pymupdf`
   - 图形界面额外需要 `tkinter`（Windows 官方 Python 自带）
   - 从 Chrome 读登录态额外需要 `websocket-client`（`pip install websocket-client`）
+  - 导出 Word 需要 `pandoc`（`winget install JohnMacFarlane.Pandoc` 或官网装，装完在 PATH 里即可）
+  - 导出 PDF 用 `PyMuPDF`（`pip install pymupdf`），已在上面的依赖里
 
 ---
 
@@ -54,7 +59,7 @@
 
 ```bash
 # 0) 安装依赖
-pip install requests tqdm websocket-client
+pip install requests tqdm pymupdf websocket-client
 
 # 1) 登录（会打开一个专用浏览器窗口，登录后自动抓取并写入配置）
 python zhixue_downloader.py login
@@ -72,6 +77,41 @@ python zhixue_downloader.py --gui
 不带任何参数运行时，进入**原版的交互式作业下载流程**（学科 → 状态 → 作业列表 → 文件列表 → 保存）。
 
 ---
+
+## 导出格式（JSON / Markdown / Word / PDF）
+
+「设置 → 导出内容」里勾选，**试卷、错题本、整场考试、试卷库(全国) 全部生效**；命令行用 `--formats`。
+
+| 格式 | 产物 | 说明 |
+| --- | --- | --- |
+| JSON | `*.json` | 原始字段全保留；图片写成 `"@/<文档名>.assets/img_001.jpg"`（`@/` = 文档所在目录） |
+| Markdown | `*.md` | Typora 风格，图片放同目录的 `<文档名>.assets/`，正文相对路径引用；`$...$` LaTeX 原样保留 |
+| Word | `*.docx` | 由同名 Markdown 经 pandoc 转换，公式转成 **Word 原生公式**（可编辑），图片一并嵌入 |
+| PDF | `*.pdf` | 考试/试卷：封面（标题+科目/得分/考试/错题数）+ 每张图一页（等比缩放，A4）；试卷库：服务端原始 PDF |
+
+**目录树**（默认开）：按 `学科/年级/年份/地区` 逐级建目录，缺哪一级就跳过。例如
+
+```
+导出根/
+  数学/高三/2026/江苏省/2026年江苏省高考数学模拟卷.{pdf,md,json,docx} + .assets/
+  2026/2027届高三…期中检测/数学/02_…(数学)/paper.*      # 整场考试：年级/年份在考试层，学科在试卷层
+```
+
+命令行：
+
+```bash
+# 四种格式全要
+python zhixue_downloader.py export-exam --index 1 --formats json md docx pdf
+
+# 不要目录树（回到 考试名_短ID/科目_试卷名/ 的老结构）
+python zhixue_downloader.py export-exam --index 1 --no-tree
+
+# 试卷库(全国)：PDF 是原件，另外再给 md/json/docx
+python zhixue_downloader.py library --province 江苏 --grade 高三 --subject 数学 \
+       --limit 5 --formats json md docx --out out/paperlib
+```
+
+> Word 依赖 pandoc（`pandoc -v` 能跑就行）；PDF 依赖 PyMuPDF。任意一种失败只记日志、不影响其它格式。
 
 ## 命令行
 

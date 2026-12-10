@@ -7,7 +7,8 @@
       "tlsysSessionId": "...",      # 可选：仅用于“从网页登录态换 token”
       "token": "<JWT>",             # 必需：所有接口都用它认证
       "output_dir": "D:\\\\...",       # 可选：默认导出目录
-      "formats": ["json", "md"],    # 可选：导出格式
+      "formats": ["json", "md"],  # 可选 json / md / docx / pdf
+    "tree_dirs": True,  # 按 学科/年级/年份/地区 建目录树    # 可选：导出格式
       "download_images": true       # 可选：是否下载图片
     }
 """
@@ -101,8 +102,13 @@ class Config(dict):
     @property
     def formats(self) -> List[str]:
         fmts = [str(f).lower() for f in (self.get("formats") or [])]
-        fmts = [f for f in fmts if f in ("json", "md")]
+        fmts = [f for f in fmts if f in ("json", "md", "docx", "pdf")]
         return fmts or ["json", "md"]
+
+    @property
+    def tree_dirs(self) -> bool:
+        raw = self.get("tree_dirs")
+        return True if raw is None else bool(raw)
 
     @property
     def output_dir(self) -> Path:

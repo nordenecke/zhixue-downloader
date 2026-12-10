@@ -29,6 +29,7 @@ from urllib.parse import urlparse
 
 import requests
 
+from . import formats as fmt
 from .throttle import RiskStop, Throttle, TransientError
 
 from .api import NoTopicData, ZhixueClient, ZhixueError
@@ -121,6 +122,10 @@ class ExportOptions:
     errorbooks: bool = True
     threads: int = 6
     timeout: float = 60.0
+    #: 按 学科/年级/年份/地区 建目录树（缺哪级少哪级）
+    tree: bool = True
+    grade: str = ""
+    region: str = ""
 
 
 @dataclass
@@ -383,6 +388,7 @@ def export_paper(
     subject = subject_of(paper)
     paper_name = str(paper.get("paperName") or paper.get("title") or subject)
     paper_dir.mkdir(parents=True, exist_ok=True)
+    doc_stem = "paper"
 
     payload: Dict[str, Any] = {
         "schema": "zhixue.paper/v1",
@@ -410,6 +416,8 @@ def export_paper(
 
     image_total = 0
     assets: List[Dict[str, Any]] = []
+    assets_dir = paper_dir / (doc_stem + ".assets") if options.images else paper_dir
+    pdf_images: List[Path] = []
 
     # ---- 原卷 ----
     if options.sheets:
@@ -423,7 +431,7 @@ def export_paper(
             payload["checksheet"] = sheet
             urls = _as_url_list(sheet.get("sheetImagesList"))
             if urls and options.images:
-                sheet_dir = paper_dir / "原卷"
+                sheet_dir = assets_dir
                 mapping = downloader.download(urls, sheet_dir)
                 if mapping:
                     md_parts.extend(["## 原卷（答题卡扫描）", ""])
@@ -436,7 +444,16 @@ def export_paper(
                         except ValueError:
                             rel = local.name
                         md_parts.extend([f"### 第 {i} 页", "", f"![原卷第{i}页]({rel})", ""])
-                        assets.append({"kind": "sheet", "page": i, "url": url, "local": rel})
+                        assets.append(
+                            {
+                                "kind": "sheet",
+                                "page": i,
+                                "url": url,
+                                "local": rel,
+                                "ref": fmt.asset_ref(rel, "json"),
+                            }
+                        )
+                        pdf_images.append(local)
                         image_total += 1
             elif urls:
                 payload["checksheet"]["sheetImagesRemote"] = urls
@@ -456,7 +473,7 @@ def export_paper(
 
     if topics:
         section: List[str] = ["## 错题本", "", f"共 {len(topics)} 道错题。", ""]
-        topic_dir = paper_dir / "images"
+        topic_dir = assets_dir
         collected: List[str] = []
         rendered: List[Tuple[str, List[str]]] = []
         for index, topic in enumerate(topics, 1):
@@ -473,7 +490,16 @@ def export_paper(
                     except ValueError:
                         rel = mapping_url.name
                     text = text.replace(f"]({url})", f"]({rel})")
-                    assets.append({"kind": "topic", "url": url, "local": rel})
+                    assets.append(
+                        {
+                            "kind": "topic",
+                            "url": url,
+                            "local": rel,
+                            "ref": fmt.asset_ref(rel, "json"),
+                        }
+                    )
+                    if mapping_url not in pdf_images:
+                        pdf_images.append(mapping_url)
                     image_total += 1
             section.append(text)
         md_parts.extend(section)
@@ -481,12 +507,25 @@ def export_paper(
         md_parts.extend(["## 错题本", "", "> 该试卷没有可查看的错题数据（平台未做试题采集）。", ""])
 
     payload["assets"] = assets
-    if "md" in options.formats:
-        (paper_dir / "paper.md").write_text("\n".join(md_parts), encoding="utf-8")
-    if "json" in options.formats:
-        (paper_dir / "paper.json").write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+    payload["doc"] = {"stem": doc_stem, "assetsDir": assets_dir.name}
+    cover_rows = [
+        ("学科", subject),
+        ("得分", f"{num(paper.get('userScore'))} / {num(paper.get('standardScore'))}"),
+        ("考试", str(exam.get("examName") or "")),
+        ("错题数", str(len(topics))),
+        ("导出时间", now_iso()),
+    ]
+    fmt.write_outputs(
+        paper_dir,
+        stem=doc_stem,
+        formats=options.formats,
+        title=f"{subject} {paper_name}",
+        rows=cover_rows,
+        md_text="\n".join(md_parts),
+        payload=payload,
+        images=pdf_images,
+        log=log,
+    )
 
     meta = {
         "paperId": paper_id,
@@ -514,8 +553,17 @@ def export_exam(
 ) -> ExportResult:
     exam_id = str(exam.get("examId") or "")
     exam_name = str(exam.get("examName") or exam_id)
-    folder = safe_name(f"{exam_name}_{exam_id[:8]}")
-    exam_dir = root / folder
+    folder = safe_name(f"{exam_name}_{exam_id[:8]}", 100)
+    if options.tree:
+        base = fmt.tree_dir(
+            root,
+            grade=options.grade or fmt.guess_grade(exam_name),
+            year=fmt.year_of(exam.get("examCreateDateTime")),
+            region=options.region,
+        )
+    else:
+        base = root
+    exam_dir = base / folder
     exam_dir.mkdir(parents=True, exist_ok=True)
     downloader = ImageDownloader(
         log=log, threads=options.threads, throttle=getattr(client, "throttle", None)
@@ -582,7 +630,7 @@ def export_exam(
     for index, paper in enumerate(ordered, 1):
         subject = subject_of(paper)
         paper_name = str(paper.get("paperName") or paper.get("title") or subject)
-        paper_dir = exam_dir / safe_name(f"{index:02d}_{subject}_{paper_name}", 90)
+        paper_dir = exam_dir / safe_name(subject, 20) / safe_name(f"{index:02d}_{paper_name}", 90)
         message = f"  [{index}/{len(ordered)}] {subject} {paper_name}"
         log(message)
         if progress:
@@ -601,10 +649,14 @@ def export_exam(
         result.images += image_count
         if topic_count:
             result.errorbooks += 1
+        try:
+            rel_dir = paper_dir.relative_to(exam_dir).as_posix()
+        except ValueError:
+            rel_dir = paper_dir.name
         md.append(
             "- [{}](<./{}/{}.md>) — 得分 {} / {}，错题 {} 道".format(
                 f"{subject}｜{paper_name}",
-                paper_dir.name,
+                rel_dir,
                 "paper",
                 num(paper.get("userScore")),
                 num(paper.get("standardScore")),
@@ -623,14 +675,18 @@ def export_exam(
     payload["failedImages"] = downloader.failed
     result.failed_images = downloader.failed
 
-    if "md" in options.formats:
-        result.exam_md = exam_dir / "exam.md"
-        result.exam_md.write_text("\n".join(md), encoding="utf-8")
-    if "json" in options.formats:
-        result.exam_json = exam_dir / "exam.json"
-        result.exam_json.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+    written = fmt.write_outputs(
+        exam_dir,
+        stem="exam",
+        formats=options.formats,
+        title=exam_name,
+        md_text="\n".join(md),
+        payload=payload,
+        images=(),
+        log=log,
+    )
+    result.exam_md = written.get("md")
+    result.exam_json = written.get("json")
     log(f"完成：{result.summary} → {exam_dir}")
     return result
 
@@ -648,8 +704,19 @@ def export_single_paper(
     exam_name = str(exam.get("examName") or exam_id)
     subject = subject_of(paper)
     paper_name = str(paper.get("paperName") or paper.get("title") or subject)
-    exam_dir = root / safe_name(f"{exam_name}_{exam_id[:8]}", 100)
-    paper_dir = exam_dir / safe_name(f"{subject}_{paper_name}", 100)
+    if options.tree:
+        base = fmt.tree_dir(
+            root,
+            subject=subject,
+            grade=options.grade or fmt.guess_grade(exam_name, paper_name),
+            year=fmt.year_of(
+                paper.get("dateMs") or exam.get("examCreateDateTime") or paper.get("date")
+            ),
+            region=options.region,
+        )
+    else:
+        base = root / safe_name(f"{exam_name}_{exam_id[:8]}", 100)
+    paper_dir = base / safe_name(f"{paper_name}", 100)
     downloader = ImageDownloader(
         log=log, threads=options.threads, throttle=getattr(client, "throttle", None)
     )

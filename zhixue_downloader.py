@@ -12,8 +12,9 @@
     python zhixue_downloader.py export-papers --keyword 数学 --limit 5
     python zhixue_downloader.py export-errors --limit 3
 
-导出的考试包含 ``exam.md`` + ``exam.json``；每份试卷一个子目录，内含
-``paper.md`` / ``paper.json`` / ``images/``（所有图片已下载并相对引用）。
+导出的考试包含 ``exam.md``/``exam.json``（可选 docx/pdf）；每份试卷一个子目录，
+内含 ``paper.*`` 与 ``paper.assets/``（图片已下载并按相对路径引用，支持 LaTeX）。
+'--formats json md docx pdf' 选格式，默认按 学科/年级/年份/地区 建目录树。
 """
 
 from __future__ import annotations
@@ -491,6 +492,9 @@ def export_options(cfg: Config, args: argparse.Namespace) -> ExportOptions:
         sheets=not getattr(args, "no_sheets", False),
         errorbooks=not getattr(args, "no_errors", False),
         threads=int(getattr(args, "threads", None) or cfg.get("image_threads") or 6),
+        tree=not getattr(args, "no_tree", False),
+        grade=str(cfg.get("grade_label") or ""),
+        region=str(cfg.get("region_label") or ""),
     )
 
 
@@ -719,8 +723,12 @@ def cmd_library(cfg: Config, args: argparse.Namespace) -> int:
     from zx.paperlib import download_many, write_index
 
     index, failed = download_many(
-        client, rows, root, grade_label=grade_code,
+        client,
+        rows,
+        root,
+        grade_label=grade_code,
         with_images=getattr(args, "images", True),
+        formats=tuple(export_options(cfg, args).formats),
     )
     write_index(root, index, {
         "年级": grade_code, "学科": subject_code, "年份": year_code,
@@ -765,7 +773,13 @@ def build_parser() -> argparse.ArgumentParser:
     def add_common(p: argparse.ArgumentParser) -> None:
         p.add_argument("--years", type=int, default=3, help="扫描最近几个学年（默认 3，0 表示全部）")
         p.add_argument("--root", help="导出目录（默认取配置里的 output_dir）")
-        p.add_argument("--formats", nargs="+", choices=["json", "md"], help="导出格式（默认 json md）")
+        p.add_argument(
+            "--formats",
+            nargs="+",
+            choices=["json", "md", "docx", "pdf"],
+            help="导出格式：json md docx pdf（默认取配置，初始 json md）",
+        )
+        p.add_argument("--no-tree", action="store_true", help="不按筛选建目录树（学科/年级/年份/地区）")
         p.add_argument("--no-images", action="store_true", help="不下载图片，只保留原始链接")
         p.add_argument("--no-sheets", action="store_true", help="不下载答题卡原卷")
         p.add_argument("--no-errors", action="store_true", help="不下载错题本")
@@ -807,6 +821,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_lib.add_argument("--list-only", dest="list_only", action="store_true", help="只列清单不下载")
     p_lib.add_argument("--no-images", dest="images", action="store_false", help="不下载封面图")
     p_lib.add_argument("--out", help="输出目录（默认 out/paperlib）")
+    p_lib.add_argument(
+        "--formats", nargs="+", choices=["json", "md", "docx", "pdf"], help="额外导出格式"
+    )
+    p_lib.add_argument("--no-tree", action="store_true", help="不按筛选建目录树")
 
     return parser
 
