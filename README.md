@@ -536,17 +536,18 @@ token 是 JWT，`status` 命令会显示到期时间（通常 24 小时）。过
 
 ## 下载
 
-- **最新（推荐）**：[`v3.1.2`](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1.2) ——
-  `zhixue-downloader-v3.1.2-win64.zip`（90.9 MB），**解压整个目录**后双击 `zhixue-gui\zhixue-gui.exe`。
-  sha256 `52f8a5b7c3458f16c3c3816063dcdd1a8f54e1260e8037257190852a20aea952`
-  修的是「打包版点『从 Chrome 自动获取』没反应」：登录态改用「双击 `打开登录窗口.cmd`」的方式取。
-- 历史版本：[v3.1.1](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1.1)｜
+- **最新（推荐）**：[`v3.1.3`](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1.3) ——
+  `zhixue-downloader-v3.1.3-win64.zip`（90.9 MB），解压整个目录后双击 `zhixue-gui\zhixue-gui.exe`。
+  sha256 `0683a47eb143aa19016d8c27267f94f6d5ff47294d4b1c11703dc62d33e2f1fe`
+  登录启动顺序改回「先自己拉浏览器（10 秒），起不来才退到双击脚本」，火绒退出/加白后是一键直连。
+- 历史版本：[v3.1.2](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1.2)｜
+  [v3.1.1](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1.1)｜
   [v3.1](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1)｜
   [v3.0](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.0)
 - 全部发布：<http://localhost:3000/norden/zhixue-downloader/releases>
 
-> v3.1 / v3.1.1 装的是 onefile 安装器，在装了火绒等安全软件的机器上会报
-> `Could not create temporary directory!`；请直接用 v3.1.2 绿色包。
+> v3.1 / v3.1.1 的 onefile 安装器在装了火绒等安全软件的机器上会报
+> `Could not create temporary directory!`；请一律用绿色包（v3.1.2 起）。
 
 ## 版本 3.1（本次发布）
 

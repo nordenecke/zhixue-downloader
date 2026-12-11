@@ -216,28 +216,35 @@ def launch_chrome(
     _trace(f"args={args}")
     child_env = _clean_env()
     _trace(f"PATH(clean)={child_env.get('PATH','')[:120]}")
-    if getattr(sys, "frozen", False) and os.environ.get("ZX_DIRECT_CHROME") != "1":
-        # 打包后的 exe 直接 Popen(chrome) 会被安全软件拦掉（chrome 启动即崩，
-        # 退出码 0x80000003，调试端口永不就绪）；改由 explorer 启动，稳定。
-        if os.environ.get("ZX_DIRECT_CHROME") == "1":
-            _trace("frozen: ZX_DIRECT_CHROME=1，直接 Popen 浏览器")
+    if getattr(sys, "frozen", False) and os.environ.get("ZX_FORCE_HELPER") != "1":
+        # 打包版先自己拉一次浏览器（火绒关掉/已加白的时候这条路是通的）；
+        # 起不来再退回「先生成脚本、由用户双击」，两条路都记录，方便排查。
+        try:
             process = subprocess.Popen(
                 args,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                env=_clean_env(),
+                env=child_env,
                 creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
             )
-            _trace(f"frozen-direct pid={process.pid}")
-        else:
-            _trace("frozen: 直接用 shell 启动浏览器")
-            _launch_via_shell(exe, args, port)
+            _trace(f"frozen: 直接启动 pid={process.pid}，等端口…")
+            if wait_for_debug_port(port, timeout=10.0):
+                _trace("frozen: 直接启动成功")
+                return process, port
+            _trace("frozen: 直接启动后端口没就绪，改用脚本方式")
+            try:
+                process.terminate()
+            except Exception:  # noqa: BLE001
+                pass
+        except OSError as exc:
+            _trace(f"frozen: 直接启动失败 {exc}，改用脚本方式")
+        _launch_via_shell(exe, args, port)
         if not wait_for_debug_port(port, timeout=40.0):
             raise ChromeError(
-                "浏览器调试端口没有就绪（已尝试由系统启动）。常见原因：\n"
-                "  1) 该配置目录已被另一个浏览器窗口占用（先把窗口关掉）；\n"
-                "  2) 安全软件拦截了 --remote-debugging-port；\n"
+                "浏览器调试端口没有就绪（已尝试直接启动和脚本启动）。常见原因：\n"
+                "  1) 安全软件（火绒等）拦了未签名 exe 创建子进程 —— 把程序目录加入信任区；\n"
+                "  2) 该配置目录已被另一个浏览器窗口占用（先把窗口关掉）；\n"
                 "  3) 可改用 Edge（脚本会自动回退）。"
             )
         return None, port
@@ -551,11 +558,11 @@ def ensure_login(
     """
     profile = Path(profile_dir) if profile_dir else default_profile_dir()
     frozen = bool(getattr(sys, "frozen", False))
-    if frozen and os.environ.get("ZX_DIRECT_CHROME") != "1":
-        # 打包版：安全软件常把「未签名 exe 起子进程」整条链路拦掉，
-        # 直接给用户双击脚本，省掉两次注定失败的 40 秒等待。
+    if frozen and os.environ.get("ZX_FORCE_HELPER") == "1":
+        # 只有显式要求时才直接走脚本；默认还是要先试着自己拉浏览器。
         return _login_via_helper(profile, log, wait_seconds, poll, should_stop, return_cookies)
-    if reuse_session:
+    if reuse_session and not frozen:
+        # 打包版不做无头复用：万一安全软件拦了，白等一轮不如直接进可视阶段
         cached = _try_existing_login(profile, log, return_cookies=return_cookies)
         if cached:
             return cached
@@ -564,8 +571,10 @@ def ensure_login(
         own_browser = True
         log(f"已打开浏览器（配置目录：{profile}），调试端口 {actual_port}")
     except ChromeError as exc:
-        if not getattr(sys, "frozen", False):
-            raise
+        if getattr(sys, "frozen", False):
+            log(f"自动打开浏览器没成功（{exc}），改用脚本方式")
+            return _login_via_helper(profile, log, wait_seconds, poll, should_stop, return_cookies)
+        raise
         # 打包版：安全软件常把「未签名 exe 起子进程」整条链路拦掉，
         # 改为生成一个脚本让用户双击，程序这边轮询固定端口读 Cookie。
         log(f"自动启动浏览器失败：{exc}")
