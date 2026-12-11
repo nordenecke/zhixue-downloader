@@ -215,9 +215,30 @@ def build_report(
 ) -> Dict[str, Any]:
     """把一场考试/作业的报告抓成一个大字典。"""
     exam_id = str(exam.get("examId") or "")
-    main = client.papers(exam_id)
+    try:
+        main = client.papers(exam_id) or {}
+    except (ZhixueError, ReportError) as exc:
+        # 作业类报告经常没有 getReportMain（老师没发布），不能因此放弃整份报告
+        log(f"  报告主数据获取失败（按无解析处理）：{exc}")
+        main = {}
+    paper_list = list(main.get("paperList") or [])
+    if not paper_list:
+        paper_list = [
+            {
+                "paperId": "",
+                "subjectName": "",
+                "paperName": exam.get("examName") or "",
+                "userScore": exam.get("score"),
+                "standardScore": exam.get("standardTotalScore"),
+                "scoreRate": None,
+                "clazzRank": None,
+                "gradeRank": None,
+                "showKnowledge": False,
+                "_noMain": True,
+            }
+        ]
     papers: List[Dict[str, Any]] = []
-    for paper in main.get("paperList") or []:
+    for paper in paper_list:
         paper_id = str(paper.get("paperId") or "")
         item: Dict[str, Any] = {
             "paperId": paper_id,
@@ -231,10 +252,14 @@ def build_report(
             "gradeRank": paper.get("gradeRank"),
             "showKnowledge": bool(paper.get("showKnowledge")),
             "topics": [],
+            "answerInfo": {},
             "knowledge": {},
             "sheets": [],
+            "analysisMissing": bool(paper.get("_noMain")),
+            "missingTopics": 0,
+            "noMainData": bool(paper.get("_noMain")),
         }
-        if with_topics:
+        if with_topics and paper_id:
             try:
                 item["topics"] = client.topics(exam_id, paper_id)
             except ZhixueError as exc:
@@ -244,18 +269,28 @@ def build_report(
             except ZhixueError as exc:
                 extra = {}
                 log(f"  题型信息获取失败：{exc}")
+            item["answerInfo"] = extra
             for topic in item["topics"]:
                 more = extra.get(int(topic.get("topicNumber") or 0) or -1) or {}
                 if more:
                     topic["sectionName"] = more.get("sectionName") or ""
                     topic["difficult"] = more.get("difficult") or ""
                     topic["gradeAvgScore"] = more.get("gradeAvgScore")
+            # 解析是否缺失：「题干/答案/解析」全靠 getPaperAnalysis，拿不到就是平台没发布
+            lacking = [
+                topic
+                for topic in item["topics"]
+                if not str(topic.get("analysisHtml") or "").strip()
+                and not str(topic.get("topicAnalysisImgUrl") or "").strip()
+            ]
+            item["missingTopics"] = len(lacking) if item["topics"] else len(extra)
+            item["analysisMissing"] = not item["topics"] or bool(lacking)
             if item["showKnowledge"]:
                 try:
                     item["knowledge"] = client.knowledge(exam_id, paper_id)
                 except ZhixueError as exc:
                     log(f"  知识点获取失败：{exc}")
-        if with_sheets:
+        if with_sheets and paper_id:
             try:
                 item["sheets"] = client.sheets(exam_id, paper_id)
             except ZhixueError as exc:
@@ -304,6 +339,23 @@ def render_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
     lines.extend(meta)
     lines.append("")
 
+    # 解析缺失汇总（放在最显眼的位置）
+    missing_papers = [p for p in (report.get("papers") or []) if p.get("analysisMissing")]
+    if missing_papers:
+        total_missing = sum(int(p.get("missingTopics") or 0) for p in missing_papers)
+        names = [p.get("subjectName") for p in missing_papers if p.get("subjectName")]
+        subjects = "、".join(names) if names else "本报告"
+        scope = f"共 {total_missing} 道题" if total_missing else "整卷"
+        lines.extend(
+            [
+                f"> ⚠ **解析缺失提示**：{subjects}{'，' if scope.startswith('共') else ''}{scope}"
+                "未获取到题目解析（平台未发布）。",
+                "> 逐题表结构完整保留，缺失处逐题标注「解析暂缺」；成绩概览与作答原卷照常导出，"
+                "需要时可按作答原卷补充。",
+                "",
+            ]
+        )
+
     # 概览
     lines.append("## 成绩概览")
     lines.append("")
@@ -314,9 +366,9 @@ def render_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
         rate_text = f"{float(rate) * 100:.1f}%" if isinstance(rate, (int, float)) else "—"
         lines.append(
             "| {} | {} | {} | {} | {} | {} |".format(
-                paper.get("subjectName") or "—",
-                _num(paper.get("userScore")),
-                _num(paper.get("standardScore")),
+                paper.get("subjectName") or "（平台未提供）",
+                "—" if paper.get("noMainData") else _num(paper.get("userScore")),
+                "—" if paper.get("noMainData") else _num(paper.get("standardScore")),
                 rate_text,
                 paper.get("clazzRank") if paper.get("clazzRank") not in (None, 0) else "—",
                 paper.get("gradeRank") if paper.get("gradeRank") not in (None, 0) else "—",
@@ -325,43 +377,91 @@ def render_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
     lines.append("")
 
     for paper in report.get("papers") or []:
-        subject = paper.get("subjectName") or "试卷"
+        subject = paper.get("subjectName") or paper.get("paperName") or "逐题明细"
         lines.append(f"## {subject}")
         lines.append("")
 
         topics = paper.get("topics") or []
-        if topics:
+        answer_info = paper.get("answerInfo") or {}
+        if topics or answer_info or paper.get("noMainData"):
+            if topics and paper.get("missingTopics"):
+                lines.extend([
+                    f"> ⚠ **解析缺失 {paper.get('missingTopics')} 题**："
+                    "平台未发布这些题的题干/答案/解析，逐题表与明细已保留位置并标注「解析暂缺」，"
+                    "概览与作答原卷不受影响。",
+                    "",
+                ])
             lines.append("### 题目作答")
             lines.append("")
-            lines.append("| 题号 | 题型 | 难度 | 得分/满分 | 年级均分 | 我的答案 | 正确答案 | 知识点 |")
-            lines.append("| --- | --- | --- | ---: | ---: | --- | --- | --- |")
-            for topic in topics:
-                kn = ", ".join(
-                    k.get("name") or ""
-                    for group in (topic.get("relatedKnowledgeGroups") or [])
-                    for k in (group.get("relatedKnowledges") or [])[:2]
-                )
-                lines.append(
-                    "| {} | {} | {} | {} | {} | {} | {} | {} |".format(
-                        topic.get("topicNumber") or "—",
-                        _normalize_ws(str(topic.get("sectionName") or ""), 10) or "—",
-                        topic.get("difficult") or _difficulty(topic.get("difficultyValue")),
-                        f"{_num(topic.get('score'))} / {_num(topic.get('standardScore'))}",
-                        _num(topic.get("gradeAvgScore")) if topic.get("gradeAvgScore") is not None else "—",
-                        _cell_answer(topic.get("userAnswer"), images),
-                        _cell_answer(topic.get("standardAnswer"), images),
-                        _normalize_ws(kn, 30) or "—",
+            lines.append(
+                "| 题号 | 题型 | 难度 | 得分/满分 | 年级均分 | 我的答案 | 正确答案 | 知识点 | 解析 |"
+            )
+            lines.append("| --- | --- | --- | ---: | ---: | --- | --- | --- | --- |")
+            if topics:
+                for topic in topics:
+                    kn = ", ".join(
+                        k.get("name") or ""
+                        for group in (topic.get("relatedKnowledgeGroups") or [])
+                        for k in (group.get("relatedKnowledges") or [])[:2]
                     )
-                )
+                    has_analysis = _has_analysis(topic)
+                    lines.append(
+                        "| {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
+                            topic.get("topicNumber") or "—",
+                            _normalize_ws(str(topic.get("sectionName") or ""), 10) or "—",
+                            topic.get("difficult") or _difficulty(topic.get("difficultyValue")),
+                            f"{_num(topic.get('score'))} / {_num(topic.get('standardScore'))}",
+                            _num(topic.get("gradeAvgScore")) if topic.get("gradeAvgScore") is not None else "—",
+                            _cell_answer(topic.get("userAnswer"), images),
+                            _cell_answer(topic.get("standardAnswer"), images),
+                            _normalize_ws(kn, 30) or "—",
+                            "✓" if has_analysis else "解析暂缺",
+                        )
+                    )
+            else:
+                if not answer_info:
+                    lines.append(
+                        "| — | — | — | — | — | — | — | — | 解析暂缺 |"
+                    )
+                for number in sorted(answer_info):
+                    more = answer_info[number] or {}
+                    lines.append(
+                        "| {} | {} | {} | {} / {} | {} | — | — | — | 解析暂缺 |".format(
+                            number,
+                            _normalize_ws(str(more.get("sectionName") or ""), 10)
+                            or str(more.get("sectionCode") or "—"),
+                            _difficulty(more.get("difficult")),
+                            _num(more.get("score")),
+                            _num(more.get("standardScore")),
+                            _num(more.get("gradeAvgScore"))
+                            if more.get("gradeAvgScore") is not None
+                            else "—",
+                        )
+                    )
             lines.append("")
 
             wrong = [t for t in topics if not t.get("isCorrect") and _num(t.get("score")) != _num(t.get("standardScore"))]
             if wrong:
                 lines.append("### 错题明细")
                 lines.append("")
+                if paper.get("missingTopics"):
+                    lines.append(
+                        f"> ⚠ 本卷有 {paper.get('missingTopics')} 道题**解析暂缺**（平台未发布），已在下方逐题标注。"
+                    )
+                    lines.append("")
                 for topic in wrong:
                     lines.extend(_topic_block(topic, images))
                     lines.append("")
+            elif not topics:
+                lines.extend(
+                    [
+                        "### 错题明细",
+                        "",
+                        "> ⚠ **解析暂缺**：平台未发布本卷的题干与解析，无法列出错题详情；"
+                        "逐题得分见上表，可对照「作答原卷」自行补充。",
+                        "",
+                    ]
+                )
 
         knowledge = paper.get("knowledge") or {}
         if knowledge:
@@ -447,7 +547,17 @@ def _topic_block(topic: Dict[str, Any], images: List[str]) -> List[str]:
     if topic.get("topicAnalysisImgUrl"):
         images.append(topic["topicAnalysisImgUrl"])
         out.extend([f"![]({topic['topicAnalysisImgUrl']})", ""])
+    if not _has_analysis(topic):
+        out.extend(["> ⚠ **解析暂缺**：平台未发布本题解析，需用户补充。", ""])
     return out
+
+
+def _has_analysis(topic: Dict[str, Any]) -> bool:
+    """是否拿到了题干/答案/解析（`getPaperAnalysis` 有数据）。"""
+    return bool(
+        str(topic.get("analysisHtml") or "").strip()
+        or str(topic.get("topicAnalysisImgUrl") or "").strip()
+    )
 
 
 # ---------------------------------------------------------------- 导出
