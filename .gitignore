@@ -22,3 +22,6 @@ dist/
 dist_onedir/
 # 安装器内置载荷（构建时从 dist 的 zip 复制，勿提交）
 installer/payload.zip
+
+# 自签名证书（含私钥，别入库）
+sign/

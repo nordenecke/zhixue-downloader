@@ -587,6 +587,27 @@ token 是 JWT，`status` 命令会显示到期时间（通常 24 小时）。过
 
 ---
 
+## 自签名 exe（可选，不解决火绒拦截）
+
+`probe/sign_self.ps1` 用 PowerShell 生成自签名代码签名证书并给 onedir 里的两个 exe 签名：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File probe\sign_self.ps1
+# 证书/私钥输出到 sign\zhixue-selfsigned.pfx|cer（已 gitignore）
+signtool verify /pa /v dist_onedir\zhixue-cli\zhixue-cli.exe
+```
+
+**实测结论（2026-12-11，本机火绒）**：签名成功、`Get-AuthenticodeSignature` 为 `Valid`，
+但**依然拦**——签名后从 exe 里 Popen Chrome 还是 `rc=2147483651 (0x80000003)`。
+火绒按「进程行为 + 信任区」判定，不认自签名证书（未在它的信任库/无信誉）。
+自签名也不消除别人机器上的 SmartScreen（那需要 OV/EV 证书 + 下载信誉积累）。
+
+它真正的作用：UAC 里显示发布者名称而非「未知发布者」、属性页能看到签名、
+部分 EDR 对「有效签名」放宽策略、以及作为「按证书加白」的前提（火绒信任区里可加证书）。
+
+**想让打包版恢复「一键弹浏览器」**，只有：① 把 exe 加进火绒信任区；② 买代码签名证书；
+③ 继续用现在的「生成 `打开登录窗口.cmd` 让用户双击」方案（v3.1.2 已默认走这条）。
+
 ## 已知限制
 
 - 只有智学网「学生端」能看到的数据：没发布学情报告的卷、没有错题的卷，导出时会明确提示「错题本无数据」。

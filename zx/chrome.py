@@ -216,11 +216,23 @@ def launch_chrome(
     _trace(f"args={args}")
     child_env = _clean_env()
     _trace(f"PATH(clean)={child_env.get('PATH','')[:120]}")
-    if getattr(sys, "frozen", False):
+    if getattr(sys, "frozen", False) and os.environ.get("ZX_DIRECT_CHROME") != "1":
         # 打包后的 exe 直接 Popen(chrome) 会被安全软件拦掉（chrome 启动即崩，
         # 退出码 0x80000003，调试端口永不就绪）；改由 explorer 启动，稳定。
-        _trace("frozen: 直接用 shell 启动浏览器")
-        _launch_via_shell(exe, args, port)
+        if os.environ.get("ZX_DIRECT_CHROME") == "1":
+            _trace("frozen: ZX_DIRECT_CHROME=1，直接 Popen 浏览器")
+            process = subprocess.Popen(
+                args,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=_clean_env(),
+                creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+            )
+            _trace(f"frozen-direct pid={process.pid}")
+        else:
+            _trace("frozen: 直接用 shell 启动浏览器")
+            _launch_via_shell(exe, args, port)
         if not wait_for_debug_port(port, timeout=40.0):
             raise ChromeError(
                 "浏览器调试端口没有就绪（已尝试由系统启动）。常见原因：\n"
@@ -539,7 +551,7 @@ def ensure_login(
     """
     profile = Path(profile_dir) if profile_dir else default_profile_dir()
     frozen = bool(getattr(sys, "frozen", False))
-    if frozen:
+    if frozen and os.environ.get("ZX_DIRECT_CHROME") != "1":
         # 打包版：安全软件常把「未签名 exe 起子进程」整条链路拦掉，
         # 直接给用户双击脚本，省掉两次注定失败的 40 秒等待。
         return _login_via_helper(profile, log, wait_seconds, poll, should_stop, return_cookies)
