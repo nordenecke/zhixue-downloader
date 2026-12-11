@@ -357,6 +357,8 @@ def main(argv: list[str] | None = None) -> int:
         "--set", f"hostfilter={args.hostfilter}",
         "--set", f"ignore_hosts={args.bypass}",
         "--set", f"keep_auth={args.keep_auth}",
+        # lazy：先收完客户端请求再连上游，App 断开连接时不会炸成「连接中断」
+        "--set", "connection_strategy=lazy",
     ]
     try:
         mitmdump()
@@ -364,6 +366,17 @@ def main(argv: list[str] | None = None) -> int:
         print("\n已停止抓包。")
     except SystemExit:
         pass
+    except Exception as exc:  # noqa: BLE001
+        import traceback
+
+        stamp = __import__("time").strftime("%Y%m%d-%H%M%S")
+        crash = Path(args.capdir) / f"crash-{stamp}.log"
+        crash.parent.mkdir(parents=True, exist_ok=True)
+        crash.write_text(traceback.format_exc(), encoding="utf-8")
+        print(f"\n⚠ 代理异常退出：{type(exc).__name__}: {exc}")
+        print(f"  完整堆栈已写到 {crash}")
+        print("  已抓到的请求都在（每个 flow 一个文件），不用重抓；"
+              "把 crash 文件和同一个时间戳目录里的 errors.log 一起发我即可。")
     finally:
         latest = sorted(Path(args.capdir).glob("20*")) if Path(args.capdir).exists() else []
         if latest:

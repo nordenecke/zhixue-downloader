@@ -139,6 +139,7 @@ class CheckTree(ttk.Frame):
         self.columnconfigure(0, weight=1)
         self._values: Dict[str, Dict[str, Any]] = {}
         self._payload: Dict[str, Any] = {}
+        self._hidden: set = set()
         self.tree.bind("<Button-1>", self._on_click, add="+")
         self.tree.bind("<Motion>", self._on_motion, add="+")
         self.on_change: Optional[Callable[[], None]] = None
@@ -160,7 +161,10 @@ class CheckTree(ttk.Frame):
         self.tree.item(iid, values=[self._values[iid].get(c[0], "") for c in self.columns])
 
     def clear(self) -> None:
-        self.tree.delete(*self.tree.get_children())
+        for iid in list(self._hidden) + list(self.tree.get_children("")):
+            if self.tree.exists(iid):
+                self.tree.delete(iid)
+        self._hidden.clear()
         self._values.clear()
         self._payload.clear()
 
@@ -172,6 +176,19 @@ class CheckTree(ttk.Frame):
 
     def all_iids(self) -> List[str]:
         return list(self._values.keys())
+
+    def set_visible(self, iid: str, flag: bool) -> None:
+        """显示/隐藏行：用 detach/reattach，数据（勾选状态、payload）都保留。"""
+        if flag:
+            if iid in self._hidden:
+                self._hidden.discard(iid)
+                self.tree.reattach(iid, "", "end")
+        elif iid not in self._hidden:
+            self._hidden.add(iid)
+            self.tree.detach(iid)
+
+    def is_visible(self, iid: str) -> bool:
+        return iid in self._values and iid not in self._hidden
 
     def visible_iids(self) -> List[str]:
         """当前真正显示在表格里的行（被筛选隐藏的不算）。"""
@@ -317,6 +334,7 @@ class App(tk.Tk):
         self._build_exam_tab()
         self._build_paper_tab()
         self._build_library_tab()
+        self._build_report_tab()
         self._build_error_tab()
         self._build_settings_tab()
 
@@ -794,6 +812,175 @@ class App(tk.Tk):
             )
 
         self.run_task(work, task_name)
+
+    def _build_report_tab(self) -> None:
+        tab = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(tab, text="  学情报告  ")
+
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x", pady=(0, 6))
+        row1 = ttk.Frame(bar)
+        row1.pack(fill="x")
+        row2 = ttk.Frame(bar)
+        row2.pack(fill="x", pady=(4, 0))
+
+        self.btn_load_reports = ttk.Button(row1, text="加载学情报告", command=self.on_load_reports)
+        self.btn_load_reports.pack(side="left")
+        self.report_kind = tk.StringVar(value=ALL_VALUE)
+        self.report_kind_box = self._lib_box(
+            row1, "类型", self.report_kind, 9, callback=self.apply_report_filter
+        )
+        self.report_kind_box.configure(values=[ALL_VALUE, "考试报告", "作业报告"])
+        self.report_years = tk.StringVar(value="近 1 学年")
+        self.report_years_box = self._lib_box(row1, "范围", self.report_years, 9)
+        self.report_years_box.configure(values=["近 1 学年", "近 2 学年", "近 3 学年"])
+        self.report_count = ttk.Label(row1, text="", style="Hint.TLabel")
+        self.report_count.pack(side="right")
+
+        self.report_filter = tk.StringVar()
+        ttk.Label(row2, text="关键词").pack(side="left", padx=(0, 2))
+        entry = ttk.Entry(row2, textvariable=self.report_filter, width=18)
+        entry.pack(side="left")
+        entry.bind("<KeyRelease>", lambda _e: self.apply_report_filter())
+        ttk.Button(
+            row2, text="全选(当前筛选)", command=lambda: self.report_tree.set_all(True, True)
+        ).pack(side="left", padx=6)
+        ttk.Button(row2, text="清空选择", command=lambda: self.report_tree.set_all(False)).pack(side="left")
+        ttk.Button(row2, text="导出选中报告", command=self.on_export_reports).pack(side="left", padx=6)
+        ttk.Label(row2, text="数据源：App 学情报告（与网页同一登录态）", style="Hint.TLabel").pack(
+            side="right"
+        )
+
+        self.report_tree = CheckTree(
+            tab,
+            [
+                ("sel", "", 36, "center"),
+                ("date", "时间", 130, "w"),
+                ("kind", "类型", 80, "center"),
+                ("name", "报告", 520, "w"),
+                ("score", "得分", 80, "center"),
+                ("op", "导出", 52, "center"),
+            ],
+            scale=self.scale,
+        )
+        self.report_tree.on_change = self.refresh_report_counts
+        self.report_tree.on_cell_click = self._on_report_cell
+        self.report_tree.pack(fill="both", expand=True)
+
+    # ------------------------------------------------------- 学情报告数据
+    def on_load_reports(self) -> None:
+        years_text = self.report_years.get()
+        years = 3 if "3" in years_text else 2 if "2" in years_text else 1
+
+        def work() -> None:
+            from zx.report import ReportClient
+
+            self.set_status("拉取学情报告…")
+            client = ReportClient(self.config_data.token, throttle=Throttle.from_config(self.config_data))
+            items = client.list_reports("exam", years=years)
+            self.report_rows = items
+            self.log(f"学情报告：{len(items)} 条（近 {years} 学年）")
+            self.fill_report_tree()
+
+        self.run_task(work, "加载学情报告")
+
+    @staticmethod
+    def _report_is_homework(item: Dict[str, Any]) -> bool:
+        return str(item.get("examType") or "") in ("homework", "limitedTimeWork")
+
+    def fill_report_tree(self) -> None:
+        self.report_tree.clear()
+        for index, item in enumerate(getattr(self, "report_rows", [])):
+            iid = f"r{index}"
+            is_hw = self._report_is_homework(item)
+            self.report_tree.add(
+                iid,
+                {
+                    "date": ms_to_text(item.get("examCreateDateTime")),
+                    "kind": "作业报告" if is_hw else "考试报告",
+                    "name": item.get("examName") or "",
+                    "score": "" if item.get("score") in (None, "", 0, 0.0) else f"{item.get('score')}",
+                    "op": "导出",
+                },
+                payload=item,
+            )
+        self.apply_report_filter()
+
+    def apply_report_filter(self) -> None:
+        kind = self.report_kind.get() or ALL_VALUE
+        keyword = (self.report_filter.get() or "").strip().lower()
+        kept = 0
+        for iid in self.report_tree.all_iids():
+            item = self.report_tree.payload(iid) or {}
+            is_hw = self._report_is_homework(item)
+            ok_kind = kind == ALL_VALUE or (kind == "作业报告") == is_hw
+            ok_kw = not keyword or keyword in str(item.get("examName") or "").lower()
+            if ok_kind and ok_kw:
+                self.report_tree.set_visible(iid, True)
+                kept += 1
+            else:
+                self.report_tree.set_visible(iid, False)
+        self.refresh_report_counts(kept)
+
+    def refresh_report_counts(self, kept: Optional[int] = None) -> None:
+        total = len(getattr(self, "report_rows", []))
+        if kept is None:
+            kept = len(self.report_tree.visible_iids())
+        self.report_count.configure(
+            text=f"显示 {kept} / {total} 份 · 已选 {self.report_tree.checked_count()}"
+        )
+
+    def _report_root(self) -> Path:
+        return self.config_data.output_dir / "学情报告"
+
+    def on_export_reports(self) -> None:
+        iids = [i for i in self.report_tree.checked() if self.report_tree.is_visible(i)]
+        if not iids:
+            messagebox.showinfo(APP_TITLE, "先勾选要导出的学情报告")
+            return
+        items = [self.report_tree.payload(iid) for iid in iids]
+        self._export_reports(items, "导出学情报告")
+
+    def _export_reports(self, items, title: str) -> None:
+        root = self._report_root()
+        options = self._export_options(sheets=True, errorbooks=False)
+
+        def work() -> None:
+            from zx.report import ReportClient, build_report, export_report
+
+            total = len(items)
+            ok = 0
+            client = ReportClient(self.config_data.token, throttle=Throttle.from_config(self.config_data))
+            for index, item in enumerate(items, 1):
+                if self._cancel.is_set():
+                    self.log("已中止")
+                    break
+                self.set_progress(index - 1, total)
+                self.set_status(f"{title} {index}/{total}")
+                name = str(item.get("examName") or item.get("examId") or "")
+                try:
+                    report = build_report(client, item, log=lambda m: self.log("  " + m))
+                    result = export_report(report, root, options, log=lambda m: self.log("  " + m))
+                    ok += 1
+                    self.log(f"  ✓ {name} → {result.folder}")
+                except RiskStop as exc:
+                    self.log(f"  ⚠ 已停止：{exc}")
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    self.log(f"  ✗ {name}：{exc}")
+            self.set_progress(total, total)
+            self.log(f"{title}结束：成功 {ok}/{total}，目录 {root}")
+
+        self.run_task(work, title)
+
+    def _on_report_cell(self, iid: str, column: str) -> bool:
+        if self.report_tree.column_id("op") != column:
+            return False
+        item = self.report_tree.payload(iid)
+        if item is None:
+            return False
+        self._export_reports([item], "导出单份报告")
+        return True
 
     def _build_error_tab(self) -> None:
         tab = ttk.Frame(self.notebook, padding=8)

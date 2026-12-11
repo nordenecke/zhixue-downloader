@@ -159,6 +159,9 @@ class Capture:
         self.maxbody = 262144
         self.quiet = False
         self.auth: Dict[str, Any] = {}
+        self.errors_path = ""
+        self.tls_failures: List[str] = []
+        self.flow_errors: List[str] = []
 
     def load(self, loader) -> None:  # mitmproxy 会调用
         loader.add_option("capdir", str, "probe/cap", "抓包输出目录")
@@ -179,6 +182,7 @@ class Capture:
         self.keep_auth = bool(_opt("keep_auth", True))
         self.maxbody = int(_opt("maxbody", 262144))
         self.quiet = bool(_opt("quiet", False))
+        self.errors_path = os.path.join(self.capdir, stamp, "errors.log")
         if ctx is not None:
             ctx.log.info(f"[zx] 抓包输出目录: {os.path.join(self.capdir, stamp)}")
             ctx.log.info(
@@ -214,6 +218,48 @@ class Capture:
             if ctx is not None:
                 ctx.log.warn(f"[zx] response hook 出错: {exc}")
 
+    # ---- 连接级事件（以前这些完全没记录，出问题只能靠猜）----
+    def _log_error(self, line: str) -> None:
+        self.flow_errors.append(line)
+        if not self.errors_path:
+            return
+        try:
+            with open(self.errors_path, "a", encoding="utf-8") as handle:
+                handle.write(time.strftime("%Y-%m-%d %H:%M:%S ") + line + "\n")
+        except OSError:
+            pass
+        if ctx is not None:
+            ctx.log.warn(f"[zx] {line}")
+
+    def error(self, flow) -> None:
+        """请求/响应在传输层失败（连接被重置、超时、上游断开）。"""
+        try:
+            err = getattr(flow, "error", None)
+            msg = getattr(err, "msg", "") if err is not None else "unknown"
+            self._log_error(f"FLOW ERROR {flow.request.method} {flow.request.url} -> {msg}")
+        except Exception as exc:  # noqa: BLE001
+            self._log_error(f"FLOW ERROR hook 出错: {exc}")
+
+    def tls_failed_client(self, data) -> None:
+        try:
+            self.tls_failures.append(str(getattr(data, "conn", "")))
+            self._log_error(f"TLS FAILED (client) {getattr(data, 'conn', '')}")
+        except Exception as exc:  # noqa: BLE001
+            self._log_error(f"tls_failed_client hook 出错: {exc}")
+
+    def tls_failed_server(self, data) -> None:
+        try:
+            self.tls_failures.append(str(getattr(data, "conn", "")))
+            self._log_error(f"TLS FAILED (server) {getattr(data, 'conn', '')}")
+        except Exception as exc:  # noqa: BLE001
+            self._log_error(f"tls_failed_server hook 出错: {exc}")
+
+    def websocket_end(self, flow) -> None:
+        try:
+            self._log_error(f"WEBSOCKET END {flow.request.url}")
+        except Exception:  # noqa: BLE001
+            pass
+
     def done(self) -> None:
         if self.auth and self.keep_auth:
             path = os.path.join(os.path.dirname(self.index_path), "auth.json")
@@ -221,6 +267,12 @@ class Capture:
                 json.dump(self.auth, handle, ensure_ascii=False, indent=2)
             if ctx is not None:
                 ctx.log.info(f"[zx] 登录头已单独存到 {path}（用完记得删）")
+        if ctx is not None:
+            ctx.log.info(
+                f"[zx] 收尾：{_counter['n']} 条已落盘，"
+                f"{len(self.flow_errors)} 条连接/传输异常"
+                + (f"，详见 {self.errors_path}" if self.flow_errors else "")
+            )
 
     def _dump(self, flow) -> None:
         request = flow.request

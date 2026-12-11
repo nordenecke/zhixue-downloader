@@ -23,7 +23,8 @@
 | 排版版 PDF | **文字 + 图片混排**（pandoc → HTML → Chrome 打印）：信息表、原卷扫描页、错题题干/公式/解析按顺序流式排版；答题卡扫描件按 A4 横版满页铺满并叠「n / 总页数」小页码，缺 pandoc/浏览器时自动退成「每图一页」 |
 | 公式处理 | 站点把一条公式拆成多个 span，工具会合回一个 `$…$`（不再出现 `$a$$b$`）；**独占一行**的复杂公式再升成 `$$…$$` 供 Typora 渲染，句中公式保持行内 |
 | 目录树 | 按 学科/年级/年份/地区 自动建目录（如 `数学/高三/2026/江苏省/`），缺哪级就少哪级 |
-| 图形界面 | 五页签：考试列表 / 我的试卷 / 试卷库(全国) / 错题本 + 设置；勾选行、全选反选、行内导出、进度与日志 |
+| 学情报告 | App「学情报告」整站导出：考试成绩概览、逐题作答（题型/难度/年级均分）、错题明细、知识点掌握、作答原卷；支持考试报告与作业报告 |
+| 图形界面 | 六页签：考试列表 / 我的试卷 / 试卷库(全国) / 学情报告 / 错题本 + 设置；勾选行、全选反选、行内导出、进度与日志 |
 
 ### 导出的目录长这样
 
@@ -154,6 +155,8 @@ python zhixue_downloader.py [--config 路径] [--gui]
   export-papers  批量导出「我的试卷」
   library        下载 App 试卷库（全国题库，PDF+封面+清单）
   export-errors  批量导出错题本（只含有错题的卷）
+  reports        列出学情报告（考试报告 / 作业报告）
+  export-reports 批量导出学情报告（概览+逐题+错题+知识点+原卷）
 ```
 
 公共参数（`exams` / `export-*` 都支持）：
@@ -172,6 +175,35 @@ python zhixue_downloader.py [--config 路径] [--gui]
 | `--json` / `--json-raw` | 只输出 JSON（日志走 stderr）便于管道；`--json-raw` 保留中文不转义 |
 | `--ids-from FILE|-` | 从文件或 stdin 的 JSON/ids 读试卷 id（配合 `papers --json \|`） |
 | `--limit N` / `--all` / `--ids 前缀,…` / `--index 1,3-5` | 限量 / 全量 / 按短 id / 按列表行号挑选 |
+
+### 学情报告（`reports` / `export-reports`）
+
+```powershell
+# 看有哪些报告（默认只列考试报告）
+python zhixue_downloader.py reports --years 1 --limit 20
+
+# 作业报告也一起列
+python zhixue_downloader.py reports --years 1 --type both --json
+
+# 批量导出：考试+作业，Markdown + PDF
+python zhixue_downloader.py export-reports --all --type both --years 1 `
+  --formats md pdf --root D:\zhixue\学情报告
+
+# 管道：只要 12 月的
+python zhixue_downloader.py reports --years 1 --json |
+  ConvertFrom-Json | Where-Object { $_.date -like "2026-12*" } | ConvertTo-Json |
+  python zhixue_downloader.py export-reports --ids-from - --formats md
+```
+
+| 参数 | 说明 |
+| --- | --- |
+| `--type exam\|homework\|both` | 考试报告 / 作业报告 / 两类都要，默认 `exam` |
+| `--keyword 文本` | 按报告名称过滤 |
+| `--no-topics` | 不请求题级明细（快，但只有概览） |
+
+产物：`学情报告/考试报告/2026-07-23/<考试名>_<id8>/report.md`（+ json/docx/pdf、`assets/` 图片），
+内容包括 成绩概览（班级/年级排名）、逐题作答表（题型/难度/得分/年级均分/我的答案/正确答案/知识点）、
+错题明细（题干/答案/解析/配图）、知识点掌握表、作答原卷逐页图。
 
 限速参数（全局，所有子命令都认，用来防封号）：
 
@@ -319,13 +351,16 @@ $env:TMP = "$PWD\out\.tmp"; New-Item -ItemType Directory -Force $env:TMP | Out-N
 
 ## 图形界面
 
-`python zhixue_downloader.py --gui`，五个页签：
+`python zhixue_downloader.py --gui`，六个页签：
 
 1. **考试列表**：选学年范围 → 加载考试 → 勾选 → 导出选中（整场）。
 2. **我的试卷**：扫描所有考试的试卷（带 6 小时本地缓存），可按**年份 / 年级 / 地区 / 学校 / 学科 / 类型 / 关键词**七维筛选，勾选任意几份单独导出；「全部学年加载」会把 10 个学年一次性拉平（实测本账号 71 场考试 / 153 份试卷）。
 3. **试卷库(全国)**：App 题库，按 省份 / 城市 / 年份 / 年级 / 学科 / 关键词 筛选，勾选后批量下 PDF+封面并生成清单（见下节）。
-4. **错题本**：扫描哪些卷真的有错题，只导出这些；同样带「科目」下拉框。
-5. **设置**：导出目录、格式、是否下图片/原卷/错题本、并发数、Chrome 配置目录、**试卷库 token（AT / AX-UI + 从抓包提取）**。
+4. **学情报告**：一键加载近 1/2/3 学年的报告（本账号近 1 学年实测 **300 条**：考试报告 24 + 作业报告 276），
+   按类型/关键词筛，勾选后批量导出；每份报告含 成绩概览（班级/年级排名）、逐题作答表（题型/难度/得分/年级均分/我的答案/正确答案）、
+   错题明细、知识点掌握、作答原卷。数据来自 App 的 `api-parentReport` 接口，**用网页登录态即可**，不需要另外的 App 账号。
+5. **错题本**：扫描哪些卷真的有错题，只导出这些；同样带「科目」下拉框。
+6. **设置**：导出目录、格式、是否下图片/原卷/错题本、并发数、Chrome 配置目录、**试卷库 token（AT / AX-UI + 从抓包提取）**。
 
 顶部显示登录态（剩余时长/到期时间），右侧「从 Chrome 自动获取」「手动填 Token」「校验」三个按钮。
 
@@ -570,6 +605,21 @@ Set-NetConnectionProfile -InterfaceAlias WLAN -NetworkCategory Private
 5. `python probe/cap_report.py probe/cap/<时间戳> --show-keys` 会按「像不像试卷库接口」打分排序，并把返回结构摊开。
 
 插件只留域名含 `zhixue` 的请求、跳过静态资源；`--set keep_auth=false` 可把 Cookie/XToken 打码（默认保留，方便我直接回放验证）。
+
+#### 抓一半就「连接中断」怎么定位
+
+老版本只记录成功的 flow，代理中途异常退出时**什么都没留下**，只能干瞪眼。现在加了三样东西：
+
+| 文件 | 内容 |
+| --- | --- |
+| `probe/cap/<时间戳>/errors.log` | 传输层失败逐条记录：`FLOW ERROR … -> ConnectionResetError`、`TLS FAILED (client/server) …`、`WEBSOCKET END …` |
+| `probe/cap/crash-<时间戳>.log` | 代理进程如果抛未捕获异常退出，完整 traceback 落在这里（控制台也会提示路径） |
+| `index.jsonl` | 仍是每条成功请求一行；失败请求只进 errors.log，不污染索引 |
+
+另外启动器固定加了 `--set connection_strategy=lazy`：**先把客户端请求收完再连上游**，App 频繁开新连接又立刻掐断时不会连带炸掉代理（老版本 eager 模式最容易在这里「连接中断」）。
+真出问题时，把 `crash-*.log` + 同一时间戳目录里的 `errors.log` 一起发出来，就能直接看出是客户端掐断、上游拒绝还是证书问题。
+
+已知的固定行为：**AI 错题分析（`/api-parentErrorBook/.../step/analysis`）是流式的**，App 分析完就关连接，日志里出现一条 `FLOW ERROR` 属正常，不影响其他 flow 落盘。
 
 ### 方案 B：HAR（不想装代理）
 

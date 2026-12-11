@@ -916,6 +916,155 @@ def cmd_export_errors(cfg: Config, args: argparse.Namespace) -> int:
     return run_exports(cfg, client, rows, root, options, args, "errors")
 
 
+def report_rows(cfg: Config, args: argparse.Namespace) -> List[Dict[str, Any]]:
+    """学情报告列表（考试报告 / 作业报告）。
+
+    实测服务端的 reportType 参数并不分区（exam/homework 返回同一批 300 条），
+    所以这里只拉一次，再按 examType 在本地拆成「考试」和「作业」。
+    """
+    if not getattr(args, "years", None):
+        args.years = 1
+    from zx.report import ReportClient, TYPE_LABELS
+    from zx.throttle import Throttle
+
+    want = getattr(args, "report_type", None) or "exam"
+    client = ReportClient(cfg.token, throttle=Throttle.from_config(cfg))
+    try:
+        items = client.list_reports(
+            "exam",
+            years=getattr(args, "years", 1) or 1,
+            keyword=getattr(args, "keyword", None) or "",
+        )
+    except Exception as exc:  # noqa: BLE001
+        _log(args, f"拉取学情报告失败：{exc}")
+        return []
+
+    rows: List[Dict[str, Any]] = []
+    seen = set()
+    for raw in items:
+        item = dict(raw)
+        exam_id = str(item.get("examId") or "")
+        if not exam_id or exam_id in seen:
+            continue
+        seen.add(exam_id)
+        is_hw = str(item.get("examType") or "") in ("homework", "limitedTimeWork")
+        if want == "exam" and is_hw:
+            continue
+        if want == "homework" and not is_hw:
+            continue
+        kind = "homework" if is_hw else "exam"
+        item["_reportType"] = kind
+        rows.append(
+            {
+                "examId": exam_id,
+                "shortId": exam_id[:8],
+                "date": format_time(item.get("examCreateDateTime")),
+                "reportType": kind,
+                "type": item.get("examTypeName") or TYPE_LABELS.get(kind, kind),
+                "name": item.get("examName") or "",
+                "score": item.get("score") if item.get("score") is not None else "",
+                "raw": item,
+            }
+        )
+    rows.sort(key=lambda r: r["date"], reverse=True)
+    limit = getattr(args, "limit", 0) or 0
+    return rows[:limit] if limit else rows
+
+
+def pick_reports(rows: Sequence[Dict[str, Any]], args: argparse.Namespace) -> List[Dict[str, Any]]:
+    """按 --ids / --index / --ids-from 选报告；都没有就全选（配合筛选条件）。"""
+    ids = getattr(args, "ids", None)
+    index = getattr(args, "index", None)
+    ids_from = getattr(args, "ids_from", None)
+    if ids_from:
+        picked = []
+        for entry in read_ids(ids_from):
+            exam_id = str(entry.get("examId") or "")
+            matched = [r for r in rows if exam_id and str(r["examId"]).startswith(exam_id)]
+            picked.extend(matched)
+        return picked
+    if ids:
+        wanted = [x.strip() for x in ids.split(",") if x.strip()]
+        return [r for r in rows if any(str(r["examId"]).startswith(w) for w in wanted)]
+    if index:
+        picked = []
+        for part in index.split(","):
+            part = part.strip()
+            if "-" in part:
+                a, b = part.split("-", 1)
+                picked.extend(rows[int(a) - 1:int(b)])
+            elif part:
+                picked.append(rows[int(part) - 1])
+        return picked
+    return list(rows)
+
+
+def cmd_reports(cfg: Config, args: argparse.Namespace) -> int:
+    rows = report_rows(cfg, args)
+    emit_rows(rows, args, ("date", "type", "name", "score", "shortId"))
+    return 0
+
+
+def cmd_export_reports(cfg: Config, args: argparse.Namespace) -> int:
+    from zx.report import ReportClient, build_report, export_report
+    from zx.throttle import RiskStop, Throttle
+
+    rows = report_rows(cfg, args)
+    picked = pick_reports(rows, args)
+    if not picked:
+        _log(args, "没有匹配到学情报告")
+        return 1
+    root = resolve_root(cfg, args)
+    root.mkdir(parents=True, exist_ok=True)
+    options = export_options(cfg, args)
+    if getattr(args, "topics", True) is False:
+        options = replace(options, include_topics=False) if False else options
+    client = ReportClient(
+        cfg.token,
+        throttle=Throttle.from_config(cfg),
+    )
+    results: List[Dict[str, Any]] = []
+    failed = 0
+    _log(args, f"匹配 {len(picked)} 份报告，开始导出…")
+    for i, row in enumerate(picked, 1):
+        name = row.get("name") or row["examId"]
+        _log(args, f"[{i}/{len(picked)}] {name}")
+        try:
+            report = build_report(
+                client,
+                row.get("raw") or row,
+                with_topics=not getattr(args, "no_topics", False),
+                with_sheets=not getattr(args, "no_sheets", False),
+                log=lambda msg: _log(args, "  " + msg),
+            )
+            res = export_report(
+                report, root, options, log=lambda msg: _log(args, "  " + msg)
+            )
+        except RiskStop as exc:
+            _log(args, f"已停止：{exc}")
+            return 5
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            _log(args, f"  失败：{exc}")
+            results.append({"examId": row["examId"], "name": name, "error": str(exc)})
+            continue
+        _log(args, f"  → {res.folder}")
+        results.append(
+            {
+                "examId": row["examId"],
+                "name": name,
+                "folder": str(res.folder),
+                "files": [str(f) for f in res.files],
+                "images": res.images,
+            }
+        )
+    if getattr(args, "json", False):
+        print(_json_text(results, args))
+    else:
+        print(f"完成：{len(results) - failed} 份，失败 {failed} 份 → {root}")
+    return 5 if failed and failed == len(results) else 0
+
+
 def library_client(cfg: Config, args: argparse.Namespace):
     """按配置/参数构造试卷库客户端；--harvest 会先把 token 写进配置文件。"""
     from zx.secretpaper import SecretPaperClient, harvest_tokens
@@ -1214,6 +1363,27 @@ def build_parser() -> argparse.ArgumentParser:
         _p.add_argument("--ids", help="paperId / examId 前缀，逗号分隔")
         _p.add_argument("--index", help="按 papers/errors 列表里的序号，如 1,3-5")
 
+    p_rep = sub.add_parser("reports", help="列出学情报告（考试报告 / 作业报告）")
+    add_common(p_rep)
+    p_rep.add_argument("--type", dest="report_type", default="exam",
+                       help="exam（考试报告）| homework（作业报告）| both，默认 exam")
+    p_rep.add_argument("--keyword", help="按报告名称过滤")
+    p_rep.add_argument("--limit", type=int, default=0, help="最多多少条（0 = 不限）")
+
+    p_rep_exp = sub.add_parser("export-reports", help="批量导出学情报告（md/json/word/pdf 含图）")
+    add_common(p_rep_exp)
+    p_rep_exp.add_argument("--type", dest="report_type", default="exam",
+                           help="exam | homework | both，默认 exam")
+    p_rep_exp.add_argument("--keyword", help="按报告名称过滤")
+    p_rep_exp.add_argument("--limit", type=int, default=0, help="最多处理多少份（0 = 不限）")
+    p_rep_exp.add_argument("--all", action="store_true", help="导出全部匹配到的（默认行为）")
+    p_rep_exp.add_argument("--ids", help="examId 或 8 位前缀，逗号分隔")
+    p_rep_exp.add_argument("--index", help="按 reports 列表里的序号，如 1,3-5")
+    p_rep_exp.add_argument("--ids-from", dest="ids_from", metavar="FILE|-",
+                           help="从文件/stdin 读取 examId 清单（JSON 或每行一个）")
+    p_rep_exp.add_argument("--no-topics", dest="no_topics", action="store_true", help="不拉题目作答明细",
+                           default=argparse.SUPPRESS)
+
     p_lib = sub.add_parser("library", help="下载 App 试卷库（真题/模拟卷 PDF）")
     p_lib.add_argument("--harvest", metavar="CAPDIR", help="从抓包目录提取 axToken / AX-UI 并写入配置")
     p_lib.add_argument("--ax-token", dest="ax_token", help="直接指定 axToken（AT 头）")
@@ -1271,6 +1441,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         "papers": cmd_papers,
         "errors": cmd_errors,
         "export-exam": cmd_export_exam,
+        "reports": cmd_reports,
+        "export-reports": cmd_export_reports,
         "export-papers": cmd_export_papers,
         "export-errors": cmd_export_errors,
         "library": cmd_library,
