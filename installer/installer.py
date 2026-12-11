@@ -1,9 +1,9 @@
 """智学网下载器安装程序（自包含，PyInstaller 单文件）。
 
 用法：
-    zhixue-downloader-v3.0-setup.exe               图形安装向导
-    zhixue-downloader-v3.0-setup.exe /S            静默安装到默认目录
-    zhixue-downloader-v3.0-setup.exe /S /DIR=...   静默安装到指定目录
+    zhixue-downloader-v3.1-setup.exe               图形安装向导
+    zhixue-downloader-v3.1-setup.exe /S            静默安装到默认目录
+    zhixue-downloader-v3.1-setup.exe /S /DIR=...   静默安装到指定目录
 
 安装内容：解压内置 payload.zip 到目标目录 + 开始菜单/桌面快捷方式 + 卸载登记
 （HKCU，无需管理员权限）。
@@ -22,7 +22,7 @@ import zipfile
 from pathlib import Path
 
 APP_NAME = "智学网下载器"
-APP_VERSION = "3.0"
+APP_VERSION = "3.1"
 REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ZhixueDownloader"
 UNINSTALL_NAME = "卸载智学网下载器.cmd"
 

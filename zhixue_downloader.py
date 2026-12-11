@@ -45,7 +45,7 @@ from zx.labels import (
 from zx.throttle import RiskStop
 from zx.export import ExportOptions, export_exam, export_single_paper
 
-VERSION = "3.0"
+VERSION = "3.1"
 HEADERS_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
@@ -935,6 +935,9 @@ def report_rows(cfg: Config, args: argparse.Namespace) -> List[Dict[str, Any]]:
             years=getattr(args, "years", 1) or 1,
             keyword=getattr(args, "keyword", None) or "",
         )
+    except AuthError:
+        _log(args, "登录态已失效：请重新获取 token（GUI 点「从 Chrome 自动获取」，或 zhixue-cli.exe login）")
+        return []
     except Exception as exc:  # noqa: BLE001
         _log(args, f"拉取学情报告失败：{exc}")
         return []

@@ -110,7 +110,7 @@ class ReportClient:
                 raise ReportError(f"报告接口返回非 JSON：{resp.text[:80]}") from exc
             code = data.get("errorCode")
             if code in (3001, 3002, 3003):
-                self.throttle.trip_auth()
+                self.throttle.trip(f"登录态失效（{code}）：请重新获取 token", kind="auth")
                 raise AuthError(f"登录态失效（{code}），请重新获取 token")
             if code not in (0, None):
                 raise ReportError(f"{data.get('errorInfo') or '报告接口错误'}（{code}）")
