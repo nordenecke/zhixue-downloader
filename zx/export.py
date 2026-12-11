@@ -35,6 +35,7 @@ _REMOTE_IMG_MD = re.compile(
 )
 
 from . import formats as fmt
+from .paths import resolve_root
 from .throttle import RiskStop, Throttle, TransientError
 
 from .api import NoTopicData, ZhixueClient, ZhixueError
@@ -583,6 +584,9 @@ def export_exam(
 ) -> ExportResult:
     exam_id = str(exam.get("examId") or "")
     exam_name = str(exam.get("examName") or exam_id)
+    root, note = resolve_root(Path(root))
+    if note:
+        log(note.splitlines()[0])
     folder = safe_name(f"{exam_name}_{exam_id[:8]}", 100)
     if options.tree:
         base = fmt.tree_dir(
@@ -741,6 +745,9 @@ def export_single_paper(
     log: Callable[[str], None] = lambda *_: None,
 ) -> ExportResult:
     """单独导出一份试卷（图形界面的「试卷库 / 错题本」用）。"""
+    root, note = resolve_root(Path(root))
+    if note:
+        log(note.splitlines()[0])
     exam_id = str(exam.get("examId") or "")
     exam_name = str(exam.get("examName") or exam_id)
     subject = subject_of(paper)

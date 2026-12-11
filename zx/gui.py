@@ -949,10 +949,13 @@ class App(tk.Tk):
             messagebox.showinfo(APP_TITLE, "先勾选要导出的学情报告")
             return
         items = [self.report_tree.payload(iid) for iid in iids]
-        self._export_reports(items, "导出学情报告")
+        base = self._pick_base_dir("选择学情报告的导出目录")
+        if base is None:
+            return
+        self._export_reports(items, "导出学情报告", base)
 
-    def _export_reports(self, items, title: str) -> None:
-        root = self._report_root()
+    def _export_reports(self, items, title: str, base: Optional[Path] = None) -> None:
+        root = (base or self.config_data.output_dir) / "学情报告"
         options = self._export_options(sheets=True, errorbooks=False)
 
         def work() -> None:
@@ -1471,6 +1474,29 @@ class App(tk.Tk):
         if pending is not None:
             pending()
 
+    def _pick_base_dir(self, title: str = "选择导出目录") -> Optional[Path]:
+        """导出前让用户选目录（默认是设置里的目录）；可顺手设为默认。"""
+        current = Path(self.config_data.output_dir)
+        chosen = filedialog.askdirectory(
+            parent=self, title=title, initialdir=str(current), mustexist=False
+        )
+        if not chosen:
+            return None
+        path = Path(chosen)
+        try:
+            same = path.resolve() == current.resolve()
+        except OSError:
+            same = str(path) == str(current)
+        if not same and messagebox.askyesno(
+            APP_TITLE,
+            f"以后默认导出到下面这个目录吗？\n\n{path}\n\n选「否」= 只这一次",
+        ):
+            self.config_data.output_dir = path
+            self.config_data.save()
+            if hasattr(self, "dir_var"):
+                self.dir_var.set(str(path))
+        return path
+
     def _export_options(self, *, sheets: bool, errorbooks: bool) -> ExportOptions:
         if hasattr(self, "math_display_var"):
             # 界面上刚改的勾选立刻生效，不必先点「保存设置」
@@ -1503,7 +1529,10 @@ class App(tk.Tk):
             messagebox.showinfo(APP_TITLE, "先勾选要导出的考试")
             return
         exams = [self.exam_tree.payload(iid) for iid in iids]
-        root = self.config_data.output_dir / "考试"
+        base = self._pick_base_dir("选择考试的导出目录")
+        if base is None:
+            return
+        root = base / "考试"
         options = self._export_options(
             sheets=self.sheets_var.get(), errorbooks=self.errorbooks_var.get()
         )
@@ -1739,7 +1768,10 @@ class App(tk.Tk):
             messagebox.showinfo(APP_TITLE, "先勾选要导出的试卷")
             return
         items = [self.paper_tree.payload(iid) for iid in iids]
-        root = self.config_data.output_dir / "试卷库"
+        base = self._pick_base_dir("选择试卷的导出目录")
+        if base is None:
+            return
+        root = base / "试卷库"
         options = self._export_options(sheets=True, errorbooks=False)
         self._export_items(items, root, options, "导出试卷")
 
@@ -1881,7 +1913,10 @@ class App(tk.Tk):
             messagebox.showinfo(APP_TITLE, "先勾选要导出错题本的试卷")
             return
         items = [self.error_tree.payload(iid) for iid in iids]
-        root = self.config_data.output_dir / "错题本"
+        base = self._pick_base_dir("选择错题本的导出目录")
+        if base is None:
+            return
+        root = base / "错题本"
         options = self._export_options(sheets=False, errorbooks=True)
         self._export_items(items, root, options, "导出错题本")
 

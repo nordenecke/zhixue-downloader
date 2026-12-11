@@ -27,6 +27,7 @@ from requests.packages.urllib3.exceptions import InsecureRequestWarning
 requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
 from . import formats as fmt
+from .paths import resolve_root
 from .api import AuthError, ZhixueError
 from .export import ImageDownloader, ExportOptions, _as_url_list, safe_name
 from .htmlmd import html_to_markdown, text_only
@@ -578,7 +579,9 @@ def export_report(
     log: Callable[[str], None] = lambda *_: None,
 ) -> ReportResult:
     """把一份报告写盘：``<root>/<类型>/<日期>/<考试名>/``。"""
-    root = Path(root)
+    root, note = resolve_root(Path(root))
+    if note:
+        log(note.splitlines()[0])
     kind = "作业报告" if report.get("reportType") == "homework" else "考试报告"
     folder = root / kind / (report.get("date") or "未知日期") / safe_name(
         f"{report.get('examName') or '学情报告'}_{str(report.get('examId'))[:8]}", 100

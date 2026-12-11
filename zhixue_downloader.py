@@ -37,6 +37,7 @@ from zx.api import AuthError, ZhixueClient, ZhixueError, jwt_expiry
 from zx.chrome import ChromeError
 from zx.config import Config
 from zx.htmlmd import set_math_display
+from zx.paths import resolve_root as resolve_export_root
 from zx.labels import (
     exam_type_label,
     exam_year_label,
@@ -846,6 +847,9 @@ def cmd_export_exam(cfg: Config, args: argparse.Namespace) -> int:
         targets = [exam]
 
     root = resolve_root(cfg, args)
+    root, _fallback_note = resolve_export_root(root)
+    if _fallback_note:
+        _log(args, _fallback_note.splitlines()[0])
     root.mkdir(parents=True, exist_ok=True)
     options = export_options(cfg, args)
     log = lambda msg: _log(args, msg)  # noqa: E731
@@ -918,6 +922,9 @@ def iter_papers(
 def cmd_export_papers(cfg: Config, args: argparse.Namespace) -> int:
     client = ensure_client(cfg)
     root = resolve_root(cfg, args)
+    root, _fallback_note = resolve_export_root(root)
+    if _fallback_note:
+        _log(args, _fallback_note.splitlines()[0])
     root.mkdir(parents=True, exist_ok=True)
     options = export_options(cfg, args)
     rows = _rows_from_args(cfg, client, args, need_errors=None)
@@ -928,6 +935,9 @@ def cmd_export_papers(cfg: Config, args: argparse.Namespace) -> int:
 def cmd_export_errors(cfg: Config, args: argparse.Namespace) -> int:
     client = ensure_client(cfg)
     root = resolve_root(cfg, args)
+    root, _fallback_note = resolve_export_root(root)
+    if _fallback_note:
+        _log(args, _fallback_note.splitlines()[0])
     root.mkdir(parents=True, exist_ok=True)
     options = export_options(cfg, args)
     options.sheets = False  # 只要错题本
@@ -1038,6 +1048,9 @@ def cmd_export_reports(cfg: Config, args: argparse.Namespace) -> int:
         _log(args, "没有匹配到学情报告")
         return 1
     root = resolve_root(cfg, args)
+    root, _fallback_note = resolve_export_root(root)
+    if _fallback_note:
+        _log(args, _fallback_note.splitlines()[0])
     root.mkdir(parents=True, exist_ok=True)
     options = export_options(cfg, args)
     if getattr(args, "topics", True) is False:
@@ -1243,6 +1256,9 @@ def cmd_library(cfg: Config, args: argparse.Namespace) -> int:
         print(f"\n共 {len(rows)} 份。")
 
     root = Path(getattr(args, "out", "") or cfg.get("output_dir") or "out/paperlib")
+    root, _fallback_note = resolve_export_root(root)
+    if _fallback_note:
+        _log(args, _fallback_note.splitlines()[0])
     root.mkdir(parents=True, exist_ok=True)
     if getattr(args, "list_only", False):
         _log(args, f"（--list-only：只列清单，未下载；目录 {root}）")
