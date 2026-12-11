@@ -536,24 +536,17 @@ token 是 JWT，`status` 命令会显示到期时间（通常 24 小时）。过
 
 ## 下载
 
-- **绿色版（推荐，v3.1.1）**：[`v3.1.1`](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1.1) ——
-  `zhixue-downloader-v3.1.1-win64.zip`（90.9 MB），解压后双击 `zhixue-gui\zhixue-gui.exe`，
-  需要快捷方式就运行里面的 `创建快捷方式.cmd`
-- **安装版**：[`v3.1`](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1) ——
-  `zhixue-downloader-v3.1-setup.exe`（103.6 MB，单文件，部分安全软件会拦临时目录）
-- 历史版本：<http://localhost:3000/norden/zhixue-downloader/releases>
+- **最新（推荐）**：[`v3.1.2`](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1.2) ——
+  `zhixue-downloader-v3.1.2-win64.zip`（90.9 MB），**解压整个目录**后双击 `zhixue-gui\zhixue-gui.exe`。
+  sha256 `52f8a5b7c3458f16c3c3816063dcdd1a8f54e1260e8037257190852a20aea952`
+  修的是「打包版点『从 Chrome 自动获取』没反应」：登录态改用「双击 `打开登录窗口.cmd`」的方式取。
+- 历史版本：[v3.1.1](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1.1)｜
+  [v3.1](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1)｜
+  [v3.0](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.0)
+- 全部发布：<http://localhost:3000/norden/zhixue-downloader/releases>
 
-> v3.1.1 只换了打包方式：从「单文件 exe」改成「exe + `_internal` 目录」，
-> 启动时不再往 `%TEMP%` 解压 dll，解决 `Could not create temporary directory!`。
-> 功能与 v3.1 完全一致。
-
-校验值：
-
-```
-49325114a8897151dc8c844a57f19a12023a0ccb3ce285055383f7a533c87309  zhixue-downloader-v3.1.1-win64.zip
-820bdbe2935bff4ce4c2e24af1b16955564a71b7e05bb8a9b323f98c0edfe34e  zhixue-downloader-v3.1-setup.exe
-56ba25c62eb710dfa9c73329be645de23c9f07322169500790e73e330a9d9a7f  zhixue-downloader-v3.1-win64.zip
-```
+> v3.1 / v3.1.1 装的是 onefile 安装器，在装了火绒等安全软件的机器上会报
+> `Could not create temporary directory!`；请直接用 v3.1.2 绿色包。
 
 ## 版本 3.1（本次发布）
 
