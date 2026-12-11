@@ -523,17 +523,18 @@ token 是 JWT，`status` 命令会显示到期时间（通常 24 小时）。过
 
 ## 下载
 
-两个发布页现在提供的是**同一份修复版安装器**（`zhixue-downloader-v3.0-setup.exe`，sha256 `e9abb6a2…4653`）：
+- **安装版（推荐）**：[`v3.1`](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1) ——
+  `zhixue-downloader-v3.1-setup.exe`（103.6 MB），双击安装（可选目录/快捷方式、自带卸载、静默 `/S /DIR=…`）
+- **绿色版**：[`v3.1`](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1) ——
+  `zhixue-downloader-v3.1-win64.zip`（90.5 MB），解压即用
+- 历史版本：<http://localhost:3000/norden/zhixue-downloader/releases>
 
-- **安装版**：[`v3.0.1 发布页`](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.0.1) 或
-  [`v3.0 发布页`](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.0) —— 双击安装，
-  可选目录/桌面快捷方式、自带卸载、静默安装 `/S /DIR=…`
-- **绿色版**：[`v3.0 发布页`](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.0) 的
-  `zhixue-downloader-v3.0-win64.zip`，解压即用
-- 全部发布：<http://localhost:3000/norden/zhixue-downloader/releases>
+校验值：
 
-> 安装器在 2026-12-10 修了「快捷方式兜底脚本跑不起来」和「App Paths 登记报错」，
-> **应用本体与 v3.0 完全一致**；已装过 v3.0 的可直接覆盖安装，绿色版不用换。
+```
+820bdbe2935bff4ce4c2e24af1b16955564a71b7e05bb8a9b323f98c0edfe34e  zhixue-downloader-v3.1-setup.exe
+56ba25c62eb710dfa9c73329be645de23c9f07322169500790e73e330a9d9a7f  zhixue-downloader-v3.1-win64.zip
+```
 
 ## 版本 3.1（本次发布）
 
