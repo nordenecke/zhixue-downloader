@@ -32,6 +32,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import requests
 
+from . import http
+
 from .throttle import RiskStop, Throttle, TransientError, looks_like_rate_limit
 
 API_BASE = "https://api.zzclass.com/api-rr/secretpaper/zx"
@@ -116,7 +118,7 @@ class SecretPaperClient:
         self.ax_token = ax_token
         self.ax_ui = ax_ui
         self.timeout = timeout
-        self.session = requests.Session()
+        self.session = http.new_session()
         self.session.headers.update({
             "User-Agent": user_agent,
             "Accept": "application/json, text/plain, */*",

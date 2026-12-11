@@ -35,6 +35,7 @@ from tqdm import tqdm
 
 from zx.api import AuthError, ZhixueClient, ZhixueError, jwt_expiry
 from zx.chrome import ChromeError
+from zx import http
 from zx.config import Config
 from zx.htmlmd import set_math_display
 from zx.paths import resolve_root as resolve_export_root
@@ -47,7 +48,7 @@ from zx.labels import (
 from zx.throttle import RiskStop
 from zx.export import ExportOptions, export_exam, export_single_paper
 
-VERSION = "3.1.5"
+VERSION = "3.1.6"
 HEADERS_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
@@ -189,7 +190,7 @@ def download(file_data: Dict[str, Any], path: str, overwrite: bool = False) -> N
         print(f"{Path(path).name} 已保存。")
         return
 
-    response = requests.get(file_data["path"], stream=True, timeout=60)
+    response = http.get(file_data["path"], stream=True, timeout=60)
     response.raise_for_status()
     size = int(response.headers.get("content-length") or 0)
     print(f'正在下载：{file_data["path"]}')

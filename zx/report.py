@@ -22,6 +22,8 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import requests
+
+from . import http
 from requests.packages.urllib3.exceptions import InsecureRequestWarning
 
 requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
@@ -80,7 +82,7 @@ class ReportClient:
     token: str
     throttle: Optional[Throttle] = None
     timeout: float = 30.0
-    session: requests.Session = field(default_factory=requests.Session, repr=False)
+    session: requests.Session = field(default_factory=http.new_session, repr=False)
 
     def __post_init__(self) -> None:
         self.throttle = self.throttle or Throttle()

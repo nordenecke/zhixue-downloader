@@ -29,6 +29,8 @@ from urllib.parse import urlparse
 
 import requests
 
+from . import http
+
 # 下载失败（如 OSS 归档对象 403）时把会过期的签名图片链接换成提示文本
 _REMOTE_IMG_MD = re.compile(
     r"!\[[^\]]*\]\(\s*<?(https?://[^)\s>]+)>?[^)]*\)"
@@ -174,7 +176,7 @@ class ImageDownloader:
             concurrency=min(self.threads, 4),
             retries=2,
         )
-        self.session = requests.Session()
+        self.session = http.new_session()
         self.session.trust_env = False
         self.session.verify = False
         self._cache: Dict[str, Optional[Path]] = {}
