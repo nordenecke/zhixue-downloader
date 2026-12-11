@@ -75,19 +75,24 @@ def _trace(msg: str) -> None:
         pass
 
 
-def find_browser() -> Tuple[Path, str]:
-    """返回 (可执行文件, 名称)。优先 Chrome，其次 Edge。"""
-    for pattern, label in (
-        [(p, "Chrome") for p in CHROME_CANDIDATES] + [(p, "Edge") for p in EDGE_CANDIDATES]
-    ):
-        path = Path(os.path.expandvars(pattern))
-        if path.exists():
-            return path, label
-    raise ChromeError("没有找到 Chrome 或 Edge，请手动填写 token")
+BROWSER_LABELS = {"edge": "Edge", "chrome": "Chrome"}
 
 
-def default_profile_dir() -> Path:
-    return Path.home() / ".zhixue-downloader" / "chrome-profile"
+def find_browser(prefer: str = "edge") -> Tuple[Path, str]:
+    """返回 (可执行文件, 名称)。默认优先 Edge，其次 Chrome。"""
+    order = ["edge", "chrome"] if prefer != "chrome" else ["chrome", "edge"]
+    for name in order:
+        patterns = EDGE_CANDIDATES if name == "edge" else CHROME_CANDIDATES
+        for pattern in patterns:
+            path = Path(os.path.expandvars(pattern))
+            if path.exists():
+                return path, BROWSER_LABELS[name]
+    raise ChromeError("没有找到 Edge 或 Chrome，请手动填写 token")
+
+
+def default_profile_dir(browser: str = "edge") -> Path:
+    name = "chrome" if browser == "chrome" else "edge"
+    return Path.home() / ".zhixue-downloader" / f"{name}-profile"
 
 
 def free_port() -> int:
@@ -151,6 +156,41 @@ def _clean_env() -> dict:
     return env
 
 
+LOCK_HINTS = (
+    "Lock file can not be created",
+    "ProcessSingleton",
+    "Access is denied",
+    "Error code: 5",
+    "无法创建",
+)
+
+
+def _diagnose_browser_log(path: Path) -> str:
+    """把浏览器自己的 stderr 翻译成人话。"""
+    text = _read_tail(path, 2000)
+    low = text.lower()
+    if any(h.lower() in low for h in LOCK_HINTS):
+        return (
+            "浏览器无法在你给的配置目录里写锁文件（Error 5 = 拒绝访问）。\n"
+            "这是安全软件（火绒/Defender）拦了「本程序创建的子进程写用户目录」，"
+            "不是配置写错。两条路：\n"
+            "  a) 用『脚本启动 Edge 获取』——由你双击，浏览器不再是我们 exe 的子进程；\n"
+            "  b) 把本程序目录加入安全软件信任区，再点『从 Edge 获取』。"
+        )
+    if "profile" in low and "in use" in low:
+        return "配置目录正被另一个浏览器窗口占用，请先关掉那个窗口。"
+    return text or "（浏览器没有输出）"
+
+
+def _read_tail(path: Path, limit: int = 400) -> str:
+    try:
+        data = path.read_bytes()[-limit:]
+        text = data.decode("utf-8", errors="replace").strip()
+        return text or "（无输出）"
+    except OSError:
+        return "（无输出）"
+
+
 def _launch_via_shell(exe: Path, args: list, port: int) -> None:
     """借 ShellExecute（explorer）起浏览器。
 
@@ -186,9 +226,10 @@ def launch_chrome(
     url: str = ZHIXUE_URL,
     headless: bool = False,
     extra_args: Optional[list] = None,
+    browser: str = "edge",
 ) -> Tuple[subprocess.Popen, int]:
-    """启动一个带调试端口的浏览器实例。"""
-    exe, _ = find_browser()
+    """启动一个带调试端口的浏览器实例（默认 Edge）。"""
+    exe, label = find_browser(browser)
     port = port or free_port()
     profile_dir.mkdir(parents=True, exist_ok=True)
     if not clear_stale_lock(profile_dir):
@@ -212,8 +253,15 @@ def launch_chrome(
     creationflags = 0
     if sys.platform == "win32":
         creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    _trace(f"launch exe={exe} port={port} headless={headless} profile={profile_dir} url={url}")
+    _trace(f"launch browser={label} exe={exe} port={port} headless={headless} profile={profile_dir}")
     _trace(f"args={args}")
+    from .runtime import temp_dir
+
+    stderr_path = temp_dir() / f"browser-{port}.log"
+    try:
+        stderr_handle = open(stderr_path, "wb")  # noqa: SIM115 - 交给子进程持有
+    except OSError:
+        stderr_handle = subprocess.DEVNULL
     child_env = _clean_env()
     _trace(f"PATH(clean)={child_env.get('PATH','')[:120]}")
     if getattr(sys, "frozen", False) and os.environ.get("ZX_FORCE_HELPER") != "1":
@@ -224,12 +272,12 @@ def launch_chrome(
                 args,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=stderr_handle,
                 env=child_env,
                 creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
             )
             _trace(f"frozen: 直接启动 pid={process.pid}，等端口…")
-            if wait_for_debug_port(port, timeout=10.0):
+            if wait_for_debug_port(port, timeout=20.0):
                 _trace("frozen: 直接启动成功")
                 return process, port
             _trace("frozen: 直接启动后端口没就绪，改用脚本方式")
@@ -242,16 +290,14 @@ def launch_chrome(
         _launch_via_shell(exe, args, port)
         if not wait_for_debug_port(port, timeout=40.0):
             raise ChromeError(
-                "浏览器调试端口没有就绪（已尝试直接启动和脚本启动）。常见原因：\n"
-                "  1) 安全软件（火绒等）拦了未签名 exe 创建子进程 —— 把程序目录加入信任区；\n"
-                "  2) 该配置目录已被另一个浏览器窗口占用（先把窗口关掉）；\n"
-                "  3) 可改用 Edge（脚本会自动回退）。"
+                f"{label} 调试端口没有就绪（已尝试直接启动和脚本启动）。\n"
+                + _diagnose_browser_log(stderr_path)
             )
         return None, port
     process = subprocess.Popen(
         args,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=stderr_handle,
         creationflags=creationflags,
         env=child_env,
     )
@@ -438,15 +484,15 @@ def cookies_to_token(cookies: Dict[str, str]) -> Tuple[str, str]:
 FALLBACK_PORT = 9222
 
 
-def write_login_helper(profile: Path, port: int = FALLBACK_PORT) -> Path:
+def write_login_helper(profile: Path, port: int = FALLBACK_PORT, browser: str = "edge") -> Path:
     """打包版起不动浏览器时，生成一个双击即用的登录窗口脚本。"""
     from .runtime import temp_dir
 
     try:
-        exe, _label = find_browser()
+        exe, label = find_browser(browser)
     except ChromeError as exc:
-        raise ChromeError(f"没找到 Chrome/Edge（{exc}）") from exc
-    target = temp_dir() / "打开登录窗口.cmd"
+        raise ChromeError(f"没找到 Edge/Chrome（{exc}）") from exc
+    target = temp_dir() / f"打开登录窗口-{label}.cmd"
     body = (
         "@echo off\r\n"
         "chcp 65001 >nul\r\n"
@@ -459,14 +505,14 @@ def write_login_helper(profile: Path, port: int = FALLBACK_PORT) -> Path:
 
 
 def _try_existing_login(
-    profile: Path, log: Callable[[str], None], return_cookies: bool = False
+    profile: Path, log: Callable[[str], None], return_cookies: bool = False, browser: str = "edge"
 ):
     """用已有的持久化登录态静默换 token（无头浏览器，不弹窗）。
 
     成功返回 (token, uid)；未登录/失败返回 None。
     """
     try:
-        process, port = launch_chrome(profile, None, headless=True)
+        process, port = launch_chrome(profile, None, headless=True, browser=browser)
     except ChromeError as exc:
         log(f"静默检查跳过：{exc}")
         return None
@@ -501,10 +547,11 @@ def _login_via_helper(
     poll: float,
     should_stop: Optional[Callable[[], bool]],
     return_cookies: bool,
+    browser: str = "edge",
 ):
     """打包版专用：生成登录脚本 → 用户双击 → 轮询端口读 Cookie 换 token。"""
     try:
-        helper = write_login_helper(profile)
+        helper = write_login_helper(profile, browser=browser)
     except ChromeError as exc:
         raise ChromeError(f"生成登录脚本失败：{exc}") from exc
     log(f"已生成登录脚本：{helper}")
@@ -550,30 +597,37 @@ def ensure_login(
     should_stop: Optional[Callable[[], bool]] = None,
     reuse_session: bool = True,
     return_cookies: bool = False,
+    browser: str = "edge",
+    force_helper: bool = False,
 ) -> Any:
     """拿到 token，返回 (token, uid)。
 
-    ``reuse_session`` 为真时先无头复用已保存的登录态（秒回、不弹窗）；
-    没有可用登录态才打开一个可见窗口让用户登录。
+    默认优先 Edge；``force_helper`` 为真（或打包版自己起不动浏览器）时，
+    改为生成「打开登录窗口.cmd」交给用户双击。
     """
-    profile = Path(profile_dir) if profile_dir else default_profile_dir()
+    browser = "chrome" if browser == "chrome" else "edge"
+    label = BROWSER_LABELS[browser]
+    profile = Path(profile_dir) if profile_dir else default_profile_dir(browser)
     frozen = bool(getattr(sys, "frozen", False))
-    if frozen and os.environ.get("ZX_FORCE_HELPER") == "1":
-        # 只有显式要求时才直接走脚本；默认还是要先试着自己拉浏览器。
-        return _login_via_helper(profile, log, wait_seconds, poll, should_stop, return_cookies)
-    if reuse_session and not frozen:
-        # 打包版不做无头复用：万一安全软件拦了，白等一轮不如直接进可视阶段
-        cached = _try_existing_login(profile, log, return_cookies=return_cookies)
+    if force_helper or (frozen and os.environ.get("ZX_FORCE_HELPER") == "1"):
+        log(f"按脚本方式启动 {label}（双击生成的 cmd 后会自动继续）")
+        return _login_via_helper(
+            profile, log, wait_seconds, poll, should_stop, return_cookies, browser=browser
+        )
+    if reuse_session:
+        cached = _try_existing_login(profile, log, return_cookies=return_cookies, browser=browser)
         if cached:
             return cached
     try:
-        process, actual_port = launch_chrome(profile, port)
+        process, actual_port = launch_chrome(profile, port, browser=browser)
         own_browser = True
-        log(f"已打开浏览器（配置目录：{profile}），调试端口 {actual_port}")
+        log(f"已打开 {label}（配置目录：{profile}），调试端口 {actual_port}")
     except ChromeError as exc:
         if getattr(sys, "frozen", False):
             log(f"自动打开浏览器没成功（{exc}），改用脚本方式")
-            return _login_via_helper(profile, log, wait_seconds, poll, should_stop, return_cookies)
+            return _login_via_helper(
+                profile, log, wait_seconds, poll, should_stop, return_cookies, browser=browser
+            )
         raise
         # 打包版：安全软件常把「未签名 exe 起子进程」整条链路拦掉，
         # 改为生成一个脚本让用户双击，程序这边轮询固定端口读 Cookie。

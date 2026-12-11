@@ -91,6 +91,15 @@ def main() -> int:
     (BUNDLE / "make-shortcuts.ps1").write_bytes(b"\xef\xbb\xbf" + PS1.replace("\n", "\r\n").encode("utf-8"))
     (BUNDLE / "创建快捷方式.cmd").write_bytes(CMD.replace("\n", "\r\n").encode("utf-8"))
     (BUNDLE / "使用说明.txt").write_text(README, encoding="utf-8")
+    unblock = (
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "echo 解除从网上下载后带的「锁定」标记（否则首次运行可能弹 SmartScreen）…\r\n"
+        'powershell -NoProfile -Command "Get-ChildItem -LiteralPath \'%~dp0\' -Recurse -File | Unblock-File"\r\n'
+        "echo 完成。\r\n"
+        "pause\r\n"
+    )
+    (BUNDLE / "首次运行-解除锁定.cmd").write_bytes(unblock.encode("gbk", errors="replace"))
 
     docs = BUNDLE / "docs"
     docs.mkdir()

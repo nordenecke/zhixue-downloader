@@ -34,6 +34,7 @@ import requests
 from tqdm import tqdm
 
 from zx.api import AuthError, ZhixueClient, ZhixueError, jwt_expiry
+from zx.chrome import ChromeError
 from zx.config import Config
 from zx.htmlmd import set_math_display
 from zx.labels import (
@@ -45,7 +46,7 @@ from zx.labels import (
 from zx.throttle import RiskStop
 from zx.export import ExportOptions, export_exam, export_single_paper
 
-VERSION = "3.1.3"
+VERSION = "3.1.4"
 HEADERS_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
@@ -305,15 +306,34 @@ def ensure_client(cfg: Config, auto_chrome: bool = True) -> ZhixueClient:
 def cmd_login(cfg: Config, args: argparse.Namespace) -> int:
     from zx.chrome import default_profile_dir, ensure_login
 
-    profile = Path(str(cfg.get("chrome_profile") or "")).expanduser() if cfg.get("chrome_profile") else default_profile_dir()
-    print(f"浏览器配置目录：{profile}", flush=True)
-    print("先尝试复用已保存的登录态；若没有可用的，会打开浏览器让你登录（最多等 3 分钟）。", flush=True)
-    token, uid = ensure_login(
-        profile,
-        int(cfg.get("debug_port") or 0) or None,
-        log=lambda msg: print(f"  {msg}", flush=True),
-        wait_seconds=int(getattr(args, "wait", 180) or 180),
-    )
+    browser = "chrome" if getattr(args, "browser", "edge") == "chrome" else "edge"
+    label = "Chrome" if browser == "chrome" else "Edge"
+    force_helper = bool(getattr(args, "script", False))
+    profile = Path(str(cfg.get("chrome_profile") or "")).expanduser() if cfg.get("chrome_profile") else default_profile_dir(browser)
+    print(f"{label} 配置目录：{profile}", flush=True)
+    if force_helper:
+        print("按脚本方式：会生成一个 cmd，双击它登录后本程序自动继续。", flush=True)
+    else:
+        print("先尝试复用已保存的登录态；若没有可用的，会打开浏览器让你登录（最多等 3 分钟）。", flush=True)
+    try:
+        token, uid = ensure_login(
+            profile,
+            int(cfg.get("debug_port") or 0) or None,
+            log=lambda msg: print(f"  {msg}", flush=True),
+            wait_seconds=int(getattr(args, "wait", 180) or 180),
+            browser=browser,
+            force_helper=force_helper,
+        )
+    except ChromeError as exc:
+        print(f"登录失败：{exc}", flush=True)
+        print(
+            "换个方式再试：\n"
+            f"  1) .\\zhixue-cli.exe login --browser {browser} --script   # 生成 cmd，双击登录\n"
+            "  2) 或用 --browser chrome 换浏览器\n"
+            "  3) 或到 GUI 里点『手动填 Token』",
+            flush=True,
+        )
+        return 1
     cfg["token"], cfg["uid"] = token, uid
     cfg.save()
     print(f"登录态已保存：{describe_login(cfg)}", flush=True)
@@ -1333,8 +1353,14 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--ids-from", dest="ids_from", metavar="FILE|-",
                            help="从文件/stdin 读取要导出的 examId+paperId 清单（JSON 或 examId paperId）")
 
-    p_login = sub.add_parser("login", help="从本机 Chrome 自动获取登录态")
+    p_login = sub.add_parser("login", help="从本机 Edge/Chrome 获取登录态")
     p_login.add_argument("--wait", type=int, default=180, help="等待登录的秒数（默认 180）")
+    p_login.add_argument(
+        "--browser", choices=["edge", "chrome"], default="edge", help="用哪个浏览器取登录态（默认 Edge）"
+    )
+    p_login.add_argument(
+        "--script", action="store_true", help="生成登录脚本让你双击（打包版被安全软件拦截时用）"
+    )
     sub.add_parser("status", help="查看登录态与配置")
 
     add_common(sub.add_parser("exams", help="列出可下载的考试"))

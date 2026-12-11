@@ -6,7 +6,7 @@
 * **试卷库**：把所有考试的试卷摊平成一张表，挑哪份下哪份（原卷扫描 + 题目）。
 * **错题本**：只导出错题（题干/我的答案/正确答案/解析 + 图片）。
 
-顶部负责登录态：优先「从 Chrome 自动获取」，也可以手填 token。
+顶部负责登录态：优先「从 Edge 获取」，也可以手填 token。
 """
 
 from __future__ import annotations
@@ -321,8 +321,18 @@ class App(tk.Tk):
 
         box = ttk.Frame(frame)
         box.pack(side="right")
-        self.btn_login = ttk.Button(box, text="从 Chrome 自动获取", command=self.on_auto_login)
+        self.btn_login = ttk.Button(
+            box, text="从 Edge 获取", command=lambda: self.on_auto_login("edge")
+        )
         self.btn_login.pack(side="left", padx=4)
+        self.btn_login_script = ttk.Button(
+            box, text="脚本启动 Edge 获取", command=lambda: self.on_auto_login("edge", True)
+        )
+        self.btn_login_script.pack(side="left", padx=4)
+        self.btn_login_chrome = ttk.Button(
+            box, text="从 Chrome 获取", command=lambda: self.on_auto_login("chrome")
+        )
+        self.btn_login_chrome.pack(side="left", padx=(0, 4))
         self.btn_paste = ttk.Button(box, text="手动填 Token", command=self.on_paste_token)
         self.btn_paste.pack(side="left", padx=4)
         self.btn_check = ttk.Button(box, text="校验", command=self.on_check_token)
@@ -1240,12 +1250,12 @@ class App(tk.Tk):
                         "error",
                         f"⛔ 已自动停止：{exc}\n\n"
                         "为避免账号被限流/风控，本工具不会继续重试。\n"
-                        "· token 失效 → 点『从 Chrome 自动获取』或到「设置」重新抓包\n"
+                        "· token 失效 → 点『从 Edge 获取』或到「设置」重新抓包\n"
                         "· 请求过频 → 等几分钟再跑，或在「设置 → 请求限速」把间隔调大",
                     )
                 )
             except AuthError as exc:
-                self._queue.put(("error", f"登录态失效：{exc.message}\n请重新『从 Chrome 自动获取』"))
+                self._queue.put(("error", f"登录态失效：{exc.message}\n请重新『从 Edge 获取』"))
             except ZhixueError as exc:
                 self._queue.put(("error", f"接口错误：{exc.message}"))
             except Exception as exc:  # noqa: BLE001
@@ -1324,9 +1334,10 @@ class App(tk.Tk):
 
         self.run_task(work, "校验 token")
 
-    def on_auto_login(self) -> None:
+    def on_auto_login(self, browser: str = "edge", force_helper: bool = False) -> None:
+        label = "Chrome" if browser == "chrome" else "Edge"
         profile_text = self.profile_var.get().strip() if hasattr(self, "profile_var") else ""
-        profile = Path(profile_text) if profile_text else chrome_mod.default_profile_dir()
+        profile = Path(profile_text) if profile_text else chrome_mod.default_profile_dir(browser)
 
         def work() -> None:
             token, uid, cookies = chrome_mod.ensure_login(
@@ -1335,13 +1346,16 @@ class App(tk.Tk):
                 wait_seconds=600,
                 should_stop=self._cancel.is_set,
                 return_cookies=True,
+                browser=browser,
+                force_helper=force_helper,
             )
             self._queue.put(
                 ("login", (token, uid, str(cookies.get("tlsysSessionId") or "")))
             )
             self.log("登录成功，已自动填入 token")
 
-        self.run_task(work, "从 Chrome 获取登录态")
+        title = f"脚本启动 {label} 获取登录态" if force_helper else f"从 {label} 获取登录态"
+        self.run_task(work, title)
 
     def on_paste_token(self) -> None:
         dialog = tk.Toplevel(self)
