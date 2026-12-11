@@ -536,18 +536,17 @@ token 是 JWT，`status` 命令会显示到期时间（通常 24 小时）。过
 
 ## 下载
 
-- **最新（推荐）**：[`v3.1.3`](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1.3) ——
-  `zhixue-downloader-v3.1.3-win64.zip`（90.9 MB），解压整个目录后双击 `zhixue-gui\zhixue-gui.exe`。
-  sha256 `0683a47eb143aa19016d8c27267f94f6d5ff47294d4b1c11703dc62d33e2f1fe`
-  登录启动顺序改回「先自己拉浏览器（10 秒），起不来才退到双击脚本」，火绒退出/加白后是一键直连。
-- 历史版本：[v3.1.2](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1.2)｜
+- **最新**：[`v3.1.4`](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1.4) ——
+  `zhixue-downloader-v3.1.4-win64.zip`（90.9 MB），解压整个目录后双击 `zhixue-gui\zhixue-gui.exe`。
+  sha256 `4c72943fcbd1256f8ee18a861d6db5f13370732f03d73f94286008b8f6efe985`
+  - 首次运行若被 SmartScreen 拦：先跑包里的 `首次运行-解除锁定.cmd`（或右键属性勾「解除锁定」）
+  - 登录：`从 Edge 获取`（自己拉 Edge）/ `脚本启动 Edge 获取`（双击生成的 cmd）/
+    `从 Chrome 获取` / `手动填 Token`
+- 历史：[v3.1.3](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1.3)｜
+  [v3.1.2](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1.2)｜
   [v3.1.1](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1.1)｜
-  [v3.1](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1)｜
-  [v3.0](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.0)
+  [v3.1](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1)
 - 全部发布：<http://localhost:3000/norden/zhixue-downloader/releases>
-
-> v3.1 / v3.1.1 的 onefile 安装器在装了火绒等安全软件的机器上会报
-> `Could not create temporary directory!`；请一律用绿色包（v3.1.2 起）。
 
 ## 版本 3.1（本次发布）
 
