@@ -1,14 +1,26 @@
-"""打 v3.1.1 onedir 绿色包：dist/zhixue-downloader-v3.1.1-win64.zip"""
+"""打 onedir 绿色包：dist/zhixue-downloader-<版本>-win64.zip（版本取自源码）。"""
 
 from __future__ import annotations
 
 import hashlib
+import re
 import shutil
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-BUNDLE = ROOT / "dist" / "zhixue-downloader-v3.1.1"
+
+
+def _version() -> str:
+    text = (ROOT / "zhixue_downloader.py").read_text(encoding="utf-8", errors="ignore")
+    match = re.search(r'^VERSION\s*=\s*"([^"]+)"', text, re.M)
+    if not match:
+        raise SystemExit("读不到 VERSION")
+    return match.group(1)
+
+
+VERSION = _version()
+BUNDLE = ROOT / "dist" / f"zhixue-downloader-v{VERSION}"
 
 PS1 = r"""$ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -24,7 +36,7 @@ foreach ($pair in @(@($desktop, "智学网下载器"), @($start, "智学网下�
     $s.TargetPath = $exe
     $s.WorkingDirectory = Join-Path $here "zhixue-gui"
     $s.IconLocation = $exe
-    $s.Description = "智学网下载器 v3.1.1"
+    $s.Description = "智学网下载器"
     $s.Save()
     Write-Host "已创建 $lnk"
 }
@@ -85,7 +97,7 @@ def main() -> int:
     shutil.copy(ROOT / "docs" / "产品使用手册.md", docs / "产品使用手册.md")
     shutil.copy(ROOT / "docs" / "产品使用手册.pdf", docs / "产品使用手册.pdf")
 
-    zip_path = ROOT / "dist" / "zhixue-downloader-v3.1.1-win64.zip"
+    zip_path = ROOT / "dist" / f"zhixue-downloader-v{VERSION}-win64.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for f in sorted(BUNDLE.rglob("*")):
             if f.is_file():
