@@ -29,11 +29,28 @@ def probe_writable(path: Path) -> Tuple[bool, str]:
         return False, f"{exc.__class__.__name__}: {exc}"
 
 
+def program_dir() -> Path:
+    """程序所在目录：打包后是 exe 同级，源码运行是项目根。"""
+    import sys
+
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
 def fallback_root() -> Path:
-    """受保护目录写不了时的落脚点：本地应用数据目录。"""
+    """受保护目录写不了时的首选落脚点：程序同级的「导出」。"""
+    return program_dir() / "导出"
+
+
+def _fallback_candidates() -> list[Path]:
+    """按优先级给出回退候选：程序目录 → 本地应用数据 → 临时目录。"""
+    items = [fallback_root()]
     local = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or ""
-    base = Path(local) if local else Path.home() / ".zhixue-downloader"
-    return base / "zhixue-downloader" / "导出"
+    if local:
+        items.append(Path(local) / "zhixue-downloader" / "导出")
+    items.append(Path.home() / ".zhixue-downloader" / "导出")
+    return items
 
 
 def resolve_root(root: Path) -> Tuple[Path, Optional[str]]:
@@ -42,13 +59,17 @@ def resolve_root(root: Path) -> Tuple[Path, Optional[str]]:
     if ok:
         return Path(root), None
 
-    alt = fallback_root()
-    ok2, err2 = probe_writable(alt)
-    if ok2:
-        return alt, (
-            f"导出目录写不进去（{err}）。\n\n"
-            f"常见原因：安全软件（火绒/Defender）拦了未签名程序的写入。\n"
-            f"本次已自动改存到：{alt}\n\n"
-            "想存回原目录：把程序加入安全软件的信任区，或在导出时重新选一个目录。"
-        )
-    raise RuntimeError(f"导出目录不可写：{root}（{err}）；备用目录也不可用：{alt}（{err2}）")
+    errors = [f"{root}（{err}）"]
+    for alt in _fallback_candidates():
+        if alt == Path(root):
+            continue
+        ok2, err2 = probe_writable(alt)
+        if ok2:
+            return alt, (
+                f"导出目录写不进去（{err}）。\n\n"
+                "常见原因：安全软件（火绒/Defender）拦了未签名程序的写入。\n"
+                f"本次已自动改存到：{alt}\n\n"
+                "想存回原目录：把程序加入安全软件的信任区，或在导出时重新选一个目录。"
+            )
+        errors.append(f"{alt}（{err2}）")
+    raise RuntimeError("导出目录不可写：" + "；备用目录也不可用：".join(errors))

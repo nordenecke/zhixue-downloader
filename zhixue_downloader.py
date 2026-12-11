@@ -47,7 +47,7 @@ from zx.labels import (
 from zx.throttle import RiskStop
 from zx.export import ExportOptions, export_exam, export_single_paper
 
-VERSION = "3.1.4"
+VERSION = "3.1.5"
 HEADERS_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
@@ -338,6 +338,36 @@ def cmd_login(cfg: Config, args: argparse.Namespace) -> int:
     cfg["token"], cfg["uid"] = token, uid
     cfg.save()
     print(f"登录态已保存：{describe_login(cfg)}", flush=True)
+    return 0
+
+
+def cmd_selftest(cfg: Config, args: argparse.Namespace) -> int:
+    """诊断：打印进程身份与若干目录的可写性，排查 WinError 5。"""
+    import os
+    import sys
+
+    from zx.paths import fallback_root, probe_writable, resolve_root
+
+    print(f"可执行文件：{sys.executable}")
+    print(f"frozen：{bool(getattr(sys, 'frozen', False))}｜pid={os.getpid()}")
+    print(f"TMP={os.environ.get('TMP')}｜TEMP={os.environ.get('TEMP')}")
+    targets = [Path(args.dir)] if args.dir else [
+        cfg.output_dir,
+        Path.home() / "Documents" / "zx-selftest",
+        fallback_root(),
+    ]
+    for target in targets:
+        target = Path(target)
+        ok, err = probe_writable(target)
+        print(f"{'OK  ' if ok else 'FAIL'} {target}" + ("" if ok else f"  ← {err}"))
+    try:
+        root, note = resolve_root(Path(args.dir) if args.dir else cfg.output_dir)
+    except RuntimeError as exc:
+        print(f"不可写：{exc}")
+        return 1
+    print(f"最终会写到：{root}")
+    if note:
+        print(f"（发生过回退：{note}）")
     return 0
 
 
@@ -1378,6 +1408,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--script", action="store_true", help="生成登录脚本让你双击（打包版被安全软件拦截时用）"
     )
     sub.add_parser("status", help="查看登录态与配置")
+    st = sub.add_parser("selftest", help="检查某个目录能不能写（排查权限问题）")
+    st.add_argument("--dir", default="", help="要测试的目录；留空测默认导出目录")
 
     add_common(sub.add_parser("exams", help="列出可下载的考试"))
 
@@ -1491,6 +1523,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "export-papers": cmd_export_papers,
         "export-errors": cmd_export_errors,
         "library": cmd_library,
+        "selftest": cmd_selftest,
     }
     if command in handlers:
         return handlers[command](cfg, args)

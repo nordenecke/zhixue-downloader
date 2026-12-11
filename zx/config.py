@@ -123,6 +123,11 @@ class Config(dict):
         raw = str(self.get("output_dir") or "").strip()
         if raw:
             return Path(raw).expanduser()
+        import sys
+
+        if getattr(sys, "frozen", False):
+            # 打包版默认写程序目录：安全软件常拦未签名 exe 写「文档」
+            return Path(sys.executable).resolve().parent / "导出"
         return Path.home() / "Documents" / "智学网导出"
 
     def masked_token(self) -> str:
