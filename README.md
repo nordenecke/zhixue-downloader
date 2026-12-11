@@ -485,6 +485,19 @@ paperlib/
 2. **手动填 token**：GUI 顶部「手动填 Token」，或直接改 `zhixue_config.json` 的 `token` 字段。
 3. **老办法**：从浏览器开发者工具里抄 `ui` / `tlsysSessionId`（token 现在也可用网页登录态换）。
 
+**打包版（exe）的特殊情况**：安全软件常把「未签名 exe 创建子进程」整条链路拦掉
+（本机火绒实测：从 exe 里起 Chrome 一律以 `0x80000003` 退出，而同一个 `.cmd` 手动双击却正常）。
+所以 exe 里点「从 Chrome 自动获取」时**不再尝试自动拉浏览器**，而是：
+
+1. 在 `tmp\` 下生成 `打开登录窗口.cmd`，日志里打印完整路径；
+2. 你双击它，在弹出的窗口里登录智学网；
+3. 程序轮询 `127.0.0.1:9222` 读 Cookie → 自动换 token 并保存。
+
+> 想恢复「一点就开」：给 exe 做代码签名，或把程序目录加进安全软件白名单。
+> 源码方式（`python zhixue_downloader.py login`）不受影响。
+> 这也是 `%TEMP%` 不可用时 `tempfile` 报 `No usable temporary directory found` 的同一个根因——
+> 程序启动时会把临时目录切到 exe 同级 `tmp\`（`zx/runtime.py`），pandoc/Chrome 子进程跟着受益。
+
 token 是 JWT，`status` 命令会显示到期时间（通常 24 小时）。过期后重跑 `login` 即可。
 
 > `export-exam --id` 既接受完整 `examId`，也接受 `exams` 列表里显示的 8 位前缀（如 `--id 88bd480f`）。

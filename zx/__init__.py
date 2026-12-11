@@ -10,5 +10,11 @@
 - ``gui``     图形界面
 """
 
-__version__ = "3.1.1"
+__version__ = "3.1.2"
 __all__ = ["__version__"]
+
+# 进程一启动就把临时目录修好：部分安全软件会拦未签名 exe 写 %TEMP%，
+# 不修的话 tempfile / 子进程（pandoc、chrome）会直接报错。
+from .runtime import ensure_writable_temp  # noqa: E402
+
+ensure_writable_temp()

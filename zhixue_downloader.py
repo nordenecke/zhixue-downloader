@@ -45,7 +45,7 @@ from zx.labels import (
 from zx.throttle import RiskStop
 from zx.export import ExportOptions, export_exam, export_single_paper
 
-VERSION = "3.1.1"
+VERSION = "3.1.2"
 HEADERS_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
@@ -306,17 +306,17 @@ def cmd_login(cfg: Config, args: argparse.Namespace) -> int:
     from zx.chrome import default_profile_dir, ensure_login
 
     profile = Path(str(cfg.get("chrome_profile") or "")).expanduser() if cfg.get("chrome_profile") else default_profile_dir()
-    print(f"浏览器配置目录：{profile}")
-    print("先尝试复用已保存的登录态；若没有可用的，会打开浏览器让你登录（最多等 3 分钟）。")
+    print(f"浏览器配置目录：{profile}", flush=True)
+    print("先尝试复用已保存的登录态；若没有可用的，会打开浏览器让你登录（最多等 3 分钟）。", flush=True)
     token, uid = ensure_login(
         profile,
         int(cfg.get("debug_port") or 0) or None,
-        log=lambda msg: print(f"  {msg}"),
+        log=lambda msg: print(f"  {msg}", flush=True),
         wait_seconds=int(getattr(args, "wait", 180) or 180),
     )
     cfg["token"], cfg["uid"] = token, uid
     cfg.save()
-    print(f"登录态已保存：{describe_login(cfg)}")
+    print(f"登录态已保存：{describe_login(cfg)}", flush=True)
     return 0
 
 

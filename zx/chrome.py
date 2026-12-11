@@ -62,6 +62,19 @@ class ChromeError(RuntimeError):
     pass
 
 
+
+def _trace(msg: str) -> None:
+    """ZX_TRACE=<file> 时把关键步骤写文件（排查冻结 exe 用）。"""
+    path = os.environ.get("ZX_TRACE")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+    except OSError:
+        pass
+
+
 def find_browser() -> Tuple[Path, str]:
     """返回 (可执行文件, 名称)。优先 Chrome，其次 Edge。"""
     for pattern, label in (
@@ -84,11 +97,17 @@ def free_port() -> int:
 
 
 def _http_json(port: int, path: str, timeout: float = 2.0):
+    import urllib.error
     import urllib.request
 
     url = f"http://127.0.0.1:{port}{path}"
-    with urllib.request.urlopen(url, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        # 端口没开、连不上、返回不是 JSON —— 统一当成「还没就绪」，
+        # 否则 socket 层的 TimeoutError 会直接穿透调用方。
+        raise ChromeError(f"调试端口 {port} 未就绪：{exc}") from exc
 
 
 def wait_for_debug_port(port: int, timeout: float = 25.0) -> bool:
@@ -100,6 +119,65 @@ def wait_for_debug_port(port: int, timeout: float = 25.0) -> bool:
         except Exception:  # noqa: BLE001
             time.sleep(0.4)
     return False
+
+
+
+
+def _clean_env() -> dict:
+    """给浏览器一个干净的 PATH。
+
+    PyInstaller 会把打包目录（sys._MEIPASS / _internal）塞进 PATH，
+    子进程 chrome.exe 会误加载我们 bundle 里的同名 DLL，表现为启动即崩
+    （退出码 0x80000003 / STATUS_BREAKPOINT，调试端口永不就绪）。
+    """
+    import sys as _sys
+
+    env = os.environ.copy()
+    bundle = getattr(_sys, "_MEIPASS", None)
+    if not bundle:
+        return env
+    target = Path(bundle).resolve()
+    parts = []
+    for item in env.get("PATH", "").split(os.pathsep):
+        if not item:
+            continue
+        try:
+            if Path(item).resolve() == target:
+                continue
+        except OSError:
+            pass
+        parts.append(item)
+    env["PATH"] = os.pathsep.join(parts)
+    return env
+
+
+def _launch_via_shell(exe: Path, args: list, port: int) -> None:
+    """借 ShellExecute（explorer）起浏览器。
+
+    某些安全软件只放行「已签名父进程」创建子进程：从打包后的 exe 直接
+    Popen(chrome) 会被静默拦掉（进程一闪即退、调试端口永不 ready），
+    交给 explorer 启动则正常。这里写一个一次性 .cmd 再 os.startfile。
+    """
+    from .runtime import temp_dir
+
+    bat = temp_dir() / f"zx-chrome-{port}.cmd"
+    quoted = " ".join(f'"{a}"' if " " in str(a) else str(a) for a in args)
+    body = '@echo off\r\nstart "" ' + quoted.replace("%", "%%") + "\r\n"
+    bat.write_bytes(body.encode("mbcs", errors="replace"))
+    # 优先让 cmd.exe 去起（cmd 已签名，安全软件一般放行它的子进程）；
+    # 不行再退回 ShellExecute。
+    try:
+        subprocess.Popen(
+            ["cmd", "/c", str(bat)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        )
+    except OSError:
+        try:
+            os.startfile(str(bat))  # noqa: S606 - 执行的是本进程刚写的脚本
+        except OSError as exc:
+            raise ChromeError(f"启动浏览器失败：{exc}") from exc
 
 
 def launch_chrome(
@@ -134,24 +212,56 @@ def launch_chrome(
     creationflags = 0
     if sys.platform == "win32":
         creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    process = subprocess.Popen(
-        args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags
-    )
-    if not wait_for_debug_port(port):
-        # 端口偶尔要 1~2 秒才就绪；再给一次机会
-        clear_stale_lock(profile_dir)
-        kill_browser(process)
-        process = subprocess.Popen(
-            args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags
-        )
-        if not wait_for_debug_port(port):
-            kill_browser(process)
+    _trace(f"launch exe={exe} port={port} headless={headless} profile={profile_dir} url={url}")
+    _trace(f"args={args}")
+    child_env = _clean_env()
+    _trace(f"PATH(clean)={child_env.get('PATH','')[:120]}")
+    if getattr(sys, "frozen", False):
+        # 打包后的 exe 直接 Popen(chrome) 会被安全软件拦掉（chrome 启动即崩，
+        # 退出码 0x80000003，调试端口永不就绪）；改由 explorer 启动，稳定。
+        _trace("frozen: 直接用 shell 启动浏览器")
+        _launch_via_shell(exe, args, port)
+        if not wait_for_debug_port(port, timeout=40.0):
             raise ChromeError(
-                "浏览器调试端口没有就绪。常见原因：\n"
+                "浏览器调试端口没有就绪（已尝试由系统启动）。常见原因：\n"
                 "  1) 该配置目录已被另一个浏览器窗口占用（先把窗口关掉）；\n"
                 "  2) 安全软件拦截了 --remote-debugging-port；\n"
                 "  3) 可改用 Edge（脚本会自动回退）。"
             )
+        return None, port
+    process = subprocess.Popen(
+        args,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+        env=child_env,
+    )
+    _trace(f"popen ok pid={process.pid}")
+    if not wait_for_debug_port(port):
+        _trace(f"port not ready after first launch; rc={process.poll()}")
+        # 端口偶尔要 1~2 秒才就绪；再给一次机会
+        clear_stale_lock(profile_dir)
+        kill_browser(process)
+        process = subprocess.Popen(
+            args,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+            env=_clean_env(),
+        )
+        if not wait_for_debug_port(port):
+            _trace("second direct launch failed; retry through shell")
+            kill_browser(process)
+            # 安全软件可能只放行「已签名父进程」创建子进程：改由 explorer 启动
+            _launch_via_shell(exe, args, port)
+            if not wait_for_debug_port(port, timeout=30.0):
+                raise ChromeError(
+                    "浏览器调试端口没有就绪。常见原因：\n"
+                    "  1) 该配置目录已被另一个浏览器窗口占用（先把窗口关掉）；\n"
+                    "  2) 安全软件拦截了 --remote-debugging-port 或子进程创建；\n"
+                    "  3) 可改用 Edge（脚本会自动回退）。"
+                )
+            process = None
     return process, port
 
 
@@ -210,6 +320,23 @@ def clear_stale_lock(profile_dir: Path) -> bool:
         except OSError:
             pass
     return True
+
+
+
+def stop_browser(process, port: int = 0) -> None:
+    """关掉浏览器：优先 taskkill 进程树；如果进程是经 ShellExecute 起的（拿不到句柄），
+    就走 CDP 的 Browser.close。"""
+    kill_browser(process)
+    if process is None and port:
+        try:
+            info = _http_json(port, "/json/version", timeout=3.0)
+            ws_url = info.get("webSocketDebuggerUrl")
+            if ws_url and websocket is not None:
+                ws = websocket.create_connection(ws_url, timeout=4.0, suppress_origin=True)
+                ws.send(json.dumps({"id": 1, "method": "Browser.close"}))
+                ws.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def kill_browser(process: Optional[subprocess.Popen] = None) -> None:
@@ -289,6 +416,29 @@ def cookies_to_token(cookies: Dict[str, str]) -> Tuple[str, str]:
     return token, uid
 
 
+FALLBACK_PORT = 9222
+
+
+def write_login_helper(profile: Path, port: int = FALLBACK_PORT) -> Path:
+    """打包版起不动浏览器时，生成一个双击即用的登录窗口脚本。"""
+    from .runtime import temp_dir
+
+    try:
+        exe, _label = find_browser()
+    except ChromeError as exc:
+        raise ChromeError(f"没找到 Chrome/Edge（{exc}）") from exc
+    target = temp_dir() / "打开登录窗口.cmd"
+    body = (
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        f'start "" "{exe}" --remote-debugging-port={port} '
+        f'--user-data-dir="{profile}" --no-first-run --no-default-browser-check '
+        "https://www.zhixue.com/htm-vessel/\r\n"
+    )
+    target.write_bytes(body.encode("mbcs", errors="replace"))
+    return target
+
+
 def _try_existing_login(
     profile: Path, log: Callable[[str], None], return_cookies: bool = False
 ):
@@ -304,9 +454,12 @@ def _try_existing_login(
     try:
         time.sleep(1.5)
         cookies = cdp_get_cookies(port)
+        _trace(f"reuse: cookie keys={sorted(cookies)}")
         if not cookies.get("tlsysSessionId"):
+            _trace("reuse: 没有 tlsysSessionId，跳过")
             return None
         user = fetch_current_user(cookies)
+        _trace(f"reuse: getCurrentUser={user}")
         if not user:
             return None
         log(f"复用已登录会话：{user.get('name') or user.get('id')}")
@@ -318,8 +471,56 @@ def _try_existing_login(
         log(f"静默获取 token 失败：{exc}")
         return None
     finally:
-        kill_browser(process)
+        stop_browser(process, port)
 
+
+
+def _login_via_helper(
+    profile: Path,
+    log: Callable[[str], None],
+    wait_seconds: float,
+    poll: float,
+    should_stop: Optional[Callable[[], bool]],
+    return_cookies: bool,
+):
+    """打包版专用：生成登录脚本 → 用户双击 → 轮询端口读 Cookie 换 token。"""
+    try:
+        helper = write_login_helper(profile)
+    except ChromeError as exc:
+        raise ChromeError(f"生成登录脚本失败：{exc}") from exc
+    log(f"已生成登录脚本：{helper}")
+    log(f"请双击运行它，在弹出的窗口里登录智学网；本程序会读取 {FALLBACK_PORT} 端口（最多等 {int(wait_seconds)} 秒）")
+
+    deadline = time.time() + wait_seconds
+    last_message = 0.0
+    while time.time() < deadline:
+        if should_stop and should_stop():
+            raise ChromeError("已取消")
+        cookies: Dict[str, str] = {}
+        try:
+            cookies = cdp_get_cookies(FALLBACK_PORT)
+        except Exception:  # noqa: BLE001 - 浏览器还没起来/端口没开都算正常
+            pass
+        if cookies.get("tlsysSessionId"):
+            try:
+                user = fetch_current_user(cookies)
+            except Exception:  # noqa: BLE001
+                user = None
+            if user:
+                log(f"已检测到登录用户：{user.get('name') or user.get('id')}，正在换 token …")
+                token, uid = cookies_to_token(cookies)
+                log("token 获取成功")
+                if return_cookies:
+                    return token, str(user.get("id") or uid), cookies
+                return token, str(user.get("id") or uid)
+        now = time.time()
+        if now - last_message > 10:
+            last_message = now
+            log("等待登录脚本启动并登录…")
+        time.sleep(poll)
+    raise ChromeError(
+        f"等待登录超时。请双击 {helper} 登录后重试，或把 Chrome 加进安全软件白名单"
+    )
 
 def ensure_login(
     profile_dir: Optional[Path] = None,
@@ -337,12 +538,29 @@ def ensure_login(
     没有可用登录态才打开一个可见窗口让用户登录。
     """
     profile = Path(profile_dir) if profile_dir else default_profile_dir()
+    frozen = bool(getattr(sys, "frozen", False))
+    if frozen:
+        # 打包版：安全软件常把「未签名 exe 起子进程」整条链路拦掉，
+        # 直接给用户双击脚本，省掉两次注定失败的 40 秒等待。
+        return _login_via_helper(profile, log, wait_seconds, poll, should_stop, return_cookies)
     if reuse_session:
         cached = _try_existing_login(profile, log, return_cookies=return_cookies)
         if cached:
             return cached
-    process, actual_port = launch_chrome(profile, port)
-    log(f"已打开浏览器（配置目录：{profile}），调试端口 {actual_port}")
+    try:
+        process, actual_port = launch_chrome(profile, port)
+        own_browser = True
+        log(f"已打开浏览器（配置目录：{profile}），调试端口 {actual_port}")
+    except ChromeError as exc:
+        if not getattr(sys, "frozen", False):
+            raise
+        # 打包版：安全软件常把「未签名 exe 起子进程」整条链路拦掉，
+        # 改为生成一个脚本让用户双击，程序这边轮询固定端口读 Cookie。
+        log(f"自动启动浏览器失败：{exc}")
+        helper = write_login_helper(profile)
+        log(f"请双击运行：{helper}")
+        log(f"在弹出的窗口里登录智学网，本程序会读取 {FALLBACK_PORT} 端口（最多等 {int(wait_seconds)} 秒）")
+        process, actual_port, own_browser = None, FALLBACK_PORT, False
     try:
         deadline = time.time() + wait_seconds
         last_message = 0.0
@@ -351,7 +569,7 @@ def ensure_login(
                 raise ChromeError("已取消")
             try:
                 cookies = cdp_get_cookies(actual_port)
-            except ChromeError as exc:
+            except Exception as exc:  # noqa: BLE001 - 端口未就绪/浏览器刚起都很常见
                 log(f"读取 Cookie 失败：{exc}")
                 cookies = {}
             # 注意：未登录访客也会拿到匿名 tlsysSessionId，不能用它判断登录成功
@@ -379,7 +597,8 @@ def ensure_login(
             time.sleep(poll)
         raise ChromeError("等待登录超时，请登录后重试")
     finally:
-        kill_browser(process)
+        if own_browser:
+            stop_browser(process, actual_port)
 
 
 def cookies_from_running(port: int = 9222) -> Tuple[str, str]:
