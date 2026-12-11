@@ -548,19 +548,28 @@ token 是 JWT，`status` 命令会显示到期时间（通常 24 小时）。过
 
 ---
 
-## 下载
+## 运行方式（推荐 bat + 本机 Python）
 
-- **最新**：[`v3.1.4`](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1.4) ——
-  `zhixue-downloader-v3.1.4-win64.zip`（90.9 MB），解压整个目录后双击 `zhixue-gui\zhixue-gui.exe`。
-  sha256 `4c72943fcbd1256f8ee18a861d6db5f13370732f03d73f94286008b8f6efe985`
-  - 首次运行若被 SmartScreen 拦：先跑包里的 `首次运行-解除锁定.cmd`（或右键属性勾「解除锁定」）
-  - 登录：`从 Edge 获取`（自己拉 Edge）/ `脚本启动 Edge 获取`（双击生成的 cmd）/
-    `从 Chrome 获取` / `手动填 Token`
-- 历史：[v3.1.3](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1.3)｜
-  [v3.1.2](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1.2)｜
-  [v3.1.1](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1.1)｜
-  [v3.1](http://localhost:3000/norden/zhixue-downloader/releases/tag/v3.1)
-- 全部发布：<http://localhost:3000/norden/zhixue-downloader/releases>
+未签名的 exe 会被安全软件拦「写用户目录 / 起子进程」，表现为到处 `WinError 5`、
+浏览器起不来。所以默认改成用本机的 python.exe 跑源码，依赖放在 `vendor/`：
+
+```
+zhixue-downloader-v<版本>-portable/
+├─ start-gui.bat      双击打开图形界面
+├─ start-cli.bat      命令行（start-cli.bat status / login / export-reports …）
+├─ install-deps.bat   首次或升级后跑一次（把依赖装进 vendor\）
+├─ vendor\            依赖（requests / tqdm / websocket-client / Pillow / pymupdf）
+├─ zx\ + zhixue_downloader.py
+└─ docs\              使用手册
+```
+
+要求：本机有 Python 3.10+（安装时勾「Add python.exe to PATH」）。
+
+- 打包：`python build_portable.py` → `dist/zhixue-downloader-v<版本>-portable.zip`
+- exe 方式仍保留（`python build_exe.py`），但只建议在没有安全软件拦截的机器上使用；
+  PyInstaller 产物会被拦 `%TEMP%` 解包与子进程创建。
+
+## 旧版下载（exe，仅作历史参考）
 
 ## 版本 3.1（本次发布）
 

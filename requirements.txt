@@ -1,0 +1,5 @@
+# 运行依赖（源码 / bat 启动方式）
+requests>=2.31
+tqdm>=4.66
+websocket-client>=1.7
+Pillow>=10.0
