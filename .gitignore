@@ -19,5 +19,6 @@ probe/cap/
 # 打包产物
 build/
 dist/
+dist_onedir/
 # 安装器内置载荷（构建时从 dist 的 zip 复制，勿提交）
 installer/payload.zip

@@ -13,6 +13,7 @@ pandoc / Chrome 属于**运行期外部依赖**，不打进 exe，见 README「�
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sys
 
@@ -25,6 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
+DIST_ONEDIR = ROOT / "dist_onedir"
 BUILD = ROOT / "build"
 
 # 只跟「抓包/开发」有关的模块，不打进发布包
@@ -60,14 +62,15 @@ def build(target: str) -> Path:
     if not script.exists():
         raise SystemExit(f"入口脚本不存在：{script}")
 
+    onedir = os.environ.get("ZX_ONEDIR") == "1"
     args = [
         str(script),
         "--name", spec["name"],
-        "--onefile",
+        "--onedir" if onedir else "--onefile",
         "--console" if spec["console"] else "--windowed",
         "--noconfirm",
         "--clean",
-        "--distpath", str(DIST),
+        "--distpath", str(DIST_ONEDIR if onedir else DIST),
         "--workpath", str(BUILD / target),
         "--specpath", str(BUILD),
         "--log-level", "WARN",
@@ -78,11 +81,16 @@ def build(target: str) -> Path:
     print(f"[build] 打包 {spec['name']}（入口 {spec['script']}）…")
     started = time.time()
     pyinstaller_run(args)
-    exe = DIST / f"{spec['name']}.exe"
+    out_dir = DIST_ONEDIR if onedir else DIST
+    exe = out_dir / (f"{spec['name']}.exe" if not onedir else str(Path(spec["name"]) / f"{spec['name']}.exe"))
     if not exe.exists():
         raise SystemExit(f"打包失败：没有生成 {exe}")
-    size = exe.stat().st_size / 1024 / 1024
-    print(f"[ok] {exe.name}  {size:.1f} MB  {time.time() - started:.0f}s")
+    if onedir:
+        total = sum(f.stat().st_size for f in exe.parent.rglob("*") if f.is_file()) / 1024 / 1024
+        print(f"[ok] {exe.parent.name}/  {total:.1f} MB  {time.time() - started:.0f}s")
+    else:
+        size = exe.stat().st_size / 1024 / 1024
+        print(f"[ok] {exe.name}  {size:.1f} MB  {time.time() - started:.0f}s")
     return exe
 
 
