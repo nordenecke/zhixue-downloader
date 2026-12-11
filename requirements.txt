@@ -1,5 +1,12 @@
 # 运行依赖（源码 / bat 启动方式）
+# 注意：install-deps.bat 用 --no-deps 安装，所以这里把间接依赖也列全，
+# 避免 pip 去解析本机已有环境（会刷一堆与我们无关的 conflicts）。
 requests>=2.31
+certifi>=2023.5.7
+charset-normalizer>=2,<4
+idna>=2.5,<4
+urllib3>=1.26,<3
 tqdm>=4.66
+colorama>=0.4
 websocket-client>=1.7
 Pillow>=10.0

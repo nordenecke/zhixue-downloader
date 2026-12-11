@@ -11,15 +11,19 @@ if not defined PY (
   pause
   exit /b 1
 )
-echo Installing dependencies into vendor\ (first run takes 1-2 minutes)...
-%PY% -m pip install -r requirements.txt -r requirements-pdf.txt --target "%~dp0vendor" --upgrade --disable-pip-version-check
-if errorlevel 1 (
-  echo.
-  echo [!] Install failed. Try a mirror:
-  echo     %PY% -m pip install -r requirements.txt -r requirements-pdf.txt --target "%~dp0vendor" -i https://pypi.tuna.tsinghua.edu.cn/simple
-  pause
-  exit /b 1
-)
+echo Installing dependencies into vendor\ ...
 echo.
-echo Done. Now double-click start-gui.bat
+%PY% -q -m pip install --no-deps --upgrade --disable-pip-version-check --target "%~dp0vendor" -r requirements.txt -r requirements-pdf.txt
+if errorlevel 1 goto fail
+echo.
+echo OK - dependencies installed into vendor\
+echo Now double-click start-gui.bat
 pause
+exit /b 0
+
+:fail
+echo.
+echo [!] Install failed. If it is a network problem, try:
+echo     %PY% -q -m pip install --no-deps --upgrade --target "%~dp0vendor" -r requirements.txt -r requirements-pdf.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+pause
+exit /b 1

@@ -48,9 +48,11 @@ def copy_tree(src: Path, dst: Path) -> None:
 def main() -> int:
     ver = version()
     folder_name = f"zhixue-downloader-v{ver}-portable"
-    out_dir = DIST / folder_name
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
+    # 先在 out/ 里组装，再整体复制到 dist/，避免删不掉被锁的 vendor\*.pyd
+    BUILD = ROOT / "out" / "portable_build"
+    if BUILD.exists():
+        shutil.rmtree(BUILD, ignore_errors=True)
+    out_dir = BUILD / folder_name
     out_dir.mkdir(parents=True, exist_ok=True)
 
     copy_tree(ROOT, out_dir)
