@@ -1,19 +1,24 @@
 @echo off
+setlocal enabledelayedexpansion
 chcp 65001 >nul
-setlocal
 for %%I in ("%~dp0.") do set "HERE=%%~fI"
 cd /d "%HERE%"
 set "PYTHONPATH=%HERE%\vendor;%PYTHONPATH%"
 if not exist "%HERE%\logs" mkdir "%HERE%\logs"
 set "LOG=%HERE%\logs\launch-%RANDOM%.log"
 
-if not exist "%HERE%\zhixue_downloader.py" (
+set "MISSING="
+for %%F in ("zhixue_downloader.py" "zx\gui.py" "zx\report.py" "vendor\requests\__init__.py" "start-cli.bat") do (
+  if not exist "%HERE%\%%~F" set "MISSING=!MISSING! %%~F"
+)
+if defined MISSING (
   echo.
-  echo [!] 这个目录里没有 zhixue_downloader.py：
+  echo [错误] 解压不完整，缺少这些文件/目录：
+  echo      %MISSING%
+  echo.
   echo     当前目录：%HERE%
-  echo     常见原因：只解压了一层 / 只拷了 start-gui.bat / 压缩包没解压直接双击。
-  echo     把整个 zip 解压到一个文件夹，确认里面有：
-  echo       zhixue_downloader.py   zx\   vendor\   start-gui.bat
+  echo     压缩包里本来都有，缺了通常是解压被中断（安全软件拦截/解压工具报错）。
+  echo     请退出安全软件或换 7-Zip，重新把整个 zip 完整解压到一个空文件夹。
   echo.
   dir /b "%HERE%" 2>nul
   echo.

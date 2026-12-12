@@ -607,6 +607,13 @@ zhixue-downloader-v<版本>-portable/
 
 要求：本机有 Python 3.10+（安装时勾「Add python.exe to PATH」）。
 
+**解压后发现缺文件？** 如果 `start-gui.bat` 提示「解压不完整，缺少 zhixue_downloader.py / zx\ …」，
+说明解压被中断了（安全软件拦截、解压工具报错、只拖出一部分），压缩包本身是齐的：
+
+1. 换 7-Zip 或 Windows 自带「全部解压缩」，解压到**空文件夹**；
+2. 解压前先退出火绒/360 的实时防护，或把解压目录加白；
+3. 确认这四样都在：`zhixue_downloader.py`、`zx\`、`vendor\`、`start-gui.bat`。
+
 - 打包：`python build_portable.py` → `dist/zhixue-downloader-v<版本>-portable.zip`
 - exe 方式仍保留（`python build_exe.py`），但只建议在没有安全软件拦截的机器上使用；
   PyInstaller 产物会被拦 `%TEMP%` 解包与子进程创建。
