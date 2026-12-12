@@ -810,3 +810,10 @@ python probe/app_api_probe.py --cap probe/cap/<抓包目录>
 | 想最稳 | — | 用 Python **3.12 或 3.13**，依赖全有现成轮子 |
 
 `install-deps.bat` 现在会：装依赖 → 删除 charset_normalizer 的编译扩展（强制纯 Python）→ `import requests, PIL, tqdm, websocket` 验证，失败会打印处理建议。
+
+### 换 Python 版本时注意（2026-12-12）
+
+- `vendor\` 里的二进制是按**某个 Python 小版本**编译的（如 `cp314`），换解释器后必须重跑一次 `install-deps.bat` 让它重装对应轮子。
+- Windows 的 `py -3` 默认选**已安装的最高版本**：装了 3.14 再装 3.13，`py -3` 仍然走 3.14。
+  本工具的启动脚本已改为优先 `py -3.13` → `py -3.12` → `py -3`；手工跑命令时请显式写 `py -3.13`。
+- 想彻底避免歧义：卸载 3.14，或设用户环境变量 `PY_PYTHON=3.13`。

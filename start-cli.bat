@@ -4,8 +4,17 @@ for %%I in ("%~dp0.") do set "HERE=%%~fI"
 cd /d "%HERE%"
 set "PYTHONPATH=%HERE%\vendor;%PYTHONPATH%"
 
+rem prefer 3.13/3.12 (binary wheels are stable there); fall back to whatever py -3 gives
 set "PY="
-where py >nul 2>&1 && set "PY=py -3"
+where py >nul 2>&1 && (
+  py -3.13 -c "import sys" >nul 2>&1
+  if not errorlevel 1 set "PY=py -3.13"
+  if not defined PY (
+    py -3.12 -c "import sys" >nul 2>&1
+    if not errorlevel 1 set "PY=py -3.12"
+  )
+  if not defined PY set "PY=py -3"
+)
 if not defined PY (
   where python >nul 2>&1 && set "PY=python"
 )
