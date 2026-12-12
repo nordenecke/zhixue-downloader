@@ -48,7 +48,7 @@ from zx.labels import (
 from zx.throttle import RiskStop
 from zx.export import ExportOptions, export_exam, export_single_paper
 
-VERSION = "3.1.12"
+VERSION = "3.1.13"
 HEADERS_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
@@ -1329,6 +1329,54 @@ def cmd_library(cfg: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_doctor(cfg: Config, args: argparse.Namespace) -> int:
+    """启动前自检：Python / tkinter / 依赖 / 目录 / 配置，失败就打印原因。"""
+    import platform
+    import tempfile
+
+    print("== 环境自检 ==")
+    print(f"Python   {platform.python_version()} ({sys.executable})")
+    print(f"程序目录 {Path(__file__).resolve().parent}")
+    ok = True
+
+    try:
+        import tkinter as tk
+
+        root = tk.Tk()
+        root.withdraw()
+        print(f"tkinter  {tk.TkVersion}")
+        root.destroy()
+    except Exception as exc:  # noqa: BLE001
+        ok = False
+        print(f"tkinter  ✗ 不可用：{exc!r}")
+        print("         这个 Python 没带 tkinter，请换用 python.org 的完整安装包")
+
+    try:
+        import requests  # noqa: F401
+        import PIL  # noqa: F401
+        print("依赖     requests / Pillow 可导入")
+    except Exception as exc:  # noqa: BLE001
+        ok = False
+        print(f"依赖     ✗ 导入失败：{exc!r}")
+        print("         先跑一次 install-deps.bat")
+
+    for label, path in (("配置目录", Path(cfg.path).parent if cfg.path else Path.cwd()),
+                        ("导出目录", Path(cfg.output_dir)),
+                        ("临时目录", Path(tempfile.gettempdir()))):
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            probe = path / ".zx-probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            print(f"{label}   {path}（可写）")
+        except Exception as exc:  # noqa: BLE001
+            ok = False
+            print(f"{label}   ✗ {path}：{exc!r}")
+
+    print("== 自检" + ("通过 ==" if ok else "失败 =="))
+    return 0 if ok else 1
+
+
 def cmd_gui(cfg: Config, args: argparse.Namespace) -> int:
     from zx.gui import main as gui_main
 
@@ -1348,6 +1396,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--config", help="配置文件路径（默认 ./zhixue_config.json）")
     parser.add_argument("--gui", action="store_true", help="打开图形界面")
+    parser.add_argument("--doctor", action="store_true", help="启动前自检（Python/tkinter/依赖/目录）")
     parser.add_argument("-v", "--version", action="version", version=f"智学网下载器 {VERSION}")
 
     th = parser.add_argument_group("限速（防封号）")
@@ -1507,6 +1556,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if math_display is None:
         math_display = cfg.get("math_display", True)
     set_math_display(bool(math_display))
+
+    if getattr(args, "doctor", False):
+        return cmd_doctor(cfg, args)
 
     if getattr(args, "gui", False):
         return cmd_gui(cfg, args)

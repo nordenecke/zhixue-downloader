@@ -2248,12 +2248,40 @@ class App(tk.Tk):
         self.destroy()
 
 
+def _trace(msg: str) -> None:
+    """界面启动痕迹：窗口没出现时靠这个日志判断卡在哪一步。"""
+    try:
+        import traceback
+        from .config import app_dir
+
+        base = app_dir() / "logs"
+        base.mkdir(parents=True, exist_ok=True)
+        with (base / "gui.log").open("a", encoding="utf-8") as fp:
+            fp.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
+            if msg.startswith("EXC"):
+                fp.write(traceback.format_exc() + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main(config: Optional[Config] = None) -> int:
-    enable_dpi_awareness()
-    config = config or Config.load()
-    app = App(config)
-    app.mainloop()
-    return 0
+    _trace(f"start python={sys.version.split()[0]} exe={sys.executable}")
+    try:
+        enable_dpi_awareness()
+        config = config or Config.load()
+        _trace(f"config={config.path}")
+        app = App(config)
+        app.update_idletasks()
+        _trace(
+            f"window created {app.winfo_width()}x{app.winfo_height()}"
+            f" tk={app.tk.call('info', 'patchlevel')}"
+        )
+        app.mainloop()
+        _trace("mainloop exit")
+        return 0
+    except BaseException:  # noqa: BLE001
+        _trace("EXC")
+        raise
 
 
 if __name__ == "__main__":
