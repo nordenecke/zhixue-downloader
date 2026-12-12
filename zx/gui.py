@@ -1156,7 +1156,7 @@ class App(tk.Tk):
         ttk.Label(
             tab,
             text="这里的设置影响「导出」与「登录」；导出目录选完立即生效，其余改完点底部常驻条的「保存设置」。"
-            "导出时仍会再让你选一次目录（选「是」才会改成默认）。",
+            "导出时直接用这里的目录，不再弹选择框。",
             style="Hint.TLabel",
             wraplength=int(980 * self.scale),
             justify="left",
@@ -1199,7 +1199,7 @@ class App(tk.Tk):
             return line
 
         # ---- 1 导出位置 ----
-        box = card("1　导出位置", "默认放这里；每次导出前还会问你一次，选「是」才改默认。")
+        box = card("1　导出位置", "导出都写到这里；点「浏览…」选完立即生效。")
         line = row(box)
         ttk.Entry(line, textvariable=self.dir_var).pack(side="left", fill="x", expand=True)
         ttk.Button(line, text="浏览…", width=8, command=self.choose_output_dir).pack(side="left", padx=6)
