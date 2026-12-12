@@ -85,6 +85,23 @@ def main() -> int:
     check("保存格式", cfg.formats == ["json", "docx"], str(cfg.formats))
     check("保存目录树开关", cfg.get("tree_dirs") is False)
 
+    print("[3b] 常驻操作条与恢复默认")
+    app.notebook.select(5)
+    app.update()
+    check("保存条在可见区", bool(app.settings_hint.winfo_ismapped()))
+    app.config_data["token"] = "keep-me"
+    app.json_var.set(False)
+    app.md_var.set(False)
+    app.docx_var.set(True)
+    app.delay_min_var.set(0.2)
+    app.on_reset_defaults()
+    app.update()
+    check("恢复默认：JSON 回来了", app.json_var.get() is True)
+    check("恢复默认：Word 取消", app.docx_var.get() is False)
+    check("恢复默认：间隔复位", abs(float(app.delay_min_var.get()) - 0.35) < 1e-6)
+    check("恢复默认：保留 token", app.config_data.get("token") == "keep-me")
+    check("恢复默认：提示更新", "恢复默认" in app.settings_hint.cget("text"))
+
     print("[4] 依赖式按钮状态")
     check("考试导出初始禁用", str(app.btn_export_exams.cget("state")) == "disabled")
     check("试卷导出初始禁用", str(app.btn_export_papers.cget("state")) == "disabled")

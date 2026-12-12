@@ -1130,14 +1130,32 @@ class App(tk.Tk):
         canvas.bind_all("<MouseWheel>", lambda e: wheel(e) if wrap.winfo_ismapped() else None)
         return inner
 
+    def _build_settings_bar(self, parent) -> None:
+        """设置页底部的常驻操作条（不随内容滚动）。"""
+        bar = ttk.Frame(parent, padding=(12, 6, 12, 8))
+        bar.pack(side="bottom", fill="x")
+        ttk.Separator(bar, orient="horizontal").pack(fill="x", pady=(0, 6))
+        line = ttk.Frame(bar)
+        line.pack(fill="x")
+        ttk.Button(line, text="保存设置", command=self.save_settings, width=12).pack(side="left")
+        ttk.Button(line, text="恢复默认", command=self.on_reset_defaults, width=10).pack(
+            side="left", padx=8
+        )
+        ttk.Button(line, text="打开导出目录", command=self.open_output_dir).pack(side="left")
+        self.settings_hint = ttk.Label(line, text="改动需要点「保存设置」", style="Hint.TLabel")
+        self.settings_hint.pack(side="right")
+
     def _build_settings_tab(self) -> None:
         outer = ttk.Frame(self.notebook)
         self.notebook.add(outer, text="  设置  ")
+        bar = ttk.Frame(outer)
+        bar.pack(side="bottom", fill="x")
+        self._build_settings_bar(bar)
         tab = self._scrollable(outer)
 
         ttk.Label(
             tab,
-            text="这里的设置影响「导出」与「登录」；改完点最下面的「保存设置」。"
+            text="这里的设置影响「导出」与「登录」；改完点底部常驻条的「保存设置」。"
             "导出时仍会再让你选一次目录（选「是」才会改成默认）。",
             style="Hint.TLabel",
             wraplength=int(980 * self.scale),
@@ -1262,10 +1280,6 @@ class App(tk.Tk):
             style="Hint.TLabel",
         ).pack(anchor="w")
 
-        btns = ttk.Frame(tab)
-        btns.pack(fill="x", pady=(2, 0))
-        ttk.Button(btns, text="保存设置", command=self.save_settings).pack(side="left")
-        ttk.Button(btns, text="打开导出目录", command=self.open_output_dir).pack(side="left", padx=8)
 
     def _build_status(self) -> None:
         frame = ttk.Frame(self, padding=(10, 4, 10, 8))
@@ -2122,6 +2136,50 @@ class App(tk.Tk):
         self.config_data.save()
         self.log(f"已提取试卷库 token（{token[:12]}…），AX-UI={ui}，已保存")
 
+    def _config_to_vars(self) -> None:
+        """把 config 里的值回填到设置页控件。"""
+        cfg = self.config_data
+        self.dir_var.set(str(cfg.output_dir))
+        self.json_var.set("json" in cfg.formats)
+        self.md_var.set("md" in cfg.formats)
+        self.docx_var.set("docx" in cfg.formats)
+        self.pdf_var.set("pdf" in cfg.formats)
+        self.tree_var.set(bool(cfg.get("tree_dirs", True)))
+        self.math_display_var.set(bool(cfg.get("math_display", True)))
+        self.images_var.set(bool(cfg.get("download_images")))
+        self.threads_var.set(int(cfg.get("image_threads") or 6))
+        self.delay_min_var.set(float(cfg.get("throttle_min_delay") or 0.35))
+        self.delay_max_var.set(float(cfg.get("throttle_max_delay") or 1.1))
+        self.concurrency_var.set(int(cfg.get("throttle_concurrency") or 2))
+        self.retries_var.set(int(cfg.get("throttle_retries") or 4))
+        self.profile_var.set(str(cfg.get("chrome_profile") or ""))
+        self.ax_token_var.set(str(cfg.get("axToken") or ""))
+        self.ax_ui_var.set(str(cfg.get("axId") or ""))
+
+    def on_reset_defaults(self) -> None:
+        """把「导出/限速/浏览器」这些设置恢复默认（保留账号 token 与导出目录）。"""
+        if not messagebox.askyesno(
+            APP_TITLE,
+            "把下面这些恢复成默认值？\n\n"
+            "· 导出格式与内容（JSON+Markdown、含图片/原卷/错题本）\n"
+            "· 目录结构、公式排版\n"
+            "· 网络与限速（间隔 0.35~1.1、并发 2、重试 4）\n"
+            "· 浏览器配置目录\n\n"
+            "账号（token / UID）、导出目录、试卷库 AT 不会被清空。",
+        ):
+            return
+        from .config import DEFAULTS
+
+        keep = ("uid", "token", "tlsysSessionId", "output_dir", "axToken", "axId")
+        for key, value in DEFAULTS.items():
+            if key in keep:
+                continue
+            self.config_data[key] = list(value) if isinstance(value, list) else value
+        self._config_to_vars()
+        self.log("设置已恢复默认（账号与导出目录保留），记得点「保存设置」")
+        if hasattr(self, "settings_hint"):
+            self.settings_hint.configure(text="已恢复默认，尚未保存")
+
     def save_settings(self) -> None:
         self.config_data["output_dir"] = self.dir_var.get().strip()
         formats = []
@@ -2151,7 +2209,17 @@ class App(tk.Tk):
         if hasattr(self, "ax_token_var"):
             self.config_data["axToken"] = self.ax_token_var.get().strip()
             self.config_data["axId"] = self.ax_ui_var.get().strip()
-        target = self.config_data.save()
+        from datetime import datetime
+
+        try:
+            target = self.config_data.save()
+        except OSError as exc:  # 只读目录 / 杀软拦截
+            if hasattr(self, "settings_hint"):
+                self.settings_hint.configure(text="保存失败（改动仅本次生效）")
+            self.log(f"设置保存失败：{exc}")
+            return
+        if hasattr(self, "settings_hint"):
+            self.settings_hint.configure(text="已保存 " + datetime.now().strftime("%H:%M:%S"))
         self.log(f"设置已保存：{target}")
 
     def open_output_dir(self) -> None:
