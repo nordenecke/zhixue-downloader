@@ -141,6 +141,7 @@ class CheckTree(ttk.Frame):
         self._payload: Dict[str, Any] = {}
         self._hidden: set = set()
         self.tree.bind("<Button-1>", self._on_click, add="+")
+        self.tree.bind("<space>", self._on_space, add="+")
         self.tree.bind("<Motion>", self._on_motion, add="+")
         self.on_change: Optional[Callable[[], None]] = None
         #: (iid, "#列号") -> True 表示已处理，别再做默认动作
@@ -212,6 +213,26 @@ class CheckTree(ttk.Frame):
         if self.on_change is not None:
             self.on_change()
 
+    def is_checked(self, iid: str) -> bool:
+        return self._values.get(iid, {}).get("sel") == "☑"
+
+    def toggle_selected(self) -> int:
+        """空格键：把表格里高亮选中的行整体取反，返回处理行数。"""
+        iids = [i for i in self.tree.selection() if i in self._values]
+        if not iids:
+            return 0
+        flag = not all(self.is_checked(i) for i in iids)
+        for iid in iids:
+            self.update_row(iid, sel="☑" if flag else "☐")
+        if self.on_change is not None:
+            self.on_change()
+        return len(iids)
+
+    def _on_space(self, _event):
+        if self.toggle_selected():
+            return "break"
+        return None
+
     # -- 事件 ---------------------------------------------------------------
     def column_id(self, key: str) -> str:
         """列 key → Treeview 的 "#n" 标识。"""
@@ -266,6 +287,7 @@ class App(tk.Tk):
         self._cancel = threading.Event()
         self._stop = False
         self._login_proc = None
+        self._select_pairs: List[Tuple[Any, Any, bool]] = []
 
         self.scale = enable_dpi_awareness()
         self.title(APP_TITLE)
@@ -416,9 +438,8 @@ class App(tk.Tk):
         self.year_box.bind("<<ComboboxSelected>>", lambda _e: None)
         self.btn_load_exams = ttk.Button(bar, text="加载考试", command=self.on_load_exams)
         self.btn_load_exams.pack(side="left", padx=(8, 0))
-        ttk.Button(bar, text="全选", command=lambda: self.exam_tree.set_all(True)).pack(
-            side="left", padx=(8, 0)
-        )
+        self.btn_select_exams = ttk.Button(bar, text="全选")
+        self.btn_select_exams.pack(side="left", padx=(8, 0))
         ttk.Button(bar, text="反选", command=self.exam_tree_invert).pack(side="left", padx=2)
         self.btn_export_exams = ttk.Button(
             bar, text="导出选中", command=self.on_export_exams, state="disabled"
@@ -439,6 +460,8 @@ class App(tk.Tk):
             scale=self.scale,
         )
         self.exam_tree.pack(fill="both", expand=True)
+        self.exam_tree.on_change = self.refresh_exam_counts
+        self._register_select(self.btn_select_exams, self.exam_tree, False)
 
     def exam_tree_invert(self) -> None:
         self.exam_tree.invert()
@@ -493,10 +516,11 @@ class App(tk.Tk):
         entry = ttk.Entry(row2, textvariable=self.paper_filter, width=16)
         entry.pack(side="left")
         entry.bind("<KeyRelease>", lambda _e: self.apply_paper_filter())
-        ttk.Button(
-            row2, text="全选(当前筛选)", command=lambda: self.paper_tree.set_all(True, True)
-        ).pack(side="left", padx=6)
-        ttk.Button(row2, text="清空选择", command=lambda: self.paper_tree.set_all(False)).pack(side="left")
+        self.btn_select_papers = ttk.Button(row2, text="全选(当前筛选)")
+        self.btn_select_papers.pack(side="left", padx=6)
+        ttk.Button(row2, text="反选", command=lambda: self.paper_tree.invert(True)).pack(
+            side="left", padx=(0, 6)
+        )
         self.btn_export_papers = ttk.Button(
             row2, text="导出选中试卷", command=self.on_export_papers, state="disabled"
         )
@@ -520,6 +544,7 @@ class App(tk.Tk):
             scale=self.scale,
         )
         self.paper_tree.on_change = self.refresh_counts
+        self._register_select(self.btn_select_papers, self.paper_tree, True)
         self.paper_tree.on_cell_click = self._on_paper_cell
         self.paper_tree.pack(fill="both", expand=True)
 
@@ -577,10 +602,11 @@ class App(tk.Tk):
         self.lib_filter = tk.StringVar()
         ttk.Label(row2, text="关键词").pack(side="left", padx=(10, 2))
         ttk.Entry(row2, textvariable=self.lib_filter, width=14).pack(side="left")
-        ttk.Button(
-            row2, text="全选(当前筛选)", command=lambda: self.lib_tree.set_all(True, True)
-        ).pack(side="left", padx=6)
-        ttk.Button(row2, text="清空选择", command=lambda: self.lib_tree.set_all(False)).pack(side="left")
+        self.btn_select_library = ttk.Button(row2, text="全选(当前筛选)")
+        self.btn_select_library.pack(side="left", padx=6)
+        ttk.Button(row2, text="反选", command=lambda: self.lib_tree.invert(True)).pack(
+            side="left", padx=(0, 6)
+        )
         self.btn_export_library = ttk.Button(
             row2, text="导出选中试卷", command=self.on_export_library, state="disabled"
         )
@@ -606,6 +632,8 @@ class App(tk.Tk):
             scale=self.scale,
         )
         self.lib_tree.on_change = self.refresh_library_count
+        if hasattr(self, "btn_select_library"):
+            self._register_select(self.btn_select_library, self.lib_tree, True)
         self.lib_tree.on_cell_click = self._on_library_cell
         self.lib_tree.pack(fill="both", expand=True)
 
@@ -812,6 +840,7 @@ class App(tk.Tk):
         total = len(self.lib_rows)
         selected = self.lib_tree.checked_count() if total else 0
         self.lib_count.configure(text=f"共 {total} 份 · 已选 {selected}")
+        self._sync_select_buttons()
         if hasattr(self, "btn_export_library"):
             self.btn_export_library.configure(state="normal" if total else "disabled")
 
@@ -866,6 +895,7 @@ class App(tk.Tk):
                     self.set_status(f"下载试卷 {i}/{total}"),
                 ),
                 should_stop=self._cancel.is_set,
+                duplicate=str(self.config_data.get("duplicate_policy") or "overwrite"),
             )
             write_index(root, index, {
                 "省份": "" if province_name == ALL_VALUE else province_name,
@@ -912,10 +942,11 @@ class App(tk.Tk):
         entry = ttk.Entry(row2, textvariable=self.report_filter, width=18)
         entry.pack(side="left")
         entry.bind("<KeyRelease>", lambda _e: self.apply_report_filter())
-        ttk.Button(
-            row2, text="全选(当前筛选)", command=lambda: self.report_tree.set_all(True, True)
-        ).pack(side="left", padx=6)
-        ttk.Button(row2, text="清空选择", command=lambda: self.report_tree.set_all(False)).pack(side="left")
+        self.btn_select_reports = ttk.Button(row2, text="全选(当前筛选)")
+        self.btn_select_reports.pack(side="left", padx=6)
+        ttk.Button(row2, text="反选", command=lambda: self.report_tree.invert(True)).pack(
+            side="left", padx=(0, 6)
+        )
         self.btn_export_reports = ttk.Button(
             row2, text="导出选中报告", command=self.on_export_reports, state="disabled"
         )
@@ -937,6 +968,7 @@ class App(tk.Tk):
             scale=self.scale,
         )
         self.report_tree.on_change = self.refresh_report_counts
+        self._register_select(self.btn_select_reports, self.report_tree, True)
         self.report_tree.on_cell_click = self._on_report_cell
         self.report_tree.pack(fill="both", expand=True)
 
@@ -1003,6 +1035,7 @@ class App(tk.Tk):
             text=f"显示 {kept} / {total} 份 · 已选 {self.report_tree.checked_count()}"
         )
         self._sync_dependency_state()
+        self._sync_select_buttons()
         if hasattr(self, "btn_export_reports"):
             self.btn_export_reports.configure(state="normal" if total else "disabled")
 
@@ -1029,6 +1062,7 @@ class App(tk.Tk):
 
             total = len(items)
             ok = 0
+            skipped = 0
             client = ReportClient(self.config_data.token, throttle=Throttle.from_config(self.config_data))
             for index, item in enumerate(items, 1):
                 if self._cancel.is_set():
@@ -1040,6 +1074,9 @@ class App(tk.Tk):
                 try:
                     report = build_report(client, item, log=lambda m: self.log("  " + m))
                     result = export_report(report, root, options, log=lambda m: self.log("  " + m))
+                    if getattr(result, "skipped", False):
+                        skipped += 1
+                        continue
                     ok += 1
                     self.log(f"  ✓ {name} → {result.folder}")
                 except RiskStop as exc:
@@ -1048,7 +1085,9 @@ class App(tk.Tk):
                 except Exception as exc:  # noqa: BLE001
                     self.log(f"  ✗ {name}：{exc}")
             self.set_progress(total, total)
-            self.log(f"{title}结束：成功 {ok}/{total}，目录 {root}")
+            self.log(f"{title}结束：成功 {ok}，跳过 {skipped}，共 {total}；目录 {root}")
+            if ok and total > 1:
+                self.after(0, self._clear_report_selection)
 
         self.run_task(work, title)
 
@@ -1084,6 +1123,9 @@ class App(tk.Tk):
             side="left", padx=8
         )
         ttk.Button(bar, text="全选有错题", command=self.select_with_topics).pack(side="left", padx=6)
+        ttk.Button(bar, text="反选", command=lambda: self.error_tree.invert(True)).pack(
+            side="left", padx=(0, 6)
+        )
         self.btn_export_errors = ttk.Button(
             bar, text="导出选中错题本", command=self.on_export_errorbooks, state="disabled"
         )
@@ -1204,6 +1246,16 @@ class App(tk.Tk):
         ttk.Entry(line, textvariable=self.dir_var).pack(side="left", fill="x", expand=True)
         ttk.Button(line, text="浏览…", width=8, command=self.choose_output_dir).pack(side="left", padx=6)
         ttk.Button(line, text="打开", width=6, command=self.open_output_dir).pack(side="left")
+        line2 = row(box)
+        ttk.Label(line2, text="重复导出").pack(side="left")
+        self.duplicate_var = tk.StringVar(value="overwrite")
+        for value, text in (("overwrite", "覆盖"), ("skip", "跳过")):
+            ttk.Radiobutton(
+                line2, text=text, value=value, variable=self.duplicate_var
+            ).pack(side="left", padx=(10, 0))
+        ttk.Label(
+            line2, text="同名考试/试卷/报告目录已存在时：覆盖=重下一遍，跳过=保留原样", style="Hint.TLabel"
+        ).pack(side="left", padx=(12, 0))
 
         # ---- 2 导出格式 ----
         box = card("2　导出格式", "Word / PDF 需要本机装有 pandoc 与 Chrome，缺失时会自动降级。")
@@ -1631,9 +1683,30 @@ class App(tk.Tk):
             errorbooks=errorbooks,
             threads=int(self.threads_var.get() or 6),
             tree=bool(self.tree_var.get()),
+            duplicate=str(getattr(self, "duplicate_var", None).get() if hasattr(self, "duplicate_var") else self.config_data.get("duplicate_policy") or "overwrite"),
             grade=str((self.profile or {}).get("gradeName") or ""),
             region=str((self.profile or {}).get("schoolCity") or (self.profile or {}).get("areaName") or ""),
         )
+
+    def _clear_exam_selection(self) -> None:
+        self.exam_tree.set_all(False, False)
+        self.refresh_exam_counts()
+
+    def _clear_paper_selection(self) -> None:
+        self.paper_tree.set_all(False, False)
+        self.refresh_counts()
+
+    def _clear_error_selection(self) -> None:
+        self.error_tree.set_all(False, False)
+        self.refresh_counts()
+
+    def _clear_report_selection(self) -> None:
+        self.report_tree.set_all(False, False)
+        self.refresh_report_counts()
+
+    def _clear_library_selection(self) -> None:
+        self.lib_tree.set_all(False, False)
+        self.refresh_library_count()
 
     def on_export_exams(self) -> None:
         iids = self.exam_tree.checked()
@@ -1652,6 +1725,7 @@ class App(tk.Tk):
         def work() -> None:
             total = len(exams)
             successes = 0
+            skipped = 0
             for index, exam in enumerate(exams, 1):
                 if self._cancel.is_set():
                     self.log("已中止")
@@ -1660,12 +1734,17 @@ class App(tk.Tk):
                 self.set_status(f"导出考试 {index}/{total}")
                 try:
                     result = export_exam(self._client(), exam, root, options, log=self.log)
-                    successes += 1
-                    self.log(f"  ✓ {result.summary}")
+                    if getattr(result, "skipped", False):
+                        skipped += 1
+                    else:
+                        successes += 1
+                        self.log(f"  ✓ {result.summary}")
                 except ZhixueError as exc:
                     self.log(f"  ✗ {exam.get('examName')}：{exc.message}")
             self.set_progress(total, total)
-            self.log(f"考试导出结束：成功 {successes}/{total}，目录 {root}")
+            self.log(f"考试导出结束：成功 {successes}，跳过 {skipped}，共 {total}；目录 {root}")
+            if successes:
+                self.after(0, self._clear_exam_selection)
 
         self.run_task(work, "导出考试")
 
@@ -1836,16 +1915,47 @@ class App(tk.Tk):
             except Exception:  # noqa: BLE001
                 pass
 
+    # -- 选区：全选/全部取消、反选、数量同步 -----------------------------
+    def _register_select(self, btn, tree, visible_only: bool = True) -> None:
+        self._select_pairs.append((btn, tree, visible_only))
+        btn.configure(command=lambda: self._toggle_select_all(btn, tree, visible_only))
+
+    def _toggle_select_all(self, btn, tree, visible_only: bool) -> None:
+        targets = tree.visible_iids() if visible_only else tree.all_iids()
+        if not targets:
+            return
+        all_on = all(tree.is_checked(i) for i in targets)
+        tree.set_all(not all_on, visible_only)
+        self._sync_select_buttons()
+
+    def _sync_select_buttons(self) -> None:
+        for btn, tree, visible_only in getattr(self, "_select_pairs", []):
+            targets = tree.visible_iids() if visible_only else tree.all_iids()
+            all_on = bool(targets) and all(tree.is_checked(i) for i in targets)
+            text = "全部取消" if all_on else ("全选(当前筛选)" if visible_only else "全选")
+            try:
+                btn.configure(text=text)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def refresh_exam_counts(self) -> None:
+        self.exam_count.configure(
+            text=f"共 {len(self.exams)} 场 · 已选 {self.exam_tree.checked_count()}"
+        )
+        self._sync_select_buttons()
+
     def refresh_counts(self) -> None:
         self._sync_dependency_state()
         shown_paper = len(self.paper_tree.visible_iids())
         self.paper_count.configure(
             text=f"显示 {shown_paper} / {len(self.paper_rows)} 份 · 已选 {self.paper_tree.checked_count()}"
         )
+        self._sync_select_buttons()
         shown_error = len(self.error_tree.visible_iids())
         self.error_count.configure(
             text=f"显示 {shown_error} / {len(self.paper_rows)} 份 · 已选 {self.error_tree.checked_count()}"
         )
+        self._sync_select_buttons()
 
     def subject_values(self) -> List[str]:
         """已加载试卷里出现过的科目 + 「全部科目」，按 SUBJECT_ORDER 排序。"""
@@ -1929,9 +2039,12 @@ class App(tk.Tk):
         return True
 
     def _export_items(self, items, root: Path, options: ExportOptions, title: str) -> None:
+        single = len(items) == 1
+
         def work() -> None:
             total = len(items)
             ok = 0
+            skipped = 0
             for index, (exam, paper) in enumerate(items, 1):
                 if self._cancel.is_set():
                     self.log("已中止")
@@ -1943,12 +2056,24 @@ class App(tk.Tk):
                     result = export_single_paper(
                         self._client(), exam, paper, root, options, log=self.log
                     )
+                    if getattr(result, "skipped", False):
+                        skipped += 1
+                        continue
                     ok += 1
                     self.log(f"  ✓ {label}：{result.summary}")
                 except ZhixueError as exc:
                     self.log(f"  ✗ {label}：{exc.message}")
             self.set_progress(total, total)
-            self.log(f"{title}结束：成功 {ok}/{total}，目录 {root}")
+            if "错题本" in title:
+                done = f"{title}结束：成功 {ok}，跳过 {skipped}，共 {total}；目录 {root}"
+            else:
+                done = f"{title}结束：成功 {ok}，跳过 {skipped}，共 {total}；目录 {root}"
+            self.log(done)
+            if ok and not single:
+                if "错题本" in title:
+                    self.after(0, self._clear_error_selection)
+                else:
+                    self.after(0, self._clear_paper_selection)
 
         self.run_task(work, title)
 
@@ -2137,6 +2262,8 @@ class App(tk.Tk):
         self.math_display_var.set(bool(cfg.get("math_display", True)))
         self.images_var.set(bool(cfg.get("download_images")))
         self.threads_var.set(int(cfg.get("image_threads") or 6))
+        if hasattr(self, "duplicate_var"):
+            self.duplicate_var.set(str(cfg.get("duplicate_policy") or "overwrite"))
         self.delay_min_var.set(float(cfg.get("throttle_min_delay") or 0.35))
         self.delay_max_var.set(float(cfg.get("throttle_max_delay") or 1.1))
         self.concurrency_var.set(int(cfg.get("throttle_concurrency") or 2))
@@ -2186,6 +2313,8 @@ class App(tk.Tk):
         set_math_display(bool(self.math_display_var.get()))
         self.config_data["download_images"] = bool(self.images_var.get())
         self.config_data["image_threads"] = int(self.threads_var.get() or 6)
+        if hasattr(self, "duplicate_var"):
+            self.config_data["duplicate_policy"] = str(self.duplicate_var.get() or "overwrite")
         profile_raw = self.profile_var.get().strip()
         try:
             if profile_raw and Path(profile_raw).expanduser().resolve() == Path(

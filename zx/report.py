@@ -569,6 +569,7 @@ class ReportResult:
     files: List[Path] = field(default_factory=list)
     images: int = 0
     error: str = ""
+    skipped: bool = False
 
 
 def export_report(
@@ -586,6 +587,9 @@ def export_report(
     folder = root / kind / (report.get("date") or "未知日期") / safe_name(
         f"{report.get('examName') or '学情报告'}_{str(report.get('examId'))[:8]}", 100
     )
+    if (options.duplicate or "overwrite") == "skip" and folder.is_dir() and any(folder.iterdir()):
+        log(f"  跳过（已存在）：{folder}")
+        return ReportResult(name=report.get("examName") or "", folder=folder, skipped=True)
     folder.mkdir(parents=True, exist_ok=True)
 
     md, image_urls = render_markdown(report)

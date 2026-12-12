@@ -122,12 +122,14 @@ def download_many(
     formats: Sequence[str] = ("pdf",),
     on_progress: Optional[ProgressFn] = None,
     should_stop: Optional[Callable[[], bool]] = None,
+    duplicate: str = "overwrite",
 ) -> tuple[List[Dict[str, Any]], List[tuple[Paper, str]]]:
     """批量下载。返回（成功清单, [(失败试卷, 原因)])。"""
     root.mkdir(parents=True, exist_ok=True)
     index: List[Dict[str, Any]] = []
     failed: List[tuple[Paper, str]] = []
-    done = _load_done(root)
+    # overwrite：忽略 index 里的完成记录，重新下一遍；skip：沿用记录跳过
+    done = _load_done(root) if (duplicate or "overwrite") == "skip" else {}
     total = len(papers)
     for i, paper in enumerate(papers, 1):
         if should_stop and should_stop():

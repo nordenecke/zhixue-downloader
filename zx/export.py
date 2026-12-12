@@ -134,6 +134,8 @@ class ExportOptions:
     tree: bool = True
     grade: str = ""
     region: str = ""
+    #: 目标目录已存在时："overwrite" 覆盖（默认）/ "skip" 跳过
+    duplicate: str = "overwrite"
 
 
 @dataclass
@@ -144,6 +146,7 @@ class ExportResult:
     papers: int = 0
     errorbooks: int = 0
     topics: int = 0
+    skipped: bool = False
     images: int = 0
     failed_images: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
@@ -585,6 +588,19 @@ def export_paper(
 
 
 # ---------------------------------------------------------------- 整场考试
+def _skip_existing(target: Path, options: "ExportOptions", log: Callable[[str], None]) -> bool:
+    """duplicate=skip 且目标目录已有内容时返回 True（调用方直接返回）。"""
+    if (options.duplicate or "overwrite") != "skip":
+        return False
+    try:
+        if target.is_dir() and any(target.iterdir()):
+            log(f"  跳过（已存在）：{target}")
+            return True
+    except OSError:
+        return False
+    return False
+
+
 def export_exam(
     client: ZhixueClient,
     exam: Dict[str, Any],
@@ -609,6 +625,8 @@ def export_exam(
     else:
         base = root
     exam_dir = base / folder
+    if _skip_existing(exam_dir, options, log):
+        return ExportResult(root=exam_dir, skipped=True)
     exam_dir.mkdir(parents=True, exist_ok=True)
     downloader = ImageDownloader(
         log=log, threads=options.threads, throttle=getattr(client, "throttle", None)
@@ -776,6 +794,8 @@ def export_single_paper(
     else:
         base = root / safe_name(f"{exam_name}_{exam_id[:8]}", 100)
     paper_dir = base / safe_name(f"{paper_name}", 100)
+    if _skip_existing(paper_dir, options, log):
+        return ExportResult(root=paper_dir, skipped=True)
     downloader = ImageDownloader(
         log=log, threads=options.threads, throttle=getattr(client, "throttle", None)
     )

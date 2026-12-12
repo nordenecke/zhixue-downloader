@@ -33,6 +33,7 @@ DEFAULTS: Dict[str, Any] = {
     "download_images": True,
     "math_display": True,          # 复杂行内公式是否转成行间 $$…$$（默认开）
     "image_threads": 6,
+    "duplicate_policy": "overwrite",  # 目标已存在：overwrite 覆盖 / skip 跳过
     # 反爬节流：随机间隔（秒）、并发上限、失败重试次数
     "throttle_min_delay": 0.35,
     "throttle_max_delay": 1.1,

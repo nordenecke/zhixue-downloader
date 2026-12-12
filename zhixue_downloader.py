@@ -48,7 +48,7 @@ from zx.labels import (
 from zx.throttle import RiskStop
 from zx.export import ExportOptions, export_exam, export_single_paper
 
-VERSION = "3.1.21"
+VERSION = "3.1.22"
 HEADERS_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
@@ -1351,6 +1351,7 @@ def cmd_library(cfg: Config, args: argparse.Namespace) -> int:
         grade_label=grade_code,
         with_images=getattr(args, "images", True),
         formats=tuple(export_options(cfg, args).formats),
+        duplicate=str(cfg.get("duplicate_policy") or "overwrite"),
     )
     write_index(root, index, {
         "年级": grade_code,
