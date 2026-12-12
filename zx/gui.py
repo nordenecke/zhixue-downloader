@@ -262,12 +262,26 @@ class App(tk.Tk):
         self._after_fill_exams: Optional[Callable[[], None]] = None
         self._queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
         self._busy = False
+        self._last_export_root: Optional[Path] = None
         self._cancel = threading.Event()
         self._stop = False
         self._login_proc = None
 
         self.scale = enable_dpi_awareness()
         self.title(APP_TITLE)
+        try:
+            ico = Path(__file__).with_name("assets") / "zx.ico"
+            if ico.exists():
+                self.iconbitmap(default=str(ico))
+                try:
+                    from tkinter import PhotoImage
+
+                    self._icon_img = PhotoImage(file=str(ico))
+                    self.iconphoto(True, self._icon_img)
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception:  # noqa: BLE001 - 图标失败不影响启动
+            pass
         # 字体用「点」为单位，会随 tk scaling 自动放大；窗口和行高是像素，得自己乘
         try:
             self.tk.call("tk", "scaling", 96.0 * self.scale / 72.0)
@@ -284,6 +298,11 @@ class App(tk.Tk):
         style.configure("Treeview", rowheight=int(24 * self.scale))
         style.configure("Head.TLabel", font=("Microsoft YaHei UI", 11, "bold"))
         style.configure("Hint.TLabel", foreground="#666")
+        style.configure("Section.TLabel", font=("Microsoft YaHei UI", 11, "bold"), foreground="#1f5fa8")
+        style.configure("Step.TLabel", foreground="#1f5fa8")
+        style.configure("Card.TLabelframe", padding=12)
+        style.configure("Card.TLabelframe.Label", font=("Microsoft YaHei UI", 11, "bold"),
+                        foreground="#1f5fa8")
 
         self.cache_file = Path.home() / ".zhixue-downloader" / "papers_cache.json"
         self._build_header()
@@ -312,31 +331,61 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------- 界面搭建
     def _build_header(self) -> None:
-        frame = ttk.Frame(self, padding=(10, 8, 10, 4))
+        frame = ttk.Frame(self, padding=(14, 10, 14, 2))
         frame.pack(fill="x")
-        self.login_label = ttk.Label(frame, text="登录态：未获取", style="Head.TLabel")
+
+        row1 = ttk.Frame(frame)
+        row1.pack(fill="x")
+        ttk.Label(row1, text="账号", style="Section.TLabel").pack(side="left", padx=(0, 10))
+        self.login_label = ttk.Label(row1, text="登录态：未获取", style="Head.TLabel")
         self.login_label.pack(side="left")
-        self.uid_label = ttk.Label(frame, text="", style="Hint.TLabel")
+        self.uid_label = ttk.Label(row1, text="", style="Hint.TLabel")
         self.uid_label.pack(side="left", padx=(10, 0))
 
-        box = ttk.Frame(frame)
+        box = ttk.Frame(row1)
         box.pack(side="right")
-        self.btn_login = ttk.Button(
-            box, text="从 Edge 获取", command=lambda: self.on_auto_login("edge")
+        self.btn_check = ttk.Button(box, text="校验", command=self.on_check_token, width=8)
+        self.btn_check.pack(side="right", padx=(8, 0))
+        self.btn_login = ttk.Button(box, text="刷新登录态", width=14, command=self._show_login_menu)
+        self._login_menu = tk.Menu(self.btn_login, tearoff=False)
+        self._login_menu.add_command(
+            label="从 Edge 自动打开（推荐）", command=lambda: self.on_auto_login("edge")
         )
-        self.btn_login.pack(side="left", padx=4)
-        self.btn_login_script = ttk.Button(
-            box, text="脚本启动 Edge 获取", command=lambda: self.on_auto_login("edge", True)
+        self._login_menu.add_command(
+            label="脚本启动 Edge（手动双击）", command=lambda: self.on_auto_login("edge", True)
         )
-        self.btn_login_script.pack(side="left", padx=4)
-        self.btn_login_chrome = ttk.Button(
-            box, text="从 Chrome 获取", command=lambda: self.on_auto_login("chrome")
+        self._login_menu.add_separator()
+        self._login_menu.add_command(
+            label="从 Chrome 自动打开", command=lambda: self.on_auto_login("chrome")
         )
-        self.btn_login_chrome.pack(side="left", padx=(0, 4))
-        self.btn_paste = ttk.Button(box, text="手动填 Token", command=self.on_paste_token)
-        self.btn_paste.pack(side="left", padx=4)
-        self.btn_check = ttk.Button(box, text="校验", command=self.on_check_token)
-        self.btn_check.pack(side="left", padx=4)
+        self._login_menu.add_command(
+            label="脚本启动 Chrome（手动双击）", command=lambda: self.on_auto_login("chrome", True)
+        )
+        self._login_menu.add_separator()
+        self._login_menu.add_command(label="手动填 Token…", command=self.on_paste_token)
+        self.btn_login.pack(side="right")
+        # 兼容旧代码里对这几个按钮的引用（禁用/启用时统一处理）
+        self.btn_paste = self.btn_login
+        self.btn_login_script = self.btn_login
+        self.btn_login_chrome = self.btn_login
+
+        row2 = ttk.Frame(frame)
+        row2.pack(fill="x", pady=(2, 0))
+        ttk.Label(
+            row2,
+            text="① 刷新登录态　→　② 到页签里点「加载」拉数据　→　③ 勾选后点「导出」",
+            style="Step.TLabel",
+        ).pack(side="left")
+
+    def _show_login_menu(self) -> None:
+        """点「刷新登录态」弹出菜单（比 Menubutton 的小箭头干净）。"""
+        button = self.btn_login
+        x = button.winfo_rootx()
+        y = button.winfo_rooty() + button.winfo_height()
+        try:
+            self._login_menu.tk_popup(x, y)
+        finally:
+            self._login_menu.grab_release()
 
     def _build_notebook(self) -> None:
         self.notebook = ttk.Notebook(self)
@@ -371,7 +420,10 @@ class App(tk.Tk):
             side="left", padx=(8, 0)
         )
         ttk.Button(bar, text="反选", command=self.exam_tree_invert).pack(side="left", padx=2)
-        ttk.Button(bar, text="导出选中", command=self.on_export_exams).pack(side="left", padx=2)
+        self.btn_export_exams = ttk.Button(
+            bar, text="导出选中", command=self.on_export_exams, state="disabled"
+        )
+        self.btn_export_exams.pack(side="left", padx=2)
         self.exam_count = ttk.Label(bar, text="", style="Hint.TLabel")
         self.exam_count.pack(side="right")
 
@@ -445,7 +497,10 @@ class App(tk.Tk):
             row2, text="全选(当前筛选)", command=lambda: self.paper_tree.set_all(True, True)
         ).pack(side="left", padx=6)
         ttk.Button(row2, text="清空选择", command=lambda: self.paper_tree.set_all(False)).pack(side="left")
-        ttk.Button(row2, text="导出选中试卷", command=self.on_export_papers).pack(side="left", padx=6)
+        self.btn_export_papers = ttk.Button(
+            row2, text="导出选中试卷", command=self.on_export_papers, state="disabled"
+        )
+        self.btn_export_papers.pack(side="left", padx=6)
         ttk.Label(
             row2, text="数据源：我的考试（可搭配 Chrome 登录态刷新）", style="Hint.TLabel"
         ).pack(side="right")
@@ -526,7 +581,10 @@ class App(tk.Tk):
             row2, text="全选(当前筛选)", command=lambda: self.lib_tree.set_all(True, True)
         ).pack(side="left", padx=6)
         ttk.Button(row2, text="清空选择", command=lambda: self.lib_tree.set_all(False)).pack(side="left")
-        ttk.Button(row2, text="导出选中试卷", command=self.on_export_library).pack(side="left", padx=6)
+        self.btn_export_library = ttk.Button(
+            row2, text="导出选中试卷", command=self.on_export_library, state="disabled"
+        )
+        self.btn_export_library.pack(side="left", padx=6)
         ttk.Label(
             row2, text="来源：App 试卷库（AT / AX-UI 见设置）", style="Hint.TLabel"
         ).pack(side="right")
@@ -754,6 +812,8 @@ class App(tk.Tk):
         total = len(self.lib_rows)
         selected = self.lib_tree.checked_count() if total else 0
         self.lib_count.configure(text=f"共 {total} 份 · 已选 {selected}")
+        if hasattr(self, "btn_export_library"):
+            self.btn_export_library.configure(state="normal" if total else "disabled")
 
     def _on_library_cell(self, iid: str, column: str) -> bool:
         """点「导出」列 = 只导出这一份试卷。"""
@@ -856,7 +916,10 @@ class App(tk.Tk):
             row2, text="全选(当前筛选)", command=lambda: self.report_tree.set_all(True, True)
         ).pack(side="left", padx=6)
         ttk.Button(row2, text="清空选择", command=lambda: self.report_tree.set_all(False)).pack(side="left")
-        ttk.Button(row2, text="导出选中报告", command=self.on_export_reports).pack(side="left", padx=6)
+        self.btn_export_reports = ttk.Button(
+            row2, text="导出选中报告", command=self.on_export_reports, state="disabled"
+        )
+        self.btn_export_reports.pack(side="left", padx=6)
         ttk.Label(row2, text="数据源：App 学情报告（与网页同一登录态）", style="Hint.TLabel").pack(
             side="right"
         )
@@ -939,6 +1002,9 @@ class App(tk.Tk):
         self.report_count.configure(
             text=f"显示 {kept} / {total} 份 · 已选 {self.report_tree.checked_count()}"
         )
+        self._sync_dependency_state()
+        if hasattr(self, "btn_export_reports"):
+            self.btn_export_reports.configure(state="normal" if total else "disabled")
 
     def _report_root(self) -> Path:
         return self.config_data.output_dir / "学情报告"
@@ -1018,7 +1084,10 @@ class App(tk.Tk):
             side="left", padx=8
         )
         ttk.Button(bar, text="全选有错题", command=self.select_with_topics).pack(side="left", padx=6)
-        ttk.Button(bar, text="导出选中错题本", command=self.on_export_errorbooks).pack(side="left")
+        self.btn_export_errors = ttk.Button(
+            bar, text="导出选中错题本", command=self.on_export_errorbooks, state="disabled"
+        )
+        self.btn_export_errors.pack(side="left")
         self.error_count = ttk.Label(bar, text="", style="Hint.TLabel")
         self.error_count.pack(side="right")
 
@@ -1039,28 +1108,44 @@ class App(tk.Tk):
         self.error_tree.on_cell_click = self._on_error_cell
         self.error_tree.pack(fill="both", expand=True)
 
+    def _scrollable(self, parent) -> ttk.Frame:
+        """把内容放进可滚动区域（设置项多，小窗口也要能看全）。"""
+        wrap = ttk.Frame(parent)
+        wrap.pack(fill="both", expand=True)
+        canvas = tk.Canvas(wrap, highlightthickness=0, borderwidth=0)
+        bar = ttk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        inner = ttk.Frame(canvas, padding=(2, 0, 10, 0))
+        window = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
+
+        def wheel(event) -> None:
+            delta = -1 if getattr(event, "delta", 0) > 0 else 1
+            canvas.yview_scroll(delta * 2, "units")
+
+        canvas.bind_all("<MouseWheel>", lambda e: wheel(e) if wrap.winfo_ismapped() else None)
+        return inner
+
     def _build_settings_tab(self) -> None:
-        tab = ttk.Frame(self.notebook, padding=16)
-        self.notebook.add(tab, text="  设置  ")
+        outer = ttk.Frame(self.notebook)
+        self.notebook.add(outer, text="  设置  ")
+        tab = self._scrollable(outer)
 
-        form = ttk.Frame(tab)
-        form.pack(fill="x", anchor="n")
-        form.columnconfigure(1, weight=1)
+        ttk.Label(
+            tab,
+            text="这里的设置影响「导出」与「登录」；改完点最下面的「保存设置」。"
+            "导出时仍会再让你选一次目录（选「是」才会改成默认）。",
+            style="Hint.TLabel",
+            wraplength=int(980 * self.scale),
+            justify="left",
+        ).pack(fill="x", pady=(0, 8))
 
-        row = 0
-
-        def add_row(label: str, widget) -> None:
-            nonlocal row
-            ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", pady=6)
-            widget.grid(row=row, column=1, sticky="ew", pady=6)
-            row += 1
-
+        # ---- 变量 ----
         self.dir_var = tk.StringVar(value=str(self.config_data.output_dir))
-        dir_frame = ttk.Frame(form)
-        ttk.Entry(dir_frame, textvariable=self.dir_var).pack(side="left", fill="x", expand=True)
-        ttk.Button(dir_frame, text="浏览…", command=self.choose_output_dir).pack(side="left", padx=6)
-        add_row("导出目录", dir_frame)
-
         self.json_var = tk.BooleanVar(value="json" in self.config_data.formats)
         self.md_var = tk.BooleanVar(value="md" in self.config_data.formats)
         self.docx_var = tk.BooleanVar(value="docx" in self.config_data.formats)
@@ -1070,91 +1155,117 @@ class App(tk.Tk):
         self.images_var = tk.BooleanVar(value=bool(self.config_data["download_images"]))
         self.sheets_var = tk.BooleanVar(value=True)
         self.errorbooks_var = tk.BooleanVar(value=True)
-
-        fmt = ttk.Frame(form)
-        ttk.Checkbutton(fmt, text="JSON", variable=self.json_var).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(fmt, text="Markdown", variable=self.md_var).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(fmt, text="Word", variable=self.docx_var).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(fmt, text="PDF", variable=self.pdf_var).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(fmt, text="下载图片", variable=self.images_var).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(fmt, text="包含原卷", variable=self.sheets_var).pack(side="left", padx=(0, 12))
-        ttk.Checkbutton(fmt, text="包含错题本", variable=self.errorbooks_var).pack(side="left")
-        add_row("导出内容", fmt)
-        tree_row = ttk.Frame(form)
-        ttk.Checkbutton(
-            tree_row, text="按筛选建目录树（学科/年级/年份/地区）", variable=self.tree_var
-        ).pack(side="left")
-        add_row("目录结构", tree_row)
-        math_row = ttk.Frame(form)
-        ttk.Checkbutton(
-            math_row, text="复杂公式转成行间 $$…$$（关掉则全部保持行内 $…$）",
-            variable=self.math_display_var,
-        ).pack(side="left")
-        add_row("公式排版", math_row)
-
         self.threads_var = tk.IntVar(value=int(self.config_data.get("image_threads") or 6))
-        threads = ttk.Frame(form)
-        ttk.Spinbox(threads, from_=1, to=16, width=6, textvariable=self.threads_var).pack(side="left")
-        ttk.Label(threads, text="  张图片并发（默认 6）", style="Hint.TLabel").pack(side="left")
-        add_row("图片并发", threads)
-
         self.delay_min_var = tk.DoubleVar(value=float(self.config_data.get("throttle_min_delay") or 0.35))
         self.delay_max_var = tk.DoubleVar(value=float(self.config_data.get("throttle_max_delay") or 1.1))
         self.concurrency_var = tk.IntVar(value=int(self.config_data.get("throttle_concurrency") or 2))
         self.retries_var = tk.IntVar(value=int(self.config_data.get("throttle_retries") or 4))
-        throttle_row = ttk.Frame(form)
-        ttk.Label(throttle_row, text="间隔").pack(side="left")
-        ttk.Spinbox(throttle_row, from_=0, to=10, increment=0.05, width=5,
-                    textvariable=self.delay_min_var).pack(side="left", padx=(4, 2))
-        ttk.Label(throttle_row, text="~").pack(side="left")
-        ttk.Spinbox(throttle_row, from_=0, to=30, increment=0.05, width=5,
-                    textvariable=self.delay_max_var).pack(side="left", padx=(2, 10))
-        ttk.Label(throttle_row, text="秒  并发").pack(side="left")
-        ttk.Spinbox(throttle_row, from_=1, to=8, width=4,
-                    textvariable=self.concurrency_var).pack(side="left", padx=(4, 10))
-        ttk.Label(throttle_row, text="重试").pack(side="left")
-        ttk.Spinbox(throttle_row, from_=0, to=10, width=4,
-                    textvariable=self.retries_var).pack(side="left", padx=(4, 6))
-        ttk.Label(throttle_row, text="次（遇到 429/token 失效会自动停）", style="Hint.TLabel").pack(side="left")
-        add_row("请求限速", throttle_row)
-
         self.profile_var = tk.StringVar(
             value=str(self.config_data.get("chrome_profile") or chrome_mod.default_profile_dir())
         )
-        profile = ttk.Frame(form)
-        ttk.Entry(profile, textvariable=self.profile_var).pack(side="left", fill="x", expand=True)
-        ttk.Button(profile, text="浏览…", command=self.choose_profile_dir).pack(side="left", padx=6)
-        add_row("Chrome 配置目录", profile)
-        ttk.Label(
-            form,
-            text="自动获取登录态会用一个独立的 Chrome 窗口（不影响你平时的 Chrome）。\n"
-            "第一次需要在这个窗口里登录智学网，登录态会保存在上面的目录，之后一键即可。",
-            style="Hint.TLabel",
-            justify="left",
-        ).grid(row=row, column=1, sticky="w", pady=(0, 8))
-        row += 1
-
         self.ax_token_var = tk.StringVar(value=str(self.config_data.get("axToken") or ""))
         self.ax_ui_var = tk.StringVar(value=str(self.config_data.get("axId") or ""))
-        ax_frame = ttk.Frame(form)
-        ttk.Entry(ax_frame, textvariable=self.ax_token_var, width=52).pack(side="left")
-        ttk.Label(ax_frame, text="  AX-UI", style="Hint.TLabel").pack(side="left")
-        ttk.Entry(ax_frame, textvariable=self.ax_ui_var, width=16).pack(side="left", padx=(4, 6))
-        ttk.Button(ax_frame, text="从抓包提取", command=self.on_harvest_tokens).pack(side="left")
-        add_row("试卷库 token", ax_frame)
-        ttk.Label(
-            form,
-            text="「试卷库(全国)」用的是 App 接口，需要抓包得到的 AT / AX-UI（约 10 天过期，过期后重新抓一次）。\n"
-            "抓包：probe\\run_capture.cmd --decrypt → App 里打开试卷库点几下 → 回来 Ctrl+C，再点「从抓包提取」。",
-            style="Hint.TLabel",
-            justify="left",
-        ).grid(row=row, column=1, sticky="w", pady=(0, 8))
-        row += 1
 
-        btns = ttk.Frame(form)
-        btns.grid(row=row, column=1, sticky="w", pady=10)
-        ttk.Button(btns, text="保存设置", command=self.save_settings).pack(side="left", padx=(0, 10))
-        ttk.Button(btns, text="打开导出目录", command=self.open_output_dir).pack(side="left")
+        def card(title: str, hint: str = "") -> ttk.Frame:
+            box = ttk.LabelFrame(tab, text=title, style="Card.TLabelframe")
+            box.pack(fill="x", pady=(0, 8))
+            if hint:
+                ttk.Label(box, text=hint, style="Hint.TLabel", justify="left").pack(
+                    anchor="w", pady=(0, 6)
+                )
+            return box
+
+        def row(box: ttk.Frame) -> ttk.Frame:
+            line = ttk.Frame(box)
+            line.pack(fill="x", pady=3)
+            return line
+
+        # ---- 1 导出位置 ----
+        box = card("1　导出位置", "默认放这里；每次导出前还会问你一次，选「是」才改默认。")
+        line = row(box)
+        ttk.Entry(line, textvariable=self.dir_var).pack(side="left", fill="x", expand=True)
+        ttk.Button(line, text="浏览…", width=8, command=self.choose_output_dir).pack(side="left", padx=6)
+        ttk.Button(line, text="打开", width=6, command=self.open_output_dir).pack(side="left")
+
+        # ---- 2 导出格式 ----
+        box = card("2　导出格式", "Word / PDF 需要本机装有 pandoc 与 Chrome，缺失时会自动降级。")
+        line = row(box)
+        for text, var in (("JSON", self.json_var), ("Markdown", self.md_var),
+                          ("Word", self.docx_var), ("PDF", self.pdf_var)):
+            ttk.Checkbutton(line, text=text, variable=var).pack(side="left", padx=(0, 16))
+        line2 = row(box)
+        ttk.Checkbutton(
+            line2, text="复杂公式转成行间 $$…$$（关掉则全部保持行内 $…$）",
+            variable=self.math_display_var,
+        ).pack(side="left")
+
+        # ---- 3 导出内容 ----
+        box = card("3　导出内容", "管「要不要带哪些东西」，与上面的格式互不影响。")
+        line = row(box)
+        ttk.Checkbutton(line, text="下载图片", variable=self.images_var).pack(side="left", padx=(0, 16))
+        ttk.Checkbutton(line, text="包含原卷（答题卡扫描）", variable=self.sheets_var).pack(side="left", padx=(0, 16))
+        ttk.Checkbutton(line, text="包含错题本", variable=self.errorbooks_var).pack(side="left")
+        line2 = row(box)
+        ttk.Label(line2, text="图片并发").pack(side="left")
+        ttk.Spinbox(line2, from_=1, to=16, width=5, textvariable=self.threads_var).pack(side="left", padx=(6, 4))
+        ttk.Label(line2, text="（同时下载几张，默认 6）", style="Hint.TLabel").pack(side="left")
+
+        # ---- 4 目录结构 ----
+        box = card("4　目录结构", "决定文件落在磁盘上的层级。")
+        line = row(box)
+        ttk.Checkbutton(
+            line, text="按筛选建目录树：学科 / 年级 / 年份 / 地区",
+            variable=self.tree_var,
+        ).pack(side="left")
+
+        # ---- 5 网络与限速 ----
+        box = card("5　网络与限速", "间隔越小越快，也越容易被平台限流；遇到 429 或 token 失效会自动停。")
+        line = row(box)
+        ttk.Label(line, text="请求间隔").pack(side="left")
+        ttk.Spinbox(line, from_=0, to=10, increment=0.05, width=5,
+                    textvariable=self.delay_min_var).pack(side="left", padx=(6, 2))
+        ttk.Label(line, text="~").pack(side="left")
+        ttk.Spinbox(line, from_=0, to=30, increment=0.05, width=5,
+                    textvariable=self.delay_max_var).pack(side="left", padx=(2, 12))
+        ttk.Label(line, text="秒　并发").pack(side="left")
+        ttk.Spinbox(line, from_=1, to=8, width=4,
+                    textvariable=self.concurrency_var).pack(side="left", padx=(6, 12))
+        ttk.Label(line, text="重试").pack(side="left")
+        ttk.Spinbox(line, from_=0, to=10, width=4,
+                    textvariable=self.retries_var).pack(side="left", padx=(6, 4))
+        ttk.Label(line, text="次", style="Hint.TLabel").pack(side="left")
+
+        # ---- 6 登录与浏览器 ----
+        box = card("6　登录与浏览器", "登录态用独立的浏览器配置目录，不会动你平时的浏览器。")
+        line = row(box)
+        ttk.Label(line, text="配置目录").pack(side="left")
+        ttk.Entry(line, textvariable=self.profile_var).pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Button(line, text="浏览…", width=8, command=self.choose_profile_dir).pack(side="left")
+        ttk.Label(
+            box,
+            text="Edge 与 Chrome 各用一份：edge-profile 与 chrome-profile 两个目录；"
+            "第一次需要在弹出的窗口里登录一次，之后一键复用。",
+            style="Hint.TLabel",
+        ).pack(anchor="w")
+
+        # ---- 7 试卷库 token ----
+        box = card("7　试卷库 token", "「试卷库(全国)」走 App 接口，需要抓包得到的 AT / AX-UI（约 10 天过期）。")
+        line = row(box)
+        ttk.Label(line, text="AT").pack(side="left")
+        ttk.Entry(line, textvariable=self.ax_token_var, width=54).pack(side="left", padx=(6, 10))
+        ttk.Label(line, text="AX-UI").pack(side="left")
+        ttk.Entry(line, textvariable=self.ax_ui_var, width=16).pack(side="left", padx=(6, 10))
+        ttk.Button(line, text="从抓包提取", command=self.on_harvest_tokens).pack(side="left")
+        ttk.Label(
+            box,
+            text="抓包：probe\\run_capture.cmd --decrypt → App 里打开试卷库点几下 → 回来 Ctrl+C → 点「从抓包提取」。",
+            style="Hint.TLabel",
+        ).pack(anchor="w")
+
+        btns = ttk.Frame(tab)
+        btns.pack(fill="x", pady=(2, 0))
+        ttk.Button(btns, text="保存设置", command=self.save_settings).pack(side="left")
+        ttk.Button(btns, text="打开导出目录", command=self.open_output_dir).pack(side="left", padx=8)
 
     def _build_status(self) -> None:
         frame = ttk.Frame(self, padding=(10, 4, 10, 8))
@@ -1220,7 +1331,11 @@ class App(tk.Tk):
         state = "disabled" if busy else "normal"
         for button in (
             self.btn_login,
-            self.btn_paste,
+            self.btn_export_exams,
+            self.btn_export_papers,
+            self.btn_export_library,
+            self.btn_export_reports,
+            self.btn_export_errors,
             self.btn_load_exams,
             self.btn_load_papers,
             self.btn_load_all_years,
@@ -1470,12 +1585,15 @@ class App(tk.Tk):
                 payload=exam,
             )
         self.exam_count.configure(text=f"共 {len(self.exams)} 场")
+        self._sync_dependency_state()
+        if hasattr(self, "btn_export_exams"):
+            self.btn_export_exams.configure(state="normal" if self.exams else "disabled")
         pending, self._after_fill_exams = self._after_fill_exams, None
         if pending is not None:
             pending()
 
     def _pick_base_dir(self, title: str = "选择导出目录") -> Optional[Path]:
-        """导出前让用户选目录（默认是设置里的目录）；可顺手设为默认。"""
+        """导出前让用户选目录；可顺手设为默认。保存失败不能影响这次导出。"""
         current = Path(self.config_data.output_dir)
         chosen = filedialog.askdirectory(
             parent=self, title=title, initialdir=str(current), mustexist=False
@@ -1491,10 +1609,16 @@ class App(tk.Tk):
             APP_TITLE,
             f"以后默认导出到下面这个目录吗？\n\n{path}\n\n选「否」= 只这一次",
         ):
-            self.config_data.output_dir = path
-            self.config_data.save()
+            # Config.output_dir 是只读 property，必须走下标赋值（否则这里就抛异常，
+            # 导出根本不会开始——这正是「选完目录却没导出」的根因）
+            self.config_data["output_dir"] = str(path)
             if hasattr(self, "dir_var"):
                 self.dir_var.set(str(path))
+            try:
+                self.config_data.save()
+            except Exception as exc:  # noqa: BLE001 - 存不下就只生效这一次
+                self.log(f"⚠ 默认目录没保存成功（{exc}），本次仍导出到 {path}")
+        self._last_export_root = path
         return path
 
     def _export_options(self, *, sheets: bool, errorbooks: bool) -> ExportOptions:
@@ -1705,8 +1829,27 @@ class App(tk.Tk):
         self.paper_count.configure(
             text=f"显示 {visible} / {len(self.paper_rows)} 份 · 已选 {self.paper_tree.checked_count()}"
         )
+        self._sync_dependency_state()
+
+    def _sync_dependency_state(self) -> None:
+        """按「有没有数据」统一切换导出按钮，避免用户点了空导出。"""
+        for name, data in (
+            ("btn_export_exams", getattr(self, "exams", None)),
+            ("btn_export_papers", getattr(self, "paper_rows", None)),
+            ("btn_export_errors", getattr(self, "paper_rows", None)),
+            ("btn_export_reports", getattr(self, "report_rows", None)),
+            ("btn_export_library", getattr(self, "lib_rows", None)),
+        ):
+            widget = getattr(self, name, None)
+            if widget is None:
+                continue
+            try:
+                widget.configure(state="normal" if data else "disabled")
+            except Exception:  # noqa: BLE001
+                pass
 
     def refresh_counts(self) -> None:
+        self._sync_dependency_state()
         shown_paper = len(self.paper_tree.visible_iids())
         self.paper_count.configure(
             text=f"显示 {shown_paper} / {len(self.paper_rows)} 份 · 已选 {self.paper_tree.checked_count()}"
@@ -1859,6 +2002,7 @@ class App(tk.Tk):
         self.error_count.configure(
             text=f"显示 {visible} / {len(self.paper_rows)} 份 · 已选 {self.error_tree.checked_count()}"
         )
+        self._sync_dependency_state()
 
     def on_scan_errorbooks(self) -> None:
         if not self.paper_rows:
@@ -2011,7 +2155,15 @@ class App(tk.Tk):
         self.log(f"设置已保存：{target}")
 
     def open_output_dir(self) -> None:
-        path = Path(self.dir_var.get() if hasattr(self, "dir_var") else self.config_data.output_dir)
+        """优先打开最近一次导出用的目录，其次设置里的目录。"""
+        candidates = []
+        last = getattr(self, "_last_export_root", None)
+        if last:
+            candidates.append(Path(last))
+        if hasattr(self, "dir_var"):
+            candidates.append(Path(self.dir_var.get()))
+        candidates.append(Path(self.config_data.output_dir))
+        path = next((c for c in candidates if c.exists()), candidates[-1])
         try:
             path.mkdir(parents=True, exist_ok=True)
             os.startfile(str(path))  # noqa: S606 - Windows 打开资源管理器
