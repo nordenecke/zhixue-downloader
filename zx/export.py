@@ -225,6 +225,12 @@ class ImageDownloader:
             return reuse
         path = target_dir / f"img_{index:03d}_{digest}{ext}"
         path.write_bytes(body)
+        # 题图/图标常见「大画布 + 小内容」，落盘后按 alpha 裁掉透明边
+        if ext in (".png", ".gif", ".webp", ".bmp"):
+            from .images import trim_transparent
+
+            if trim_transparent(path):
+                self.log(f"  裁剪透明边：{path.name}")
         return path
 
     def download(self, urls: Iterable[str], target_dir: Path) -> Dict[str, Path]:
