@@ -1,0 +1,21 @@
+{
+  "uid": "1500000100275953172",
+  "tlsysSessionId": "9bb347d9-bcbb-4e08-a54d-bd7e4ac8c212",
+  "token": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJ1aWQiOiIyMzVjNWEyZjI4ZGExN2RmNjdmNmI2MDE2NDQ0ZjEwYjkzMWJiNiIsImV4cCI6MTc5NzA2Nzk2OCwiaWF0IjoxNzk2OTgxNTY4fQ.qJJi1BiLpJ8JDDkroRrAZPDK5QRypXzyugiY_ccJzvE",
+  "output_dir": "C:\\Users\\norde\\Documents\\智学网导出",
+  "formats": [
+    "json",
+    "md"
+  ],
+  "download_images": true,
+  "math_display": true,
+  "image_threads": 6,
+  "throttle_min_delay": 0.35,
+  "throttle_max_delay": 1.1,
+  "throttle_concurrency": 2,
+  "throttle_retries": 4,
+  "axToken": "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJ1aWQiOiI2NGNjYTVkOGEyZDM5NWVlYjQ1MjAwMDdmNDgzMDM0YzE1MTciLCJleHAiOjE3OTc3MzE5ODUsImlhdCI6MTc5Njg2Nzk4NX0.Q5wGzsVS5uuYacetJNTaMcwc9ng_oVMqgOFOqxMV6HM",
+  "axId": "25831D0739AT577OLU",
+  "chrome_profile": "C:\\Users\\norde\\.zhixue-downloader\\edge-profile",
+  "debug_port": 0
+}

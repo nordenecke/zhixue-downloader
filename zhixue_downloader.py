@@ -1620,6 +1620,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "export-errors": cmd_export_errors,
         "library": cmd_library,
         "selftest": cmd_selftest,
+        "years": cmd_years,
     }
     if command in handlers:
         return handlers[command](cfg, args)
