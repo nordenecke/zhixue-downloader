@@ -48,7 +48,7 @@ from zx.labels import (
 from zx.throttle import RiskStop
 from zx.export import ExportOptions, export_exam, export_single_paper
 
-VERSION = "3.1.20"
+VERSION = "3.1.21"
 HEADERS_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
@@ -748,8 +748,20 @@ def cmd_years(cfg: Config, args: argparse.Namespace) -> int:
     from zx.api import ZhixueClient
     from zx.report import ReportClient
 
+    exp = jwt_expiry(cfg.token)
+    if not cfg.token or (exp is not None and exp <= time.time()):
+        print(f"登录态：{describe_login(cfg)}")
+        print("先刷新登录态再跑本命令：")
+        print("  · GUI 顶部「刷新登录态」→ 从 Edge 自动打开；或")
+        print("  · python zhixue_downloader.py login")
+        return 1
     client = ZhixueClient(cfg.token, cfg.uid, timeout=30, session_id=str(cfg.get("tlsysSessionId") or ""))
-    years = client.academic_years()
+    try:
+        years = client.academic_years()
+    except Exception as exc:  # noqa: BLE001
+        print(f"取学年列表失败：{exc}")
+        print("如果是「未登录/302」，说明 token 已失效，刷新后重试。")
+        return 1
     print(f"当前学年代码 {schoolyear.year_code()}（窗口从 {schoolyear.SCHOOL_YEAR_START_MONTH} 月 1 日算起）")
     print(f"{'学年代码':<12}{'起':<12}{'止':<12}{'考试数':>6}{'考试报告':>8}")
     report = ReportClient(cfg.token)

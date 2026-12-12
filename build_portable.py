@@ -24,7 +24,8 @@ SKIP_NAMES = {".git", "__pycache__", "dist", "dist_onedir", "build", "out", "pro
               "config", "output", ".tmp", "edge-profile", "chrome-profile",
               # 运行日志（含本机绝对路径），不能进包
               "logs"}
-SKIP_FILES = {".gitignore", "zhixue_config.json"}
+SKIP_FILES = {".gitignore", "zhixue_config.json",
+              "build_exe.py", "build_onedir_release.py", "build_portable.py", "build_release.py"}
 
 
 def version() -> str:
