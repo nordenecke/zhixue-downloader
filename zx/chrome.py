@@ -90,9 +90,41 @@ def find_browser(prefer: str = "edge") -> Tuple[Path, str]:
     raise ChromeError("没有找到 Edge 或 Chrome，请手动填写 token")
 
 
+LEGACY_PROFILE_ROOT = Path.home() / ".zhixue-downloader"
+
+
 def default_profile_dir(browser: str = "edge") -> Path:
+    """登录用的独立浏览器配置目录：跟着程序走（<程序目录>/<edge|chrome>-profile）。
+
+    老版本把它放在 ``~/.zhixue-downloader/<browser>-profile``；升级后第一次调用时
+    会把旧目录**整体挪过来**（保留登录态），挪不动就退回旧目录，不破坏登录。
+    """
+    import shutil
+
+    from .config import app_dir
+
     name = "chrome" if browser == "chrome" else "edge"
-    return Path.home() / ".zhixue-downloader" / f"{name}-profile"
+    target = app_dir() / f"{name}-profile"
+    legacy = LEGACY_PROFILE_ROOT / f"{name}-profile"
+    if not target.exists() and legacy.exists():
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(legacy), str(target))
+            try:
+                legacy.parent.rmdir()  # 顺手清掉空壳目录
+            except OSError:
+                pass
+        except OSError:
+            return legacy
+    return target
+
+
+def is_legacy_profile(path: str | Path) -> bool:
+    """判断是不是老版本写死的 ~/.zhixue-downloader/xxx-profile。"""
+    try:
+        return Path(path).expanduser().resolve().is_relative_to(LEGACY_PROFILE_ROOT.resolve())
+    except (OSError, ValueError):
+        return False
 
 
 def free_port() -> int:

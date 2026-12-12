@@ -107,6 +107,17 @@ class Config(dict):
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError):
                 data = {}
+        # 老版本把配置目录写死在 ~/.zhixue-downloader/xxx-profile；视为「未设置」，
+        # 让它重新跟随程序目录（用户自己选过别的目录则保留）。
+        raw_profile = str(data.get("chrome_profile") or "").strip()
+        if raw_profile:
+            try:
+                from .chrome import is_legacy_profile
+
+                if is_legacy_profile(raw_profile):
+                    data["chrome_profile"] = ""
+            except Exception:  # noqa: BLE001 - 迁移失败不影响启动
+                pass
         return cls(data, path)
 
     def save(self, path: str | os.PathLike | None = None) -> Path:

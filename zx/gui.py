@@ -1254,7 +1254,10 @@ class App(tk.Tk):
         ttk.Label(line, text="次", style="Hint.TLabel").pack(side="left")
 
         # ---- 6 登录与浏览器 ----
-        box = card("6　登录与浏览器", "登录态用独立的浏览器配置目录，不会动你平时的浏览器。")
+        box = card(
+            "6　登录与浏览器",
+            "登录态用独立的浏览器配置目录，不会动你平时的浏览器；留空 = 跟随程序目录。",
+        )
         line = row(box)
         ttk.Label(line, text="配置目录").pack(side="left")
         ttk.Entry(line, textvariable=self.profile_var).pack(side="left", fill="x", expand=True, padx=6)
@@ -2138,7 +2141,7 @@ class App(tk.Tk):
         self.delay_max_var.set(float(cfg.get("throttle_max_delay") or 1.1))
         self.concurrency_var.set(int(cfg.get("throttle_concurrency") or 2))
         self.retries_var.set(int(cfg.get("throttle_retries") or 4))
-        self.profile_var.set(str(cfg.get("chrome_profile") or ""))
+        self.profile_var.set(str(cfg.get("chrome_profile") or chrome_mod.default_profile_dir()))
         self.ax_token_var.set(str(cfg.get("axToken") or ""))
         self.ax_ui_var.set(str(cfg.get("axId") or ""))
 
@@ -2183,7 +2186,15 @@ class App(tk.Tk):
         set_math_display(bool(self.math_display_var.get()))
         self.config_data["download_images"] = bool(self.images_var.get())
         self.config_data["image_threads"] = int(self.threads_var.get() or 6)
-        self.config_data["chrome_profile"] = self.profile_var.get().strip()
+        profile_raw = self.profile_var.get().strip()
+        try:
+            if profile_raw and Path(profile_raw).expanduser().resolve() == Path(
+                chrome_mod.default_profile_dir()
+            ).resolve():
+                profile_raw = ""  # 与默认一致 → 存空，继续跟随程序目录
+        except OSError:
+            pass
+        self.config_data["chrome_profile"] = profile_raw
         if hasattr(self, "delay_min_var"):
             lo = float(self.delay_min_var.get())
             hi = max(lo, float(self.delay_max_var.get()))

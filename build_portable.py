@@ -21,7 +21,7 @@ DIST = ROOT / "dist"
 SKIP_NAMES = {".git", "__pycache__", "dist", "dist_onedir", "build", "out", "probe",
               "sign", ".venv", "venv", "tests", "installer", "tools", "docs",
               # 配置里有 token，导出目录是本机内容 —— 都不随包走（首次运行自动生成）
-              "config", "output", ".tmp"}
+              "config", "output", ".tmp", "edge-profile", "chrome-profile"}
 SKIP_FILES = {".gitignore", "zhixue_config.json"}
 
 
