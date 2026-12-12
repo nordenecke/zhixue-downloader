@@ -1,8 +1,14 @@
-"""图片后处理：裁掉四周透明空白，内容居中，保持原像素密度（不缩放）。
+"""图片后处理：去掉「科大讯飞」类半透明水印底纹，并裁掉四周透明空白。
 
-智学网很多题图/图标是「整块画布 + 一点点内容」，四周大量透明像素，导出后
-在 Markdown/PDF 里会留下一大片空白。这里在图片落盘后做一次「按 alpha 通道取
-内容外接框」的裁剪：像素 1:1 拷贝（不重采样），只改画布大小。
+智学网导出的题图/图标常见两种浪费：
+
+1. 整块画布 + 一点点内容 → 四周大片透明；
+2. 透明区铺着一层浅灰半透明水印（科大讯飞底纹）→ 看着像「脏底」，
+   而且会把图片的外接框撑满整幅，导致怎么裁都裁不紧。
+
+处理顺序：先按「低 alpha + 中性灰 + 中亮度」把水印像素清零，再把
+接近全透明的残留（alpha ≤ alpha_floor）归零，最后按内容外接框裁剪。
+全程 1:1 拷贝像素，不缩放、不重采样，dpi 等元信息保留。
 """
 
 from __future__ import annotations
@@ -11,67 +17,100 @@ from pathlib import Path
 from typing import Optional, Tuple
 
 _ALPHA_MODES = ("RGBA", "LA", "PA")
+_IMG_SUFFIXES = (".png", ".gif", ".webp", ".bmp")
+
+# 水印判定：中性灰（RGB 通道差很小）+ 亮度中等（不是纯黑文字、也不是纯白纸）+ 低 alpha
+_WM_NEUTRAL = 24
+_WM_LOW = 120
+_WM_HIGH = 205
+_WM_ALPHA_MAX = 120
 
 
-def _alpha_bbox(im) -> Optional[Tuple[int, int, int, int]]:
-    """返回内容外接框（相对原图），全透明时返回 None。"""
-    try:
-        alpha = im.getchannel("A")
-    except (ValueError, KeyError):
-        return None
-    bbox = alpha.getbbox()
-    return bbox
+def _strip_watermark(im, *, neutral: int = _WM_NEUTRAL) -> Tuple[object, int]:
+    """把半透明中性灰的水印像素置为全透明，返回 (新图, 去掉的像素数)。"""
+    from PIL import Image, ImageChops
+
+    r, g, b, a = im.split()
+    mask = ImageChops.add(
+        ImageChops.difference(r, g), ImageChops.difference(g, b)
+    ).point(lambda v: 255 if v <= neutral else 0)
+    mask = ImageChops.multiply(mask, r.point(lambda v: 255 if _WM_LOW <= v <= _WM_HIGH else 0))
+    mask = ImageChops.multiply(mask, a.point(lambda v: 255 if v <= _WM_ALPHA_MAX else 0))
+    removed = mask.histogram()[255]
+    if not removed:
+        return im, 0
+    out = im.copy()
+    out.putalpha(ImageChops.subtract(a, mask))
+    return out, removed
 
 
-def trim_transparent(
+def clean_transparent(
     path: Path,
     *,
     margin: int = 2,
+    alpha_floor: int = 16,
     threshold: float = 0.90,
-) -> bool:
-    """把 PNG 四周的透明边裁掉，内容居中；返回是否真的改过文件。
+) -> Optional[dict]:
+    """去水印 + 裁透明边；返回统计信息，未改动时返回 None。
 
-    - ``margin``：裁完后四周留的透明像素（防止抗锯齿被切掉）；
-    - ``threshold``：内容面积占比超过这个值就认为「本来就很紧」，不动；
-    - 只处理带 alpha 的 PNG/JPG（JPG 无 alpha 会直接跳过）；
-    - 1:1 拷贝像素，不缩放、不重采样。
+    - ``margin``：裁完四周留的透明像素（防抗锯齿被切）；
+    - ``alpha_floor``：alpha 低于此值的残留（近透明噪点）归零后再算外接框；
+    - ``threshold``：内容占比已达此值视为「本来就紧」，只去水印不裁。
     """
     try:
         from PIL import Image
-    except ImportError:  # pragma: no cover - 无 PIL 时静默跳过
-        return False
+    except ImportError:  # pragma: no cover
+        return None
 
     path = Path(path)
-    if not path.exists() or path.suffix.lower() not in (".png", ".gif", ".webp", ".bmp"):
-        return False
+    if not path.exists() or path.suffix.lower() not in _IMG_SUFFIXES:
+        return None
 
     try:
         with Image.open(path) as src:
             if src.mode not in _ALPHA_MODES:
-                return False
-            bbox = _alpha_bbox(src)
-            if bbox is None:
-                return False
-            width, height = src.size
-            left, top, right, bottom = bbox
-            area = max(0, right - left) * max(0, bottom - top)
-            if width * height == 0 or area / float(width * height) >= threshold:
-                return False
+                return None
+            info = dict(src.info)
+            im = src.convert("RGBA")
 
+        im, removed = _strip_watermark(im)
+        alpha = im.getchannel("A").point(lambda v: 0 if v <= alpha_floor else v)
+        im.putalpha(alpha)
+        bbox = alpha.getbbox()
+        if bbox is None:
+            return None
+
+        width, height = im.size
+        left, top, right, bottom = bbox
+        area = max(0, right - left) * max(0, bottom - top)
+        too_tight = width * height == 0 or area / float(width * height) >= threshold
+
+        new_w, new_h = width, height
+        if not too_tight:
             left = max(0, left - margin)
             top = max(0, top - margin)
             right = min(width, right + margin)
             bottom = min(height, bottom + margin)
-            if (left, top, right, bottom) == (0, 0, width, height):
-                return False
+            if (left, top, right, bottom) != (0, 0, width, height):
+                im = im.crop((left, top, right, bottom))
+                new_w, new_h = im.size
 
-            info = dict(src.info)
-            cropped = src.crop((left, top, right, bottom))
-            # 原样保存，保留 dpi 等信息（像素密度不变）
-            params = {}
-            if "dpi" in info:
-                params["dpi"] = info["dpi"]
-            cropped.save(path, format="PNG", **params)
-        return True
-    except Exception:  # noqa: BLE001 - 后处理失败不应该影响下载
-        return False
+        if not removed and (new_w, new_h) == (width, height):
+            return None
+
+        params = {}
+        if "dpi" in info:
+            params["dpi"] = info["dpi"]
+        im.save(path, format="PNG", **params)
+        return {
+            "removed": removed,
+            "before": (width, height),
+            "after": (new_w, new_h),
+        }
+    except Exception:  # noqa: BLE001 - 后处理失败不应影响下载
+        return None
+
+
+def trim_transparent(path: Path, *, margin: int = 2, threshold: float = 0.90) -> bool:
+    """兼容旧接口：只做去水印 + 裁剪，返回是否改动过文件。"""
+    return clean_transparent(path, margin=margin, threshold=threshold) is not None

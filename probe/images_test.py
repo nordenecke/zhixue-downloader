@@ -10,7 +10,7 @@ from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from zx.images import trim_transparent  # noqa: E402
+from zx.images import clean_transparent, trim_transparent  # noqa: E402
 
 
 def make_padded(path: Path, size=(400, 120), core=(80, 24)) -> tuple:
@@ -60,6 +60,20 @@ def main() -> int:
     p3 = tmp / "empty.png"
     Image.new("RGBA", (100, 100), (0, 0, 0, 0)).save(p3)
     check("全透明图跳过", trim_transparent(p3) is False)
+
+    # 3.5) 带「科大讯飞」式浅灰水印 → 水印清零、只剩真内容
+    p35 = tmp / "watermarked.png"
+    im = Image.new("RGBA", (600, 100), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(im)
+    for wx in range(0, 600, 120):
+        draw.text((wx, 40), "科大讯飞", fill=(160, 160, 160, 90))
+    draw.rectangle([20, 40, 40, 60], fill=(0, 0, 0, 255))
+    im.save(p35)
+    info = clean_transparent(p35)
+    with Image.open(p35) as im2:
+        w35, h35 = im2.size
+    check("水印图被处理", bool(info) and info["removed"] > 0)
+    check(f"水印已清理、画布收到内容（{w35}x{h35}）", w35 <= 40 and h35 <= 40)
 
     # 4) 无 alpha 的 JPG → 不动
     p4 = tmp / "photo.jpg"

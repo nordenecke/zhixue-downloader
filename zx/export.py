@@ -225,12 +225,15 @@ class ImageDownloader:
             return reuse
         path = target_dir / f"img_{index:03d}_{digest}{ext}"
         path.write_bytes(body)
-        # 题图/图标常见「大画布 + 小内容」，落盘后按 alpha 裁掉透明边
+        # 题图/图标常见「大画布 + 水印底纹 + 小内容」：先去掉半透明水印，再裁透明边
         if ext in (".png", ".gif", ".webp", ".bmp"):
-            from .images import trim_transparent
+            from .images import clean_transparent
 
-            if trim_transparent(path):
-                self.log(f"  裁剪透明边：{path.name}")
+            info = clean_transparent(path)
+            if info:
+                (bw, bh), (aw, ah) = info["before"], info["after"]
+                extra = f"，去水印 {info['removed']} px" if info["removed"] else ""
+                self.log(f"  裁图：{path.name} {bw}x{bh} → {aw}x{ah}{extra}")
         return path
 
     def download(self, urls: Iterable[str], target_dir: Path) -> Dict[str, Path]:
