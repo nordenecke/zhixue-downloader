@@ -53,23 +53,25 @@ def main() -> int:
     check("图标文件存在", (Path(gui.__file__).parent / "assets" / "zx.ico").exists())
     check("登录菜单按钮", app.btn_login.cget("text").startswith("刷新登录态"))
 
-    print("[2] 选目录 / 打开目录")
-    picked = app._pick_base_dir("测试")
-    check("返回所选目录", picked == tmp / "picked")
-    check("记住最近导出目录", app._last_export_root == picked)
-    check("同步设置里的目录", str(app.dir_var.get()) == str(tmp / "picked"))
+    print("[2] 设置页选目录（即时生效） / 打开目录")
+    app.choose_output_dir()
+    check("目录已写入设置", str(app.dir_var.get()) == str(tmp / "picked"))
     check("写回 config", str(cfg.output_dir) == str(tmp / "picked"))
+    check("记住最近导出目录", app._last_export_root == tmp / "picked")
 
-    # 保存失败也不能影响导出
+    # 保存失败也不能影响本次切换
     original_save = cfg.save
     cfg.save = lambda: (_ for _ in ()).throw(PermissionError("WinError 5"))  # type: ignore
     gui.filedialog.askdirectory = lambda **k: str(tmp / "picked2")
-    picked2 = app._pick_base_dir("测试2")
-    check("保存失败仍返回目录", picked2 == tmp / "picked2")
+    app.choose_output_dir()
+    check("保存失败仍切换目录", str(app.dir_var.get()) == str(tmp / "picked2"))
     cfg.save = original_save  # type: ignore
 
     app.open_output_dir()
-    check("打开的是最近目录", opened and opened[-1] == str(tmp / "picked2"), str(opened[-1:]))
+    check("打开的是设置里的目录", opened and opened[-1] == str(tmp / "picked2"), str(opened[-1:]))
+
+    # 导出前不再弹选择框：导出入口直接读配置里的目录
+    check("导出不再调用目录选择", not hasattr(app, "_pick_base_dir"))
 
     print("[3] 设置页分组")
     for name in ("dir_var", "json_var", "md_var", "docx_var", "pdf_var", "tree_var",

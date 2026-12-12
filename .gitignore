@@ -27,3 +27,4 @@ installer/payload.zip
 sign/
 打开登录窗口*.cmd
 vendor/
+config/

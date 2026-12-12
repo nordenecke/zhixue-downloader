@@ -1015,7 +1015,7 @@ class App(tk.Tk):
             messagebox.showinfo(APP_TITLE, "先勾选要导出的学情报告")
             return
         items = [self.report_tree.payload(iid) for iid in iids]
-        base = self._pick_base_dir("选择学情报告的导出目录")
+        base = Path(self.config_data.output_dir)
         if base is None:
             return
         self._export_reports(items, "导出学情报告", base)
@@ -1142,7 +1142,7 @@ class App(tk.Tk):
             side="left", padx=8
         )
         ttk.Button(line, text="打开导出目录", command=self.open_output_dir).pack(side="left")
-        self.settings_hint = ttk.Label(line, text="改动需要点「保存设置」", style="Hint.TLabel")
+        self.settings_hint = ttk.Label(line, text="导出目录选完立即生效；其余改动需要点「保存设置」", style="Hint.TLabel")
         self.settings_hint.pack(side="right")
 
     def _build_settings_tab(self) -> None:
@@ -1155,7 +1155,7 @@ class App(tk.Tk):
 
         ttk.Label(
             tab,
-            text="这里的设置影响「导出」与「登录」；改完点底部常驻条的「保存设置」。"
+            text="这里的设置影响「导出」与「登录」；导出目录选完立即生效，其余改完点底部常驻条的「保存设置」。"
             "导出时仍会再让你选一次目录（选「是」才会改成默认）。",
             style="Hint.TLabel",
             wraplength=int(980 * self.scale),
@@ -1606,35 +1606,6 @@ class App(tk.Tk):
         if pending is not None:
             pending()
 
-    def _pick_base_dir(self, title: str = "选择导出目录") -> Optional[Path]:
-        """导出前让用户选目录；可顺手设为默认。保存失败不能影响这次导出。"""
-        current = Path(self.config_data.output_dir)
-        chosen = filedialog.askdirectory(
-            parent=self, title=title, initialdir=str(current), mustexist=False
-        )
-        if not chosen:
-            return None
-        path = Path(chosen)
-        try:
-            same = path.resolve() == current.resolve()
-        except OSError:
-            same = str(path) == str(current)
-        if not same and messagebox.askyesno(
-            APP_TITLE,
-            f"以后默认导出到下面这个目录吗？\n\n{path}\n\n选「否」= 只这一次",
-        ):
-            # Config.output_dir 是只读 property，必须走下标赋值（否则这里就抛异常，
-            # 导出根本不会开始——这正是「选完目录却没导出」的根因）
-            self.config_data["output_dir"] = str(path)
-            if hasattr(self, "dir_var"):
-                self.dir_var.set(str(path))
-            try:
-                self.config_data.save()
-            except Exception as exc:  # noqa: BLE001 - 存不下就只生效这一次
-                self.log(f"⚠ 默认目录没保存成功（{exc}），本次仍导出到 {path}")
-        self._last_export_root = path
-        return path
-
     def _export_options(self, *, sheets: bool, errorbooks: bool) -> ExportOptions:
         if hasattr(self, "math_display_var"):
             # 界面上刚改的勾选立刻生效，不必先点「保存设置」
@@ -1667,7 +1638,7 @@ class App(tk.Tk):
             messagebox.showinfo(APP_TITLE, "先勾选要导出的考试")
             return
         exams = [self.exam_tree.payload(iid) for iid in iids]
-        base = self._pick_base_dir("选择考试的导出目录")
+        base = Path(self.config_data.output_dir)
         if base is None:
             return
         root = base / "考试"
@@ -1925,7 +1896,7 @@ class App(tk.Tk):
             messagebox.showinfo(APP_TITLE, "先勾选要导出的试卷")
             return
         items = [self.paper_tree.payload(iid) for iid in iids]
-        base = self._pick_base_dir("选择试卷的导出目录")
+        base = Path(self.config_data.output_dir)
         if base is None:
             return
         root = base / "试卷库"
@@ -2071,7 +2042,7 @@ class App(tk.Tk):
             messagebox.showinfo(APP_TITLE, "先勾选要导出错题本的试卷")
             return
         items = [self.error_tree.payload(iid) for iid in iids]
-        base = self._pick_base_dir("选择错题本的导出目录")
+        base = Path(self.config_data.output_dir)
         if base is None:
             return
         root = base / "错题本"
@@ -2096,9 +2067,24 @@ class App(tk.Tk):
             self.log(f"  · {tip}")
 
     def choose_output_dir(self) -> None:
+        """选择导出目录：选完立即写进配置并保存，不需要再点「保存设置」。"""
         path = filedialog.askdirectory(initialdir=self.dir_var.get() or str(Path.home()))
-        if path:
-            self.dir_var.set(path)
+        if not path:
+            return
+        target = Path(path)
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.log(f"⚠ 目录不可用（{exc}）：{target}")
+            return
+        self.dir_var.set(str(target))
+        self.config_data["output_dir"] = str(target)
+        self._last_export_root = target
+        try:
+            self.config_data.save()
+            self.log(f"导出目录已改为：{target}（已保存，立即生效）")
+        except Exception as exc:  # noqa: BLE001 - 存不下也算生效
+            self.log(f"⚠ 目录已切换但保存失败（{exc}）：{target}")
 
     def choose_profile_dir(self) -> None:
         path = filedialog.askdirectory(initialdir=self.profile_var.get())

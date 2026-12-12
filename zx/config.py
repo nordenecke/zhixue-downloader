@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 from typing import Any, Dict, List
@@ -44,14 +45,38 @@ DEFAULTS: Dict[str, Any] = {
 }
 
 
+CONFIG_DIR_NAME = "config"
+
+
+def config_dir() -> Path:
+    """配置目录：<程序目录>/config（随包走，便携）。"""
+    target = app_dir() / CONFIG_DIR_NAME
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return target
+
+
 def config_path(explicit: str | os.PathLike | None = None) -> Path:
-    """定位配置文件。优先显式路径，其次当前目录，最后程序目录。"""
+    """定位配置文件：<程序目录>/config/zhixue_config.json。
+
+    老版本把配置放在程序目录或当前工作目录，这里做一次性迁移（复制过去，
+    原文件保留），避免升级后配置「丢」了。
+    """
     if explicit:
         return Path(explicit).expanduser().resolve()
-    local = Path(DEFAULT_CONFIG_NAME)
-    if local.exists():
-        return local.resolve()
-    return app_dir() / DEFAULT_CONFIG_NAME
+    target = config_dir() / DEFAULT_CONFIG_NAME
+    if target.exists():
+        return target.resolve()
+    for legacy in (Path(DEFAULT_CONFIG_NAME), app_dir() / DEFAULT_CONFIG_NAME):
+        try:
+            if legacy.exists() and legacy.resolve() != target.resolve():
+                shutil.copy2(legacy, target)
+                return target.resolve()
+        except OSError:
+            return legacy.resolve()
+    return target
 
 
 def app_dir() -> Path:
@@ -120,15 +145,16 @@ class Config(dict):
 
     @property
     def output_dir(self) -> Path:
+        """导出目录：设置里填了就用它；否则 <程序目录>/output（不存在就建）。"""
         raw = str(self.get("output_dir") or "").strip()
         if raw:
             return Path(raw).expanduser()
-        import sys
-
-        if getattr(sys, "frozen", False):
-            # 打包版默认写程序目录：安全软件常拦未签名 exe 写「文档」
-            return Path(sys.executable).resolve().parent / "导出"
-        return Path.home() / "Documents" / "智学网导出"
+        default = app_dir() / "output"
+        try:
+            default.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return default
 
     def masked_token(self) -> str:
         t = self.token
