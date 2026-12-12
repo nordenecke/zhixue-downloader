@@ -44,7 +44,7 @@ def copy_tree(src: Path, dst: Path) -> None:
             shutil.copytree(item, target, ignore=shutil.ignore_patterns(*SKIP_NAMES), dirs_exist_ok=True)
         elif item.suffix in {".py"} or item.name in {
             "requirements.txt", "requirements-pdf.txt", "README.md", "LICENSE",
-            "start-gui.bat", "start-cli.bat", "install-deps.bat",
+            "start-gui.bat", "start-cli.bat", "install-deps.bat", "诊断.bat",
         }:
             shutil.copy2(item, target)
 

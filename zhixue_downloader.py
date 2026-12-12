@@ -48,7 +48,7 @@ from zx.labels import (
 from zx.throttle import RiskStop
 from zx.export import ExportOptions, export_exam, export_single_paper
 
-VERSION = "3.1.16"
+VERSION = "3.1.17"
 HEADERS_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
