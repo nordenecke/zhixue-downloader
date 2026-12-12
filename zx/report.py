@@ -599,8 +599,9 @@ def export_report(
         downloader = ImageDownloader(log=log, threads=options.threads)
         mapping = downloader.download(image_urls, assets)
         result.images = downloader.count
+        rel_dir = assets.name  # report.assets/，与 md 同目录，相对引用
         for url, path in mapping.items():
-            md = md.replace(f"]({url})", f"]({path.name})")
+            md = md.replace(f"]({url})", f"]({rel_dir}/{path.name})")
 
     payload = dict(report)
     payload["markdown"] = md
