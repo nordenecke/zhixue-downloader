@@ -1,7 +1,8 @@
 @echo off
 setlocal
-cd /d "%~dp0"
-set "PYTHONPATH=%~dp0vendor;%PYTHONPATH%"
+for %%I in ("%~dp0.") do set "HERE=%%~fI"
+cd /d "%HERE%"
+set "PYTHONPATH=%HERE%\vendor;%PYTHONPATH%"
 set "PY="
 where py >nul 2>&1 && set "PY=py -3"
 if not defined PY (
@@ -16,8 +17,8 @@ if not defined PY (
   exit /b 1
 )
 if "%~1"=="" (
-  %PY% zhixue_downloader.py --help
+  %PY% "%HERE%\zhixue_downloader.py" --help
 ) else (
-  %PY% zhixue_downloader.py %*
+  %PY% "%HERE%\zhixue_downloader.py" %*
 )
 pause
