@@ -42,7 +42,7 @@ if not defined PY (
 
 echo [1/2] 环境自检...（目录 %HERE%）
 %PY% "%HERE%\zhixue_downloader.py" --doctor
-if errorlevel 1 (
+if not "%errorlevel%"=="0" (
   echo.
   echo [!] 自检没通过，按上面提示处理后再双击本文件。
   echo     日志：%LOG%
@@ -56,6 +56,15 @@ echo [2/2] 启动界面...（如果窗口没出现，把 logs\gui.log 与 %LOG% 
 set "RC=%errorlevel%"
 if not "%RC%"=="0" (
   echo.
+  if "%RC%"=="-1073741819" (
+    echo [!] Python 解释器直接崩溃（0xC0000005 访问违例），连日志都没写出来。
+    echo     先分开验证是不是 Python 本身的问题：
+    echo        %PY% -c "print('ok')"
+    echo        %PY% -c "import tkinter; tkinter.Tk().destroy(); print('tk ok')"
+    echo     两条都崩 = 这个 Python 装坏了 / 被安全软件拦，重装 python.org 3.12 或 3.13 再试；
+    echo     只有第二条崩 = Tk 组件有问题，同样建议换 3.12/3.13。
+    echo.
+  )
   echo [!] 界面异常退出（代码 %RC%），最后 40 行日志：
   echo ------------------------------------------------
   powershell -NoProfile -Command "Get-Content -Path '%LOG%' -Tail 40" 2>nul

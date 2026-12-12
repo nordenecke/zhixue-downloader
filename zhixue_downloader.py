@@ -48,7 +48,7 @@ from zx.labels import (
 from zx.throttle import RiskStop
 from zx.export import ExportOptions, export_exam, export_single_paper
 
-VERSION = "3.1.15"
+VERSION = "3.1.16"
 HEADERS_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
@@ -1351,14 +1351,19 @@ def cmd_doctor(cfg: Config, args: argparse.Namespace) -> int:
         print(f"tkinter  ✗ 不可用：{exc!r}")
         print("         这个 Python 没带 tkinter，请换用 python.org 的完整安装包")
 
-    try:
-        import requests  # noqa: F401
-        import PIL  # noqa: F401
-        print("依赖     requests / Pillow 可导入")
-    except Exception as exc:  # noqa: BLE001
-        ok = False
-        print(f"依赖     ✗ 导入失败：{exc!r}")
-        print("         先跑一次 install-deps.bat")
+    # 只探测、不导入：扩展模块 ABI 不匹配时 import 会直接把解释器打崩（0xC0000005），
+    # 那样连日志都来不及写，所以这里用 find_spec。
+    import importlib.util
+
+    for mod in ("requests", "PIL", "fitz", "tqdm", "websocket"):
+        spec = None
+        try:
+            spec = importlib.util.find_spec(mod)
+        except Exception:  # noqa: BLE001
+            spec = None
+        print(f"依赖     {mod:<10} {'✓' if spec else '✗ 找不到'}")
+        if not spec:
+            ok = False
 
     for label, path in (("配置目录", Path(cfg.path).parent if cfg.path else Path.cwd()),
                         ("导出目录", Path(cfg.output_dir)),
