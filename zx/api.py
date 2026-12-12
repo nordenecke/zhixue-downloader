@@ -29,6 +29,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional
 
 import requests
 
+from .schoolyear import bounds, current_year_start
 from .throttle import RiskStop, Throttle, TransientError, looks_like_rate_limit
 
 WWW = "https://www.zhixue.com"
@@ -334,7 +335,18 @@ class ZhixueClient:
     # ------------------------------------------------------------------ 考试
     def academic_years(self) -> List[AcademicYear]:
         raw = self._www_get("/zhixuebao/base/common/academicYear") or []
-        return [AcademicYear.from_raw(item) for item in raw]
+        years = [AcademicYear.from_raw(item) for item in raw]
+        for year in years:
+            if year.begin_ms <= 0 or year.end_ms <= 0:
+                start, end = bounds(int(year.code.split("-")[0] or 0) or current_year_start())
+                year.begin_ms, year.end_ms = start, end
+        # 服务端顺序不稳定：统一按学年代码倒序，保证 [0] 是最新学年
+        years.sort(key=lambda item: item.code, reverse=True)
+        newest = current_year_start()
+        if not any(y.code.startswith(str(newest)) for y in years):
+            start, end = bounds(newest)
+            years.insert(0, AcademicYear(f"{newest}-{newest + 1}", f"{newest}-{newest + 1} 学年", start, end))
+        return years
 
     def iter_exams(
         self, year: AcademicYear, page_size: int = 20, max_pages: int = 50

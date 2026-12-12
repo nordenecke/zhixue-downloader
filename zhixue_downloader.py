@@ -740,6 +740,41 @@ def print_exams(exams: List[Dict[str, Any]]) -> None:
         )
 
 
+def cmd_years(cfg: Config, args: argparse.Namespace) -> int:
+    """打印学年窗口与各窗口能取到的数据量，用于定位「最近一年没数据」。"""
+    from datetime import datetime
+
+    from zx import schoolyear
+    from zx.api import ZhixueClient
+    from zx.report import ReportClient
+
+    client = ZhixueClient(cfg.token, cfg.uid, timeout=30, session_id=str(cfg.get("tlsysSessionId") or ""))
+    years = client.academic_years()
+    print(f"当前学年代码 {schoolyear.year_code()}（窗口从 {schoolyear.SCHOOL_YEAR_START_MONTH} 月 1 日算起）")
+    print(f"{'学年代码':<12}{'起':<12}{'止':<12}{'考试数':>6}{'考试报告':>8}")
+    report = ReportClient(cfg.token)
+    for year in years[:5]:
+        start = datetime.fromtimestamp(year.begin_ms / 1000, schoolyear.CST)
+        end = datetime.fromtimestamp(year.end_ms / 1000, schoolyear.CST)
+        try:
+            exams = list(client.iter_exams(year))
+        except Exception as exc:  # noqa: BLE001
+            exams = []
+            print(f"{year.code:<12}取考试失败：{exc}")
+        print(f"{year.code:<12}{start:%Y-%m-%d}  {end:%Y-%m-%d}  {len(exams):>6}")
+
+    print()
+    print("按「最近 1 个学年」窗口再取一次报告列表：")
+    latest = report.list_reports("exam", years=1)
+    if latest:
+        newest = max(latest, key=lambda x: x.get("examCreateDateTime") or 0)
+        when = datetime.fromtimestamp(int(newest.get("examCreateDateTime") or 0) / 1000, schoolyear.CST)
+        print(f"  共 {len(latest)} 份，最新一份：{when:%Y-%m-%d %H:%M} {newest.get('examName')}")
+    else:
+        print("  0 份（当前学年窗口内没有报告）")
+    return 0
+
+
 def cmd_exams(cfg: Config, args: argparse.Namespace) -> int:
     client = ensure_client(cfg)
     exams = load_exams(cfg, client, int(getattr(args, "years", 3) or 3))
@@ -1465,6 +1500,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="查看登录态与配置")
     st = sub.add_parser("selftest", help="检查某个目录能不能写（排查权限问题）")
     st.add_argument("--dir", default="", help="要测试的目录；留空测默认导出目录")
+
+    p_years = sub.add_parser("years", help="检查学年窗口（数据查不到时先跑这个）")
+    add_common(p_years)
 
     add_common(sub.add_parser("exams", help="列出可下载的考试"))
 

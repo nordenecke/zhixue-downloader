@@ -33,6 +33,7 @@ from .paths import resolve_root
 from .api import AuthError, ZhixueError
 from .export import ImageDownloader, ExportOptions, _as_url_list, safe_name
 from .htmlmd import html_to_markdown, text_only
+from .schoolyear import recent_bounds
 from .throttle import RiskStop, Throttle
 
 BASE = "https://ali-bg.zhixue.com/api-parentReport/report"
@@ -131,13 +132,10 @@ class ReportClient:
         limit: int = 0,
     ) -> List[Dict[str, Any]]:
         """按学年拉报告列表（``report_type`` 取 exam / homework）。"""
-        now = datetime.now(CST)
         items: List[Dict[str, Any]] = []
         seen: set = set()
         page = 1
-        for index in range(max(1, years)):
-            start = int(datetime(now.year - index - 1, 8, 1, tzinfo=CST).timestamp() * 1000)
-            end = int(datetime(now.year - index, 8, 1, tzinfo=CST).timestamp() * 1000) - 1
+        for start, end in recent_bounds(years):
             page = 1
             while page <= 30:
                 result = self.call(
