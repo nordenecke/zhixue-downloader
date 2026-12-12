@@ -800,3 +800,13 @@ python probe/app_api_probe.py --cap probe/cap/<抓包目录>
 | 抓到一堆但全是 `static.zhixue.com` 的 js | 试卷库走的是 WebView 的 H5 | 用 `chrome://inspect` 连手机 WebView，直接看 XHR，再按方案 B 导出 HAR |
 
 抓到之后把目录发我，我按它的入参/返回把「全国试卷库」接成新的数据源（筛选维度、分页、图片与答案字段都能对上）。
+
+## 依赖与 Python 版本（2026-12-12 补）
+
+| 情况 | 现象 | 处理 |
+| --- | --- | --- |
+| Python 3.14 + 旧 vendor | `import requests` 直接崩（退出码 `-1073741819` / `0xC0000005`），主程序无任何输出 | 启动脚本会**自动删掉** `vendor\charset_normalizer\*.pyd` 后重试；仍不行就装 3.12/3.13 |
+| PyMuPDF 1.24.x + Python 3.14 | `AttributeError: module 'typing' has no attribute 'ByteString'`（PDF 降级为图片版） | `requirements-pdf.txt` 已改 `pymupdf>=1.26.4,<2`，跑一次 `install-deps.bat` 升级 |
+| 想最稳 | — | 用 Python **3.12 或 3.13**，依赖全有现成轮子 |
+
+`install-deps.bat` 现在会：装依赖 → 删除 charset_normalizer 的编译扩展（强制纯 Python）→ `import requests, PIL, tqdm, websocket` 验证，失败会打印处理建议。

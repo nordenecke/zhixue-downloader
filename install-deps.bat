@@ -24,6 +24,19 @@ echo.
 %PY% -q -m pip install --no-deps --upgrade --disable-pip-version-check --target "%HERE%\vendor" -r "%HERE%\requirements.txt" -r "%HERE%\requirements-pdf.txt"
 if errorlevel 1 goto fail
 echo.
+rem charset_normalizer's compiled extension (cp3xx .pyd) crashes on some Python builds (e.g. 3.14)
+rem delete it so the package falls back to its pure-Python implementation
+if exist "%HERE%\vendor\charset_normalizer" del /q "%HERE%\vendor\charset_normalizer\*.pyd" 2>nul
+
+echo Verifying dependencies ...
+%PY% -c "import requests, PIL.Image, tqdm, websocket; print('deps ok')"
+if not "%errorlevel%"=="0" (
+  echo [x] Dependency check FAILED. Copy the error above to the author.
+  echo     Workaround: install Python 3.12 or 3.13, then run this file again.
+  pause
+  exit /b 1
+)
+
 echo OK - dependencies installed into vendor\
 echo Now double-click start-gui.bat
 pause

@@ -4,6 +4,7 @@ chcp 65001 >nul
 for %%I in ("%~dp0.") do set "HERE=%%~fI"
 cd /d "%HERE%"
 set "PYTHONPATH=%HERE%\vendor;%PYTHONPATH%"
+
 if not exist "%HERE%\logs" mkdir "%HERE%\logs"
 set "LOG=%HERE%\logs\launch-%RANDOM%.log"
 
@@ -38,6 +39,31 @@ if not defined PY (
   echo.
   pause
   exit /b 1
+)
+
+rem very new Python (>=3.14) may not have ready binary wheels yet: warn, do not block
+%PY% -c "import sys;v=sys.version_info;sys.exit(1 if (v[0]==3 and v[1]>=14) else 0)" >nul 2>&1
+if not "%errorlevel%"=="0" (
+  echo.
+  echo [!] 检测到 Python 3.14+。部分二进制依赖还没有适配版本，
+  echo     如果后面报 requests/PyMuPDF 出错，请装 Python 3.12 或 3.13 再跑。
+  echo.
+)
+
+rem self-heal: charset_normalizer's compiled ext can crash the interpreter (0xC0000005)
+%PY% -c "import requests" >nul 2>&1
+if not "!errorlevel!"=="0" (
+  if exist "%HERE%\vendor\charset_normalizer" (
+    echo [!] requests 导入失败，尝试删除 charset_normalizer 的编译扩展并重试...
+    del /q "%HERE%\vendor\charset_normalizer\*.pyd" 2>nul
+    %PY% -c "import requests" >nul 2>&1
+  )
+)
+if not "!errorlevel!"=="0" (
+  echo.
+  echo [!] requests 仍然导入失败：多半是 Python 版本与依赖不匹配。
+  echo     建议装 Python 3.12 或 3.13，或先运行 install-deps.bat 重装依赖。
+  echo.
 )
 
 echo [1/2] 环境自检...（目录 %HERE%）

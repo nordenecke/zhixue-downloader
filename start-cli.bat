@@ -3,6 +3,7 @@ setlocal
 for %%I in ("%~dp0.") do set "HERE=%%~fI"
 cd /d "%HERE%"
 set "PYTHONPATH=%HERE%\vendor;%PYTHONPATH%"
+
 set "PY="
 where py >nul 2>&1 && set "PY=py -3"
 if not defined PY (
@@ -16,6 +17,29 @@ if not defined PY (
   pause
   exit /b 1
 )
+rem very new Python (>=3.14) may not have ready binary wheels yet: warn, do not block
+%PY% -c "import sys;v=sys.version_info;sys.exit(1 if (v[0]==3 and v[1]>=14) else 0)" >nul 2>&1
+if not "%errorlevel%"=="0" (
+  echo.
+  echo [!] Detected Python 3.14+. Some binary deps have no wheel yet.
+  echo     If requests / PyMuPDF fail later, install Python 3.12 or 3.13.
+  echo.
+)
+rem self-heal: charset_normalizer's compiled ext can crash the interpreter (0xC0000005)
+%PY% -c "import requests" >nul 2>&1
+if "%errorlevel%"=="0" goto zx_deps_ok
+if exist "%HERE%\vendor\charset_normalizer" (
+  echo [!] requests failed to import; removing charset_normalizer compiled extension and retrying...
+  del /q "%HERE%\vendor\charset_normalizer\*.pyd" 2>nul
+  %PY% -c "import requests" >nul 2>&1
+)
+if "%errorlevel%"=="0" goto zx_deps_ok
+echo.
+echo [!] requests still fails: Python version likely incompatible with bundled deps.
+echo     Install Python 3.12 or 3.13, or run install-deps.bat to reinstall deps.
+echo.
+:zx_deps_ok
+
 if "%~1"=="" (
   %PY% "%HERE%\zhixue_downloader.py" --help
 ) else (
