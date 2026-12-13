@@ -48,7 +48,7 @@ from zx.labels import (
 from zx.throttle import RiskStop
 from zx.export import ExportOptions, export_exam, export_single_paper
 
-VERSION = "3.1.22"
+VERSION = "3.1.23"
 HEADERS_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
@@ -1032,11 +1032,19 @@ def report_rows(cfg: Config, args: argparse.Namespace) -> List[Dict[str, Any]]:
     """
     if not getattr(args, "years", None):
         args.years = 1
+    from zx import report_types as rt
     from zx.report import ReportClient, TYPE_LABELS
     from zx.throttle import Throttle
 
-    want = getattr(args, "report_type", None) or "exam"
-    client = ReportClient(cfg.token, throttle=Throttle.from_config(cfg))
+    want = getattr(args, "report_type", None) or "all"
+    client = ReportClient(
+        cfg.token,
+        throttle=Throttle.from_config(cfg),
+        student_id=str(cfg.get("student_id") or ""),
+        school_id=str(cfg.get("school_id") or ""),
+        clazz_id=str(cfg.get("clazz_id") or ""),
+        app_token=str(cfg.get("app_token") or ""),
+    )
     try:
         items = client.list_reports(
             "exam",
@@ -1058,25 +1066,54 @@ def report_rows(cfg: Config, args: argparse.Namespace) -> List[Dict[str, Any]]:
         if not exam_id or exam_id in seen:
             continue
         seen.add(exam_id)
-        is_hw = str(item.get("examType") or "") in ("homework", "limitedTimeWork")
-        if want == "exam" and is_hw:
-            continue
-        if want == "homework" and not is_hw:
-            continue
-        kind = "homework" if is_hw else "exam"
-        item["_reportType"] = kind
+        item["_source"] = "exam"
+        item["_reportType"] = "exam"
         rows.append(
             {
                 "examId": exam_id,
                 "shortId": exam_id[:8],
                 "date": format_time(item.get("examCreateDateTime")),
-                "reportType": kind,
-                "type": item.get("examTypeName") or TYPE_LABELS.get(kind, kind),
+                "reportType": "exam",
+                "kind": rt.label(rt.kind_of(item)) or item.get("examTypeName") or "考试报告",
                 "name": item.get("examName") or "",
                 "score": item.get("score") if item.get("score") is not None else "",
+                "new": bool(item.get("newFlag")),
                 "raw": item,
             }
         )
+
+    # 作业报告 tab 是另一套接口
+    if want == "homework":
+        rows = []
+    if want in ("all", "homework"):
+        try:
+            for item in client.homework_list(years=getattr(args, "years", 1) or 1):
+                hid = str(item.get("homeworkId") or "")
+                if not hid or hid in seen:
+                    continue
+                seen.add(hid)
+                rows.append(
+                    {
+                        "examId": hid,
+                        "shortId": hid[:8],
+                        "date": (str(item.get("generateTime"))[:16].replace("T", " ")
+                         if item.get("generateTime") and not str(item.get("generateTime")).isdigit()
+                         else format_time(item.get("generateTime"))),
+                        "reportType": "homework",
+                        "kind": rt.label(rt.kind_of(item)) or "作业报告",
+                        "name": item.get("homeworkName") or "",
+                        "score": "",
+                        "new": bool(item.get("newFlag")),
+                        "raw": item,
+                    }
+                )
+        except Exception as exc:  # noqa: BLE001
+            _log(args, f"作业报告列表获取失败：{exc}")
+    else:
+        rows = [r for r in rows if r["reportType"] == want]
+    keyword = (getattr(args, "keyword", None) or "").strip().lower()
+    if keyword:
+        rows = [r for r in rows if keyword in str(r.get("name") or "").lower()]
     rows.sort(key=lambda r: r["date"], reverse=True)
     limit = getattr(args, "limit", 0) or 0
     return rows[:limit] if limit else rows
@@ -1110,9 +1147,27 @@ def pick_reports(rows: Sequence[Dict[str, Any]], args: argparse.Namespace) -> Li
     return list(rows)
 
 
+def cmd_harvest_app_token(cfg: Config, args: argparse.Namespace) -> int:
+    """从抓包目录里挑一条最新的、未过期的 App token 写进配置（作业详情用）。"""
+    import datetime as _dt
+
+    from zx.report import harvest_app_token
+
+    token, exp = harvest_app_token(getattr(args, "capture", None))
+    if not token:
+        _log(args, "抓包目录里没有找到未过期的 App token（uid 235c5a2f…）。")
+        _log(args, "请先抓一次：probe\\run_capture.cmd --decrypt → App 打开 2~3 份作业详情 → Ctrl+C")
+        return 1
+    cfg["app_token"] = token
+    path = cfg.save()
+    when = _dt.datetime.fromtimestamp(exp).strftime("%Y-%m-%d %H:%M")
+    _log(args, f"已写入 app_token（有效期至 {when}）→ {path}")
+    return 0
+
+
 def cmd_reports(cfg: Config, args: argparse.Namespace) -> int:
     rows = report_rows(cfg, args)
-    emit_rows(rows, args, ("date", "type", "name", "score", "shortId"))
+    emit_rows(rows, args, ("date", "kind", "name", "shortId"))
     return 0
 
 
@@ -1144,9 +1199,31 @@ def cmd_export_reports(cfg: Config, args: argparse.Namespace) -> int:
         name = row.get("name") or row["examId"]
         _log(args, f"[{i}/{len(picked)}] {name}")
         try:
+            raw = row.get("raw") or row
+            if raw.get("_source") == "homework":
+                from zx.homework_report import build_homework_report, export_homework
+
+                homework = build_homework_report(
+                    client,
+                    raw,
+                    with_detail=bool(cfg.get("app_token")),
+                    log=lambda msg: _log(args, "  " + msg),
+                )
+                folder, files = export_homework(homework, root, options, log=lambda msg: _log(args, "  " + msg))
+                _log(args, f"  → {folder}")
+                results.append(
+                    {
+                        "examId": row["examId"],
+                        "name": name,
+                        "folder": str(folder),
+                        "files": [str(f) for f in files],
+                        "kind": homework.get("kind_label"),
+                    }
+                )
+                continue
             report = build_report(
                 client,
-                row.get("raw") or row,
+                raw,
                 with_topics=not getattr(args, "no_topics", False),
                 with_sheets=not getattr(args, "no_sheets", False),
                 log=lambda msg: _log(args, "  " + msg),
@@ -1546,16 +1623,19 @@ def build_parser() -> argparse.ArgumentParser:
         _p.add_argument("--ids", help="paperId / examId 前缀，逗号分隔")
         _p.add_argument("--index", help="按 papers/errors 列表里的序号，如 1,3-5")
 
+    p_ht = sub.add_parser("harvest-app-token", help="从抓包目录提取 App token（作业详情用）并写入配置")
+    p_ht.add_argument("--capture", help="抓包根目录，默认 probe/cap")
+
     p_rep = sub.add_parser("reports", help="列出学情报告（考试报告 / 作业报告）")
     add_common(p_rep)
-    p_rep.add_argument("--type", dest="report_type", default="exam",
+    p_rep.add_argument("--type", dest="report_type", default="all",
                        help="exam（考试报告）| homework（作业报告）| both，默认 exam")
     p_rep.add_argument("--keyword", help="按报告名称过滤")
     p_rep.add_argument("--limit", type=int, default=0, help="最多多少条（0 = 不限）")
 
     p_rep_exp = sub.add_parser("export-reports", help="批量导出学情报告（md/json/word/pdf 含图）")
     add_common(p_rep_exp)
-    p_rep_exp.add_argument("--type", dest="report_type", default="exam",
+    p_rep_exp.add_argument("--type", dest="report_type", default="all",
                            help="exam | homework | both，默认 exam")
     p_rep_exp.add_argument("--keyword", help="按报告名称过滤")
     p_rep_exp.add_argument("--limit", type=int, default=0, help="最多处理多少份（0 = 不限）")
@@ -1621,6 +1701,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     command = getattr(args, "command", None)
     handlers = {
+        "harvest-app-token": cmd_harvest_app_token,
         "login": cmd_login,
         "status": cmd_status,
         "exams": cmd_exams,

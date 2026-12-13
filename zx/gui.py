@@ -930,7 +930,7 @@ class App(tk.Tk):
         self.report_kind_box = self._lib_box(
             row1, "类型", self.report_kind, 9, callback=self.apply_report_filter
         )
-        self.report_kind_box.configure(values=[ALL_VALUE, "考试报告", "作业报告"])
+        self.report_kind_box.configure(values=[ALL_VALUE])  # 加载后按数据填充细标签
         self.report_years = tk.StringVar(value="近 1 学年")
         self.report_years_box = self._lib_box(row1, "范围", self.report_years, 9)
         self.report_years_box.configure(values=["近 1 学年", "近 2 学年", "近 3 学年"])
@@ -978,13 +978,36 @@ class App(tk.Tk):
         years = 3 if "3" in years_text else 2 if "2" in years_text else 1
 
         def work() -> None:
+            import collections
+
+            from zx import report_types as rt
             from zx.report import ReportClient
 
             self.set_status("拉取学情报告…")
-            client = ReportClient(self.config_data.token, throttle=Throttle.from_config(self.config_data))
-            items = client.list_reports("exam", years=years)
+            client = ReportClient(
+                self.config_data.token,
+                throttle=Throttle.from_config(self.config_data),
+                student_id=str(self.config_data.get("student_id") or ""),
+                school_id=str(self.config_data.get("school_id") or ""),
+                clazz_id=str(self.config_data.get("clazz_id") or ""),
+                app_token=str(self.config_data.get("app_token") or ""),
+            )
+            exams = client.list_reports("exam", years=years)
+            for item in exams:
+                item["_source"] = "exam"
+            try:
+                homeworks = client.homework_list(years=years)
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"作业报告列表获取失败：{exc}")
+                homeworks = []
+            items = sorted(
+                exams + homeworks,
+                key=lambda x: -(x.get("examCreateDateTime") or x.get("generateTime") or 0),
+            )
             self.report_rows = items
-            self.log(f"学情报告：{len(items)} 条（近 {years} 学年）")
+            counter = collections.Counter(rt.label(rt.kind_of(x)) or x.get("_source") for x in items)
+            detail = "、".join(f"{k} {v}" for k, v in counter.most_common())
+            self.log(f"学情报告：{len(items)} 条（近 {years} 学年）｜{detail}")
             self.fill_report_tree()
 
         self.run_task(work, "加载学情报告")
@@ -998,28 +1021,42 @@ class App(tk.Tk):
         for index, item in enumerate(getattr(self, "report_rows", [])):
             iid = f"r{index}"
             is_hw = self._report_is_homework(item)
+            from zx import report_types as rt
+
+            kind_label = rt.label(rt.kind_of(item)) or ("作业报告" if is_hw else "考试报告")
+            date_text = ms_to_text(item.get("examCreateDateTime")) if item.get("_source") != "homework" else ms_to_text(item.get("generateTime"))
+            name_text = item.get("examName") or item.get("homeworkName") or ""
+            if item.get("newFlag"):
+                name_text = "new  " + name_text
             self.report_tree.add(
                 iid,
                 {
-                    "date": ms_to_text(item.get("examCreateDateTime")),
-                    "kind": "作业报告" if is_hw else "考试报告",
-                    "name": item.get("examName") or "",
+                    "date": date_text,
+                    "kind": kind_label,
+                    "name": name_text,
                     "score": "" if item.get("score") in (None, "", 0, 0.0) else f"{item.get('score')}",
                     "op": "导出",
                 },
                 payload=item,
             )
+        from zx import report_types as rt
+
+        labels = sorted({rt.label(rt.kind_of(x)) for x in getattr(self, "report_rows", [])} - {""})
+        if hasattr(self, "report_kind_box"):
+            self.report_kind_box.configure(values=[ALL_VALUE] + labels)
         self.apply_report_filter()
 
     def apply_report_filter(self) -> None:
+        from zx import report_types as rt
+
         kind = self.report_kind.get() or ALL_VALUE
         keyword = (self.report_filter.get() or "").strip().lower()
         kept = 0
         for iid in self.report_tree.all_iids():
             item = self.report_tree.payload(iid) or {}
-            is_hw = self._report_is_homework(item)
-            ok_kind = kind == ALL_VALUE or (kind == "作业报告") == is_hw
-            ok_kw = not keyword or keyword in str(item.get("examName") or "").lower()
+            label = rt.label(rt.kind_of(item))
+            ok_kind = kind == ALL_VALUE or kind == label
+            ok_kw = not keyword or keyword in str(item.get("examName") or item.get("homeworkName") or "").lower()
             if ok_kind and ok_kw:
                 self.report_tree.set_visible(iid, True)
                 kept += 1
@@ -1070,8 +1107,20 @@ class App(tk.Tk):
                     break
                 self.set_progress(index - 1, total)
                 self.set_status(f"{title} {index}/{total}")
-                name = str(item.get("examName") or item.get("examId") or "")
+                name = str(item.get("examName") or item.get("homeworkName") or item.get("examId") or "")
                 try:
+                    if item.get("_source") == "homework":
+                        from zx.homework_report import build_homework_report, export_homework
+
+                        homework = build_homework_report(
+                            client, item, log=lambda m: self.log("  " + m)
+                        )
+                        folder, _files = export_homework(
+                            homework, root, options, log=lambda m: self.log("  " + m)
+                        )
+                        ok += 1
+                        self.log(f"  ✓ {name} → {folder}")
+                        continue
                     report = build_report(client, item, log=lambda m: self.log("  " + m))
                     result = export_report(report, root, options, log=lambda m: self.log("  " + m))
                     if getattr(result, "skipped", False):

@@ -449,7 +449,7 @@ paperlib/
 
 ---
 
-## 界面组织（v3.1.22）
+## 界面组织（v3.1.23）
 
 - **顶部两行**：第一行账号（登录态 / UID）+ 右侧 `刷新登录态`（下拉：从 Edge 自动打开 / 脚本启动 Edge /
   从 Chrome 自动打开 / 脚本启动 Chrome / 手动填 Token）与 `校验`；第二行是三步流程提示。
@@ -710,6 +710,21 @@ signtool verify /pa /v dist_onedir\zhixue-cli\zhixue-cli.exe
 
 **想让打包版恢复「一键弹浏览器」**，只有：① 把 exe 加进火绒信任区；② 买代码签名证书；
 ③ 继续用现在的「生成 `打开登录窗口.cmd` 让用户双击」方案（v3.1.2 已默认走这条）。
+
+## 学情报告：按类型适配（v3.1.23）
+
+「学情报告」在 App 里是**两个 tab、两套接口、六种详情布局**，不是一套数据：
+
+| 来源 | 类型标签 | 判据 | 指标 | 详情接口 |
+| --- | --- | --- | --- | --- |
+| 考试报告 | 手阅作业 / 限时作业 / 周考 / 月考 | `examType` | 我的得分率 | `report/exam/*`（网页 token 即可） |
+| 作业报告 | 智批作业 / 手阅作业(纸笔) / 写作 / 作文 | `hwQueryType` | 得分率 或 **正确率**（`scoreMode`） | `gece…/platform/wow/getHomeworkReport*`（**需 App token**） |
+
+- GUI/CLI 的学情报告列表现在**合并两个来源**，`类型` 列显示细分标签，`new` 前缀对应 `newFlag`；
+- 导出按来源分发：作业报告走 `zx/homework_report.py`（正确率/得分率、提交时间、知识点、五态答题、原卷），考试报告走原链路；
+- 作业详情的「正确率、提交时间、五态、知识点」需要 App token：抓一次包后执行
+  `zhixue-cli.exe harvest-app-token`（自动挑最新未过期的写入 `config/zhixue_config.json` 的 `app_token`）；
+- 完整对照表（字段/布局/差异）见 [docs/学情报告-类型对照.md](docs/学情报告-类型对照.md)。
 
 ## 已知限制
 

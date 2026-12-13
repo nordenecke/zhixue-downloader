@@ -43,6 +43,11 @@ DEFAULTS: Dict[str, Any] = {
     "axId": "",                    # 试卷库设备号 AX-UI
     "chrome_profile": "",          # 留空表示用 <程序目录>/chrome-profile
     "debug_port": 0,               # 0 表示自动分配
+    # 学情报告「作业报告」用到的身份（留空走内置默认，与抓包一致）
+    "student_id": "1500000100275880990",
+    "school_id": "2300000001000059358",
+    "clazz_id": "1500000100275870109",
+    "app_token": "",               # 作业详情接口的 App token（gece 域），留空则只出列表级信息
 }
 
 

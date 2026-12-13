@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import datetime as _dt
+
 import json
 import re
 from dataclasses import dataclass, field
@@ -37,6 +39,8 @@ from .schoolyear import recent_bounds
 from .throttle import RiskStop, Throttle
 
 BASE = "https://ali-bg.zhixue.com/api-parentReport/report"
+HW_BASE = "https://ali-bg.zhixue.com/api-parentReport"
+GECE_BASE = "https://gece.zhixue.com/api-platform-report"
 CST = timezone(timedelta(hours=8))
 
 REPORT_TYPES = {"exam": "考试报告", "homework": "作业报告"}
@@ -83,10 +87,17 @@ class ReportClient:
     token: str
     throttle: Optional[Throttle] = None
     timeout: float = 30.0
+    student_id: str = "1500000100275880990"
+    school_id: str = "2300000001000059358"
+    clazz_id: str = "1500000100275870109"
+    app_token: str = ""            # 作业详情（gece）用的 App token，留空则退化为「仅列表」
     session: requests.Session = field(default_factory=http.new_session, repr=False)
 
     def __post_init__(self) -> None:
         self.throttle = self.throttle or Throttle()
+        self.student_id = self.student_id or "1500000100275880990"
+        self.school_id = self.school_id or "2300000001000059358"
+        self.clazz_id = self.clazz_id or "1500000100275870109"
         self.session.trust_env = False
         self.session.headers.update(
             {
@@ -121,6 +132,107 @@ class ReportClient:
             return data.get("result")
 
         return self.throttle.call(once)
+
+    def get(self, base: str, path: str, token: Optional[str] = None, **params: Any) -> Any:
+        """任意 host 的 GET（作业列表 / 作业详情 / 作文 topic 用）。"""
+        params["token"] = token if token is not None else self.token
+        url = base + path
+
+        def once() -> Any:
+            resp = self.session.get(url, params=params, timeout=self.timeout)
+            if resp.status_code == 429:
+                raise RiskStop("报告接口返回 429，已停止")
+            if resp.status_code >= 500:
+                raise ReportError(f"接口 {resp.status_code}")
+            try:
+                data = resp.json()
+            except ValueError as exc:  # noqa: TRY003
+                raise ReportError(f"接口返回非 JSON：{resp.text[:80]}") from exc
+            code = data.get("errorCode")
+            if code in (3001, 3002, 3003):
+                self.throttle.trip(f"登录态失效（{code}）：请重新获取 token", kind="auth")
+                raise AuthError(f"登录态失效（{code}），请重新获取 token")
+            if code not in (0, None):
+                raise ReportError(f"{data.get('errorInfo') or '接口错误'}（{code}）")
+            return data.get("result")
+
+        return self.throttle.call(once)
+
+    # ------------------------------------------------------------ 作业报告（另一套接口）
+    def homework_list(self, years: int = 1) -> List[Dict[str, Any]]:
+        """`migrate/homework/getHomeworkList`：作业报告 tab 的列表。"""
+        items: List[Dict[str, Any]] = []
+        seen: set = set()
+        start_ms, end_ms = recent_bounds(years)[0]
+        for page in range(1, 40):
+            result = self.get(
+                HW_BASE,
+                "/migrate/homework/getHomeworkList",
+                studentId=self.student_id,
+                schoolId=self.school_id,
+                curPage=page,
+                pageSize=50,
+                startSchoolYear=start_ms,
+                endSchoolYear=end_ms,
+            )
+            batch = result or []
+            if not isinstance(batch, list):
+                batch = (result or {}).get("list") or []
+            fresh = 0
+            for item in batch:
+                key = str(item.get("homeworkId") or item.get("homeworkName"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                item["_source"] = "homework"
+                items.append(item)
+                fresh += 1
+            if fresh == 0 or len(batch) < 50:
+                break
+        return items
+
+    def homework_info(self, homework_id: str) -> Dict[str, Any]:
+        self._need_app_token()
+        return self.get(
+            GECE_BASE,
+            "/api/platform/wow/getHomeworkReportInfo",
+            token=self.app_token,
+            homeworkId=homework_id,
+            studentId=self.student_id,
+            schoolId=self.school_id,
+            clazzId=self.clazz_id,
+        ) or {}
+
+    def homework_detail(self, homework_id: str) -> Dict[str, Any]:
+        self._need_app_token()
+        return self.get(
+            GECE_BASE,
+            "/api/platform/wow/getHomeworkReportDetail",
+            token=self.app_token,
+            homeworkId=homework_id,
+            studentId=self.student_id,
+            schoolId=self.school_id,
+            clazzId=self.clazz_id,
+        ) or {}
+
+    def composition_topics(self, homework_id: str) -> Dict[str, Any]:
+        return self.get(
+            HW_BASE,
+            "/migrate/homework/getAiCompositionTopic",
+            examId=homework_id,
+            studentId=self.student_id,
+            schoolId=self.school_id,
+            clazzId=self.clazz_id,
+        ) or {}
+
+    def _need_app_token(self) -> None:
+        if not self.app_token:
+            raise ReportError(
+                -1,
+                "作业详情需要 App 登录态（app_token）："
+                "网页 token 调用会返回「UserDetails don't have necessary value」。"
+                "先按文档抓一次 App 的 token（probe\\run_capture.cmd --decrypt）。"
+            )
 
     # ------------------------------------------------------------ 查询
     def list_reports(
@@ -206,6 +318,41 @@ class ReportClient:
 
 
 # ---------------------------------------------------------------- 组装
+def harvest_app_token(capture_root: Any = None) -> Tuple[str, int]:
+    """从抓包目录里挑最新的、未过期的 App token（uid 235c5a2f…）。
+
+    返回 ``(token, exp)``；找不到返回 ``("", 0)``。
+    """
+    import base64 as _b64
+    import glob as _glob
+    import os as _os
+    import re as _re
+
+    root = str(capture_root or _os.path.join("probe", "cap"))
+    best: Tuple[str, int] = ("", 0)
+    pattern = _re.compile(r"token=(eyJ[\w-]+\.[\w-]+\.[\w-]+)")
+    now = int(_dt.datetime.now().timestamp())
+    for path in _glob.glob(_os.path.join(root, "*", "index.jsonl")):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                for line in handle:
+                    match = pattern.search(line)
+                    if not match:
+                        continue
+                    token = match.group(1)
+                    try:
+                        payload = json.loads(_b64.urlsafe_b64decode(token.split(".")[1] + "=="))
+                    except Exception:  # noqa: BLE001
+                        continue
+                    exp = int(payload.get("exp") or 0)
+                    uid = str(payload.get("uid") or "")
+                    if uid.startswith("235c5a2f") and exp > now and exp > best[1]:
+                        best = (token, exp)
+        except OSError:
+            continue
+    return best
+
+
 def build_report(
     client: ReportClient,
     exam: Dict[str, Any],
