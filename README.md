@@ -202,6 +202,13 @@ python zhixue_downloader.py reports --years 1 --json |
 | `--no-topics` | 不请求题级明细（快，但只有概览） |
 
 产物：`学情报告/考试报告/2026-07-23/<考试名>_<id8>/report.md`（+ json/docx/pdf、`assets/` 图片），
+
+> 英语写作/作文报告：`getPpytReport` 一次返回全部点评内容，`report.md` 按手机四个页签展开
+> （一、个性点评（内容/词汇语法/篇章结构/卷面+等级）→ 二、作文原文（OCR/原卷图/好词/好句）→ 三、逐句批改
+> → 四、单句润色（写作阶段/结构润色/语言润色）→ 全文润色）；`report.json` 顶层带 `composition_tabs` 结构化字段
+> （personality / original / sentence_correction / sentence_polish / full_polish，外加 score/student）。
+
+
 内容包括 成绩概览（班级/年级排名）、逐题作答表（题型/难度/得分/年级均分/我的答案/正确答案/知识点）、
 错题明细（题干/答案/解析/配图）、知识点掌握表、作答原卷逐页图。
 

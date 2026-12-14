@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import datetime as dt
 import html as html_lib
+import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -148,6 +149,9 @@ def build_homework_report(
                 try:
                     report["composition_analysis"] = client.composition_report(
                         str(item.get("homeworkId")), str(infos[0].get("topicId")))
+                    if (report["composition_analysis"].get("writingAnalysisStu") or {}):
+                        report["composition_tabs"] = build_composition_tabs(
+                            report["composition_analysis"])
                 except ReportError as exc:
                     report["notes"].append(f"作文点评不可用：{exc}")
         except ReportError as exc:
@@ -330,72 +334,320 @@ def export_homework(
     return target, files
 
 
+def _level(value: Any) -> Optional[int]:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _split_urls(value: Any) -> List[str]:
+    """``imageAnswer`` 是 JSON 字符串数组（或已是列表），统一拆成 URL 列表。"""
+    if not value:
+        return []
+    items = value
+    if isinstance(value, str):
+        try:
+            items = json.loads(value)
+        except ValueError:
+            items = re.findall(r"https?://[^\"'\\]+", value)
+    urls: List[str] = []
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict):
+                item = item.get("url") or item.get("imgUrl") or ""
+            urls.extend(re.findall(r"https?://[^\"'\\]+", str(item or "")))
+    return list(dict.fromkeys(urls))
+
+
+def build_composition_tabs(analysis: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """把 ``getPpytReport`` 的响应按手机「报告详情」的四个页签拆成结构化字典。
+
+    字段 → 页签（英语写作，真实样本验证）：
+
+    - 个性点评 ← ``writingAnalysisStu.contentAnalysisDTO``（内容 / 词汇语法 / 篇章结构 / 卷面）
+    - 作文原文 ← ``imageAnswerToOCR`` + ``imageAnswer`` + ``wordsSentences``（好词 / 好句）
+    - 逐句批改 ← ``sentenceCorrectDiagnoseList``（原句 / 改句 / 原子批改 / 点评）
+    - 单句润色 ← ``sentenceCorrectDiagnoseInfo``（写作阶段阶梯 + 结构润色 + 语言润色）
+    - 全文润色 ← ``chapterRetouchDiagnose.chapterRetouch``
+
+    注：``contentTranslation.cn`` 与主字段、``sentenceCommentTranslation.cn[*]`` 与
+    ``explainComment`` 在真实样本里逐字相同，属于多语言副本，这里不重复收录。
+    """
+    analysis = analysis or {}
+    data = analysis.get("writingAnalysisStu") or {}
+    student = analysis.get("student") or {}
+    content = data.get("contentAnalysisDTO") or {}
+
+    dimensions: Dict[str, Any] = {}
+    for name, text_key, level_key in (
+        ("内容", "content", "contentLevel"),
+        ("词汇语法", "wordGrammar", "wordGrammarLevel"),
+        ("篇章结构", "chapter", "chapterLevel"),
+        ("卷面", "wordNum", "wordNumLevel"),
+    ):
+        dim: Dict[str, Any] = {
+            "text": str(content.get(text_key) or "").strip(),
+            "level": _level(content.get(level_key)),
+        }
+        if name == "内容":
+            dim["keypointsCoverage"] = list(content.get("keypointsCoverage") or [])
+            dim["notKeypointsCoverage"] = list(content.get("notKeypointsCoverage") or [])
+        dimensions[name] = dim
+
+    ws = data.get("wordsSentences") or {}
+
+    def _good_words(block: Dict[str, Any]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for cat in block.get("categories") or []:
+            items = [
+                {k: it.get(k) for k in ("word", "wordType", "partOfSpeech", "meaning",
+                                        "examples", "replacedWord", "frequency")}
+                for it in (cat.get("items") or [])
+            ]
+            if items:
+                out.append({"category": cat.get("categoryName") or "", "items": items})
+        return out
+
+    def _good_sentences(block: Dict[str, Any]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for cat in block.get("categories") or []:
+            items = [
+                {k: it.get(k) for k in ("sentence", "oriSentence", "patterns", "studentName")}
+                for it in (cat.get("items") or [])
+            ]
+            if items:
+                out.append({"category": cat.get("categoryName") or "", "items": items})
+        return out
+
+    original = {
+        "label": "作文原文",
+        "ocr": str(data.get("imageAnswerToOCR") or "").strip(),
+        "images": _split_urls(data.get("imageAnswer")),
+        "good_words": _good_words(ws.get("goodWords") or {}),
+        "good_sentences": _good_sentences(ws.get("goodSentences") or {}),
+    }
+
+    sentences: List[Dict[str, Any]] = []
+    for idx, item in enumerate(data.get("sentenceCorrectDiagnoseList") or [], start=1):
+        atoms = [
+            {
+                "errorName": a.get("errorName") or "",
+                "from": a.get("from") or "",
+                "to": a.get("to") or "",
+                "operation": a.get("operation") or "",
+                "explainComment": a.get("explainComment") or "",
+            }
+            for a in (item.get("commentsAtomEngine") or [])
+        ]
+        sentences.append({
+            "index": item.get("sentenceIndex", idx),
+            "before": str(item.get("beforeSentenceContext") or "").strip(),
+            "after": str(item.get("afterSentenceContext") or "").strip(),
+            "comment": item.get("explainComment") or "",
+            "atoms": atoms,
+        })
+
+    info = data.get("sentenceCorrectDiagnoseInfo") or {}
+    stages = [
+        {
+            "index": p.get("index"),
+            "name": p.get("current") or "",
+            "content": p.get("content") or "",
+            "range": [p.get("startRange"), p.get("endRange")],
+        }
+        for p in (info.get("polishDiagnoseList") or [])
+    ]
+
+    def _refines(items: Any) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for group in items or []:
+            suggestions = [
+                {
+                    "name": c.get("name") or "",
+                    "comment": c.get("comment") or "",
+                    "refine": c.get("refineFragment") or "",
+                }
+                for c in (group.get("comments") or [])
+            ]
+            if group.get("oriFragment") or suggestions:
+                out.append({"oriFragment": group.get("oriFragment") or "",
+                            "suggestions": suggestions})
+        return out
+
+    polish = {
+        "label": "单句润色",
+        "stageIndex": info.get("polishDiagnoseIndex"),
+        "stages": stages,
+        "structure": _refines(info.get("ppytContentStructureSentenceRefine")),
+        "language": _refines(info.get("ppytLanguageExpressionSentenceRefine")),
+    }
+
+    retouch = str((data.get("chapterRetouchDiagnose") or {}).get("chapterRetouch") or "").strip()
+
+    return {
+        "score": {
+            "score": student.get("score"),
+            "standardScore": student.get("standardScore"),
+            "scoreRate": student.get("scoreRate"),
+            "scoreGrade": student.get("scoreGrade"),
+        },
+        "student": {
+            "name": student.get("studentName") or "",
+            "id": student.get("studentId") or "",
+        },
+        "personality": {"label": "个性点评", "dimensions": dimensions},
+        "original": original,
+        "sentence_correction": {"label": "逐句批改", "sentences": sentences},
+        "sentence_polish": polish,
+        "full_polish": {"label": "全文润色", "text": retouch},
+    }
+
+
+def _md_paragraphs(text: Any) -> List[str]:
+    out: List[str] = []
+    for line in str(text or "").splitlines():
+        if line.strip():
+            out += [line.strip(), ""]
+    return out
+
+
 def _render_composition_analysis(report: Dict[str, Any], images: List[str]) -> List[str]:
-    """把 getPpytReport 的 AI 点评渲染成 md（四个页签 + 好词好句）。"""
-    data = (report.get("composition_analysis") or {}).get("writingAnalysisStu") or {}
+    """把 getPpytReport 的 AI 点评渲染成 md（四页签：个性点评 / 作文原文 / 逐句批改 / 单句润色 + 全文润色）。"""
+    analysis = report.get("composition_analysis") or {}
+    data = analysis.get("writingAnalysisStu") or {}
     if not data:
         return ["## 作文点评", "",
                 "> ⚠ 点评数据未取到（接口返回为空）。", ""]
+    tabs = report.get("composition_tabs") or build_composition_tabs(analysis)
 
     out: List[str] = ["## 作文点评", "", "内容由平台 AI 生成，照原样收录。", ""]
 
-    content = data.get("contentAnalysisDTO") or {}
-    if content.get("content") or content.get("keypointsCoverage"):
-        out += ["### 个性点评（内容）", ""]
-        for line in str(content.get("content") or "").splitlines():
-            if line.strip():
-                out += [line.strip(), ""]
-        if content.get("keypointsCoverage"):
-            out += ["- 覆盖要点：" + "；".join(content["keypointsCoverage"]), ""]
-        if content.get("notKeypointsCoverage"):
-            out += ["- 未覆盖：" + "；".join(content["notKeypointsCoverage"]), ""]
-        if content.get("wordGrammar"):
-            out += ["#### 词汇语法", ""]
-            for line in str(content["wordGrammar"]).splitlines():
-                if line.strip():
-                    out += [line.strip(), ""]
+    score = tabs.get("score") or {}
+    if score.get("score") is not None and score.get("standardScore"):
+        grade = f"（等级 {score['scoreGrade']}）" if score.get("scoreGrade") not in (None, "") else ""
+        out += [f"> 得分：{score.get('score')} / {score.get('standardScore')}{grade}　·　"
+                "以下四个页签与全文润色均来自同一次 getPpytReport 响应。", ""]
 
-    ocr = data.get("imageAnswerToOCR")
-    if ocr:
-        out += ["### 作文原文（OCR）", "", ocr.strip(), ""]
-    answer = data.get("imageAnswer")
-    if answer:
-        urls = [u for u in re.findall(r"https?://[^\"\\]+", str(answer))][:3]
-        for index, url in enumerate(urls, start=1):
-            out += [f"![作文原卷{index}]({url})", ""]
-            images.append(url)
+    # 一、个性点评
+    out += ["### 一、个性点评", ""]
+    dims = (tabs.get("personality") or {}).get("dimensions") or {}
+    for name in ("内容", "词汇语法", "篇章结构", "卷面"):
+        dim = dims.get(name) or {}
+        text = str(dim.get("text") or "").strip()
+        if not text and not dim.get("keypointsCoverage"):
+            continue
+        title = f"#### {name}"
+        if dim.get("level") is not None:
+            title += f"　（等级 {dim['level']}）"
+        out += [title, ""]
+        out += _md_paragraphs(text)
+        if dim.get("keypointsCoverage"):
+            out += ["- 覆盖要点：" + "；".join(dim["keypointsCoverage"]), ""]
+        if dim.get("notKeypointsCoverage"):
+            out += ["- 未覆盖要点：" + "；".join(dim["notKeypointsCoverage"]), ""]
 
-    retouch = ((data.get("chapterRetouchDiagnose") or {}).get("chapterRetouch") or "").strip()
-    if retouch:
-        out += ["### 全文润色", "", retouch, ""]
-
-    sentences = data.get("sentenceCorrectDiagnoseList") or []
-    if sentences:
-        out += ["### 逐句批改", "", f"共 {len(sentences)} 句，下面列出前 8 句。", ""]
-        for item in sentences[:8]:
-            before = str(item.get("beforeSentenceContext") or "").strip()
-            after = str(item.get("afterSentenceContext") or "").strip()
-            errors = [c.get("errorName") for c in (item.get("commentsAtomEngine") or []) if c.get("errorName")]
-            if not before and not after:
-                continue
-            out.append(f"- 原句：{before or '—'}")
-            if after and after != before:
-                out.append(f"  - 改句：{after}")
-            if errors:
-                out.append("  - 问题：" + "、".join(dict.fromkeys(errors)))
-            out.append("")
-        if len(sentences) > 8:
-            out += [f"> 其余 {len(sentences) - 8} 句见 JSON 的 `sentenceCorrectDiagnoseList`。", ""]
-
-    words = (data.get("wordsSentences") or {}).get("goodWords") or {}
-    cats = [c for c in (words.get("categories") or []) if c.get("items")]
-    if cats:
-        out += ["### 好词好句", ""]
-        for cat in cats[:6]:
-            items = [i.get("word") or i.get("sentence") for i in (cat.get("items") or [])][:8]
-            items = [i for i in items if i]
-            if items:
-                out.append(f"- {cat.get('categoryName') or '其他'}：{'、'.join(items)}")
+    # 二、作文原文（OCR + 原卷图 + 好词好句）
+    original = tabs.get("original") or {}
+    out += ["### 二、作文原文", ""]
+    if original.get("ocr"):
+        out += ["**原文（OCR）**", "", original["ocr"], ""]
+    for index, url in enumerate(original.get("images") or [], start=1):
+        out += [f"![作文原卷{index}]({url})", ""]
+        images.append(url)
+    good_words = original.get("good_words") or []
+    if good_words:
+        out += ["#### 好词", ""]
+        for cat in good_words:
+            names: List[str] = []
+            for it in cat.get("items") or []:
+                word = it.get("word") or ""
+                meaning = (it.get("meaning") or "").strip()
+                if not word:
+                    continue
+                names.append(f"{word}（{meaning}）" if meaning else word)
+            if names:
+                out.append(f"- **{cat.get('category') or '其他'}**：{'、'.join(names)}")
         out.append("")
+    good_sentences = original.get("good_sentences") or []
+    if good_sentences:
+        out += ["#### 好句", ""]
+        for cat in good_sentences:
+            items = [i for i in (cat.get("items") or []) if i.get("sentence")]
+            if not items:
+                continue
+            out.append(f"- **{cat.get('category') or '其他'}**：")
+            for it in items:
+                out.append(f"  - {it.get('sentence')}")
+            out.append("")
+
+    # 三、逐句批改
+    sentences = (tabs.get("sentence_correction") or {}).get("sentences") or []
+    out += ["### 三、逐句批改", ""]
+    if not sentences:
+        out += ["> 平台未返回逐句批改数据。", ""]
+    else:
+        out += [f"共 {len(sentences)} 句。", ""]
+        op_label = {"insert": "增补", "delete": "删除", "replace": "替换"}
+        for number, sent in enumerate(sentences, start=1):
+            out += [f"#### 第 {number} 句", "", f"- 原句：{sent.get('before') or '—'}"]
+            if sent.get("after") and sent.get("after") != sent.get("before"):
+                out.append(f"- 改句：{sent['after']}")
+            atoms = sent.get("atoms") or []
+            if atoms:
+                out.append("- 批改：")
+                for atom in atoms:
+                    name = atom.get("errorName") or "问题"
+                    src, dst = atom.get("from") or "", atom.get("to") or ""
+                    op = op_label.get(str(atom.get("operation") or ""), str(atom.get("operation") or ""))
+                    change = f"「{src}」→「{dst}」" if (src or dst) else ""
+                    line = f"  - {name}"
+                    if change:
+                        line += f"：{change}"
+                    if op:
+                        line += f"（{op}）"
+                    out.append(line)
+                    if atom.get("explainComment"):
+                        out.append(f"    - {atom['explainComment']}")
+            if sent.get("comment"):
+                out.append(f"- 点评：{sent['comment']}")
+            out.append("")
+
+    # 四、单句润色（写作阶段 + 结构润色 + 语言润色）
+    polish = tabs.get("sentence_polish") or {}
+    out += ["### 四、单句润色", ""]
+    stages = polish.get("stages") or []
+    if stages:
+        out += ["#### 写作阶段", ""]
+        stage_index = polish.get("stageIndex")
+        for stage in stages:
+            mark = "　← 当前阶段" if stage.get("index") == stage_index else ""
+            out.append(f"- **{stage.get('name') or '—'}**{mark}")
+            if stage.get("content"):
+                out.append(f"  - {stage['content']}")
+        out.append("")
+
+    def _render_refines(title: str, groups: List[Dict[str, Any]]) -> None:
+        if not groups:
+            return
+        out.extend([f"#### {title}", ""])
+        for group in groups:
+            out.append(f"- 原句：{group.get('oriFragment') or '—'}")
+            for sug in group.get("suggestions") or []:
+                out.append(f"  - **{sug.get('name') or '润色'}**：{sug.get('refine') or '—'}")
+                if sug.get("comment"):
+                    out.append(f"    - 说明：{sug['comment']}")
+        out.append("")
+
+    _render_refines("结构润色", polish.get("structure") or [])
+    _render_refines("语言润色", polish.get("language") or [])
+    if not stages and not polish.get("structure") and not polish.get("language"):
+        out += ["> 平台未返回单句润色数据。", ""]
+
+    # 全文润色
+    full = (tabs.get("full_polish") or {}).get("text") or ""
+    if full:
+        out += ["### 全文润色", ""]
+        out += _md_paragraphs(full)
 
     return out
