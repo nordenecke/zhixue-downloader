@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import base64
 import datetime as _dt
 
 import json
@@ -41,6 +42,15 @@ from .throttle import RiskStop, Throttle
 BASE = "https://ali-bg.zhixue.com/api-parentReport/report"
 HW_BASE = "https://ali-bg.zhixue.com/api-parentReport"
 GECE_BASE = "https://gece.zhixue.com/api-platform-report"
+GECE_SCHOOL_BASE = "https://gece.zhixue.com/api-school-book"
+# gece 侧的「设备/渠道」签名头：App 每次请求都带，值不随请求变化（实测可复用）
+GECE_AUTH = {
+    "authtoken": "22af0f0319cba6d74bf3337dace9411f",
+    "authtimestamp": "1796950737832",
+    "authguid": "29b5ca5b-797a-47cc-8fd2-02cd8e50115f",
+    "authbizcode": "0001",
+    "channel": "40000561",
+}
 CST = timezone(timedelta(hours=8))
 
 REPORT_TYPES = {"exam": "考试报告", "homework": "作业报告"}
@@ -92,6 +102,8 @@ class ReportClient:
     clazz_id: str = "1500000100275870109"
     app_token: str = ""            # 作业详情（gece）用的 App token，留空则退化为「仅列表」
     session: requests.Session = field(default_factory=http.new_session, repr=False)
+    _gece_token: str = field(default="", init=False, repr=False)
+    _gece_exp: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.throttle = self.throttle or Throttle()
@@ -114,7 +126,9 @@ class ReportClient:
         url = BASE + path
 
         def once() -> Any:
-            resp = self.session.get(url, params=params, timeout=self.timeout)
+            resp = self.session.get(
+                url, params=params, timeout=self.timeout, headers=headers or {}
+            )
             if resp.status_code == 429:
                 raise RiskStop("报告接口返回 429，已停止")
             if resp.status_code >= 500:
@@ -133,7 +147,8 @@ class ReportClient:
 
         return self.throttle.call(once)
 
-    def get(self, base: str, path: str, token: Optional[str] = None, **params: Any) -> Any:
+    def get(self, base: str, path: str, token: Optional[str] = None,
+            headers: Optional[Dict[str, str]] = None, **params: Any) -> Any:
         """任意 host 的 GET（作业列表 / 作业详情 / 作文 topic 用）。"""
         params["token"] = token if token is not None else self.token
         url = base + path
@@ -142,6 +157,32 @@ class ReportClient:
             resp = self.session.get(url, params=params, timeout=self.timeout)
             if resp.status_code == 429:
                 raise RiskStop("报告接口返回 429，已停止")
+            if resp.status_code >= 500:
+                raise ReportError(f"接口 {resp.status_code}")
+            try:
+                data = resp.json()
+            except ValueError as exc:  # noqa: TRY003
+                raise ReportError(f"接口返回非 JSON：{resp.text[:80]}") from exc
+            code = data.get("errorCode")
+            if code in (3001, 3002, 3003):
+                self.throttle.trip(f"登录态失效（{code}）：请重新获取 token", kind="auth")
+                raise AuthError(f"登录态失效（{code}），请重新获取 token")
+            if code not in (0, None):
+                raise ReportError(f"{data.get('errorInfo') or '接口错误'}（{code}）")
+            return data.get("result")
+
+        return self.throttle.call(once)
+
+    def post(self, base: str, path: str, body: Dict[str, Any],
+             token: Optional[str] = None, headers: Optional[Dict[str, str]] = None) -> Any:
+        """任意 host 的 POST（换 gece token 用）。"""
+        url = base + path
+        params = {"token": token} if token else None
+
+        def once() -> Any:
+            resp = self.session.post(
+                url, params=params, json=body, timeout=self.timeout, headers=headers or {}
+            )
             if resp.status_code >= 500:
                 raise ReportError(f"接口 {resp.status_code}")
             try:
@@ -168,6 +209,7 @@ class ReportClient:
             result = self.get(
                 HW_BASE,
                 "/migrate/homework/getHomeworkList",
+                token=self.app_token or self.token,
                 studentId=self.student_id,
                 schoolId=self.school_id,
                 curPage=page,
@@ -191,13 +233,38 @@ class ReportClient:
                 break
         return items
 
+    def gece_token(self) -> str:
+        """用 app_token 换 gece 的报告 token（缓存到过期前 60 秒）。"""
+        self._need_app_token()
+        now = int(_dt.datetime.now().timestamp())
+        if self._gece_token and self._gece_exp - 60 > now:
+            return self._gece_token
+        payload = self.post(
+            GECE_SCHOOL_BASE,
+            "/api/platform/wow/getStuTokenById",
+            {"token": self.app_token, "studentId": self.student_id},
+            headers=GECE_AUTH,
+        )
+        token = (payload or {}).get("token") or \
+            ((payload or {}).get("result") or {}).get("token") or ""
+        if not token:
+            raise ReportError(-1, "换 gece token 失败：返回里没有 token")
+        try:
+            part = token.split(".")[1]
+            exp = int(json.loads(base64.urlsafe_b64decode(part + "==")).get("exp") or 0)
+        except Exception:  # noqa: BLE001
+            exp = now + 3600
+        self._gece_token, self._gece_exp = token, exp
+        return token
+
     def homework_info(self, homework_id: str) -> Dict[str, Any]:
         self._need_app_token()
         return self.get(
             GECE_BASE,
             "/api/platform/wow/getHomeworkReportInfo",
-            token=self.app_token,
-            homeworkId=homework_id,
+            token=self.gece_token(),
+            headers=GECE_AUTH,
+            examId=homework_id,
             studentId=self.student_id,
             schoolId=self.school_id,
             clazzId=self.clazz_id,
@@ -208,8 +275,9 @@ class ReportClient:
         return self.get(
             GECE_BASE,
             "/api/platform/wow/getHomeworkReportDetail",
-            token=self.app_token,
-            homeworkId=homework_id,
+            token=self.gece_token(),
+            headers=GECE_AUTH,
+            examId=homework_id,
             studentId=self.student_id,
             schoolId=self.school_id,
             clazzId=self.clazz_id,
@@ -219,6 +287,7 @@ class ReportClient:
         return self.get(
             HW_BASE,
             "/migrate/homework/getAiCompositionTopic",
+            token=self.app_token or self.token,
             examId=homework_id,
             studentId=self.student_id,
             schoolId=self.school_id,
