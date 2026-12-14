@@ -283,6 +283,20 @@ class ReportClient:
             clazzId=self.clazz_id,
         ) or {}
 
+    def composition_report(self, homework_id: str, topic_id: str) -> Dict[str, Any]:
+        """AI 作文点评（个性点评/原文/全文润色/逐句批改/好词好句）。"""
+        self._need_app_token()
+        return self.get(
+            GECE_BASE,
+            "/api/platform/wow/getPpytReport",
+            token=self.gece_token(),
+            headers=GECE_AUTH,
+            topicId=topic_id,
+            businessId=homework_id,
+            studentId=self.student_id,
+            schoolId=self.school_id,
+        ) or {}
+
     def composition_topics(self, homework_id: str) -> Dict[str, Any]:
         return self.get(
             HW_BASE,

@@ -138,11 +138,18 @@ def build_homework_report(
                                             "topic_id": dto.get("topicId"),
                                             "knowledge": dto.get("knowledgeMap") or {}}
 
-    if key == "composition":
+    if key in ("composition", "writing", "writing_card"):
         try:
             report["composition"] = client.composition_topics(str(item.get("homeworkId")))
-            if not (report["composition"].get("compositionTopicInfoList") or []):
+            infos = report["composition"].get("compositionTopicInfoList") or []
+            if not infos:
                 report["notes"].append("作文 topic 为空：平台未返回本题作文信息")
+            else:
+                try:
+                    report["composition_analysis"] = client.composition_report(
+                        str(item.get("homeworkId")), str(infos[0].get("topicId")))
+                except ReportError as exc:
+                    report["notes"].append(f"作文点评不可用：{exc}")
         except ReportError as exc:
             report["notes"].append(str(exc))
 
@@ -240,8 +247,10 @@ def render_homework_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
         lines.append("逐题明细未取到：作业详情接口需要 App 登录态（app_token）。")
         lines.append("")
 
-    # 作文专属
-    if report.get("report_kind") == "composition":
+    # 作文点评（作文 + 写作两类共用 getPpytReport）
+    if report.get("composition_analysis"):
+        lines += _render_composition_analysis(report, images)
+    elif report.get("report_kind") == "composition":
         prompt = report.get("composition_prompt") or {}
         lines += ["## 作文题面", ""]
         if (prompt.get("knowledge") or {}):
@@ -254,14 +263,6 @@ def render_homework_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
             images.append(url)
         if not prompt.get("text") and not prompt.get("images"):
             lines += ["（平台未返回作文题面）", ""]
-
-        lines += ["## 作文点评", "",
-                  "手机端此页有四个页签：个性点评 / 作文原文 / 逐句批改 / 单句润色"
-                  "（中文作文为：总评 / 全文润色 / 原文点评 / 写作点评），内容由 AI 生成。",
-                  "",
-                  "> ⚠ 点评正文接口未采到（`getAiCompositionTopic` 只返回 topicId），"
-                  "当前版本保留位置、不臆造内容。",
-                  ""]
 
     # 原卷
     sheets = detail.get("answerSheetImageList") or []
@@ -327,3 +328,74 @@ def export_homework(
         log=log,
     )
     return target, files
+
+
+def _render_composition_analysis(report: Dict[str, Any], images: List[str]) -> List[str]:
+    """把 getPpytReport 的 AI 点评渲染成 md（四个页签 + 好词好句）。"""
+    data = (report.get("composition_analysis") or {}).get("writingAnalysisStu") or {}
+    if not data:
+        return ["## 作文点评", "",
+                "> ⚠ 点评数据未取到（接口返回为空）。", ""]
+
+    out: List[str] = ["## 作文点评", "", "内容由平台 AI 生成，照原样收录。", ""]
+
+    content = data.get("contentAnalysisDTO") or {}
+    if content.get("content") or content.get("keypointsCoverage"):
+        out += ["### 个性点评（内容）", ""]
+        for line in str(content.get("content") or "").splitlines():
+            if line.strip():
+                out += [line.strip(), ""]
+        if content.get("keypointsCoverage"):
+            out += ["- 覆盖要点：" + "；".join(content["keypointsCoverage"]), ""]
+        if content.get("notKeypointsCoverage"):
+            out += ["- 未覆盖：" + "；".join(content["notKeypointsCoverage"]), ""]
+        if content.get("wordGrammar"):
+            out += ["#### 词汇语法", ""]
+            for line in str(content["wordGrammar"]).splitlines():
+                if line.strip():
+                    out += [line.strip(), ""]
+
+    ocr = data.get("imageAnswerToOCR")
+    if ocr:
+        out += ["### 作文原文（OCR）", "", ocr.strip(), ""]
+    answer = data.get("imageAnswer")
+    if answer:
+        urls = [u for u in re.findall(r"https?://[^\"\\]+", str(answer))][:3]
+        for index, url in enumerate(urls, start=1):
+            out += [f"![作文原卷{index}]({url})", ""]
+            images.append(url)
+
+    retouch = ((data.get("chapterRetouchDiagnose") or {}).get("chapterRetouch") or "").strip()
+    if retouch:
+        out += ["### 全文润色", "", retouch, ""]
+
+    sentences = data.get("sentenceCorrectDiagnoseList") or []
+    if sentences:
+        out += ["### 逐句批改", "", f"共 {len(sentences)} 句，下面列出前 8 句。", ""]
+        for item in sentences[:8]:
+            before = str(item.get("beforeSentenceContext") or "").strip()
+            after = str(item.get("afterSentenceContext") or "").strip()
+            errors = [c.get("errorName") for c in (item.get("commentsAtomEngine") or []) if c.get("errorName")]
+            if not before and not after:
+                continue
+            out.append(f"- 原句：{before or '—'}")
+            if after and after != before:
+                out.append(f"  - 改句：{after}")
+            if errors:
+                out.append("  - 问题：" + "、".join(dict.fromkeys(errors)))
+            out.append("")
+        if len(sentences) > 8:
+            out += [f"> 其余 {len(sentences) - 8} 句见 JSON 的 `sentenceCorrectDiagnoseList`。", ""]
+
+    words = (data.get("wordsSentences") or {}).get("goodWords") or {}
+    cats = [c for c in (words.get("categories") or []) if c.get("items")]
+    if cats:
+        out += ["### 好词好句", ""]
+        for cat in cats[:6]:
+            items = [i.get("word") or i.get("sentence") for i in (cat.get("items") or [])][:8]
+            items = [i for i in items if i]
+            if items:
+                out.append(f"- {cat.get('categoryName') or '其他'}：{'、'.join(items)}")
+        out.append("")
+
+    return out
