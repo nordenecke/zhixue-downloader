@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import html as html_lib
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import report_types as rt
@@ -19,6 +21,10 @@ from .report import ReportClient, ReportError, ms_date
 SCORE_MODE_LABEL = {1: "我的得分率", 2: "我的正确率"}
 
 # 答题情况五态（手机图例：正确/半对/错误/未交/未批）
+def _placeholder(x):  # noqa: D103
+    return x
+
+
 STATE_ORDER = ["正确", "半对", "错误", "未交", "未批"]
 
 
@@ -38,6 +44,20 @@ def _time_text(value: Any) -> str:
     if isinstance(value, (int, float)) and value > 1e12:
         return ms_date(value)
     return str(value)
+
+
+_IMG_SRC = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']', re.I)
+_TAG = re.compile(r"<[^>]+>")
+
+
+def _html_text_images(html: str) -> Tuple[str, List[str]]:
+    """把作文题干的富文本拆成「纯文本 + 图片地址」。"""
+    html = re.sub(r"<(style|script)[^>]*>.*?</\1>", "", html or "", flags=re.S | re.I)
+    text = _TAG.sub("\n", html)
+    text = html_lib.unescape(text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    images = [u for u in _IMG_SRC.findall(html or "") if u.startswith("http")]
+    return text, images
 
 
 def state_of(topic: Dict[str, Any]) -> str:
@@ -110,6 +130,14 @@ def build_homework_report(
                 report["notes"].append(str(exc))
                 say(f"  逐题不可用：{exc}")
 
+    if key == "composition" and report["topics"]:
+        dto = (report["topics"][0].get("topicDTO") or {})
+        text, imgs = _html_text_images(dto.get("topicContent") or "")
+        if text or imgs:
+            report["composition_prompt"] = {"text": text, "images": imgs,
+                                            "topic_id": dto.get("topicId"),
+                                            "knowledge": dto.get("knowledgeMap") or {}}
+
     if key == "composition":
         try:
             report["composition"] = client.composition_topics(str(item.get("homeworkId")))
@@ -132,6 +160,24 @@ def _kv_table(rows: List[Tuple[str, str]]) -> List[str]:
     for key, value in rows:
         out.append(f"| {key} | {value or '—'} |")
     return out
+
+
+def _score_text(report: Dict[str, Any]) -> str:
+    """概览里的「得分 / 满分」：详情缺满分时退回题目的 standardScore 之和。"""
+    detail = report.get("detail") or {}
+    score = detail.get("score")
+    if score is None:
+        for topic in report.get("topics") or []:
+            if topic.get("studentScore") is not None:
+                score = topic.get("studentScore")
+                break
+    if score is None:
+        return ""
+    full = detail.get("standardScore")
+    if full in (None, 0):
+        total = sum(float(t.get("standardScore") or 0) for t in (report.get("topics") or []))
+        full = round(total, 1) if total else None
+    return f"{score} / {full}" if full else str(score)
 
 
 def render_homework_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
@@ -158,7 +204,7 @@ def render_homework_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
         ("学科", rt.subject_name(item.get("subjectCode"), item.get("subjectName") or "")),
         ("提交时间", _time_text(info.get("submitTime") or detail.get("submitTime"))),
         (score_label, _ratio(rate)),
-        ("得分", f"{detail.get('score')} / {detail.get('standardScore')}" if detail.get("score") is not None else ""),
+        ("得分", _score_text(report)),
     ]
     lines += ["## 概览", ""] + _kv_table(rows) + [""]
 
@@ -195,10 +241,27 @@ def render_homework_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
         lines.append("")
 
     # 作文专属
-    if report.get("report_kind") == "composition" or detail.get("composition"):
-        lines += ["## 作文点评", "", "手机端此页为「个性点评 / 作文原文 / 逐句批改 / 单句润色」四段 AI 内容；"]
-        lines.append("点评正文接口尚未抓到，当前版本只标注入口，不臆造内容。")
-        lines.append("")
+    if report.get("report_kind") == "composition":
+        prompt = report.get("composition_prompt") or {}
+        lines += ["## 作文题面", ""]
+        if (prompt.get("knowledge") or {}):
+            lines.append("知识点：" + "、".join(prompt["knowledge"].values()))
+            lines.append("")
+        if prompt.get("text"):
+            lines += [prompt["text"], ""]
+        for url in prompt.get("images") or []:
+            lines += [f"![作文题面]({url})", ""]
+            images.append(url)
+        if not prompt.get("text") and not prompt.get("images"):
+            lines += ["（平台未返回作文题面）", ""]
+
+        lines += ["## 作文点评", "",
+                  "手机端此页有四个页签：个性点评 / 作文原文 / 逐句批改 / 单句润色"
+                  "（中文作文为：总评 / 全文润色 / 原文点评 / 写作点评），内容由 AI 生成。",
+                  "",
+                  "> ⚠ 点评正文接口未采到（`getAiCompositionTopic` 只返回 topicId），"
+                  "当前版本保留位置、不臆造内容。",
+                  ""]
 
     # 原卷
     sheets = detail.get("answerSheetImageList") or []

@@ -126,9 +126,7 @@ class ReportClient:
         url = BASE + path
 
         def once() -> Any:
-            resp = self.session.get(
-                url, params=params, timeout=self.timeout, headers=headers or {}
-            )
+            resp = self.session.get(url, params=params, timeout=self.timeout)
             if resp.status_code == 429:
                 raise RiskStop("报告接口返回 429，已停止")
             if resp.status_code >= 500:
@@ -157,6 +155,8 @@ class ReportClient:
             resp = self.session.get(url, params=params, timeout=self.timeout)
             if resp.status_code == 429:
                 raise RiskStop("报告接口返回 429，已停止")
+            if resp.status_code == 404:
+                raise ReportError(f"接口不存在（404）：{path}")
             if resp.status_code >= 500:
                 raise ReportError(f"接口 {resp.status_code}")
             try:

@@ -1191,6 +1191,10 @@ def cmd_export_reports(cfg: Config, args: argparse.Namespace) -> int:
     client = ReportClient(
         cfg.token,
         throttle=Throttle.from_config(cfg),
+        student_id=str(cfg.get("student_id") or ""),
+        school_id=str(cfg.get("school_id") or ""),
+        clazz_id=str(cfg.get("clazz_id") or ""),
+        app_token=str(cfg.get("app_token") or ""),
     )
     results: List[Dict[str, Any]] = []
     failed = 0
