@@ -146,14 +146,24 @@ def build_homework_report(
             if not infos:
                 report["notes"].append("作文 topic 为空：平台未返回本题作文信息")
             else:
+                hw_id = str(item.get("homeworkId"))
+                topic_id = str(infos[0].get("topicId"))
                 try:
-                    report["composition_analysis"] = client.composition_report(
-                        str(item.get("homeworkId")), str(infos[0].get("topicId")))
+                    report["composition_analysis"] = client.composition_report(hw_id, topic_id)
                     if (report["composition_analysis"].get("writingAnalysisStu") or {}):
                         report["composition_tabs"] = build_composition_tabs(
                             report["composition_analysis"])
                 except ReportError as exc:
                     report["notes"].append(f"作文点评不可用：{exc}")
+                # 英语写作走 gece getPpytReport；语文作文（评批一体）走 ali-bg findStuReport
+                if not report.get("composition_tabs"):
+                    try:
+                        cn = client.cn_composition_report(hw_id, topic_id)
+                        if cn and (cn.get("ppytSelfAnalysis") or {}):
+                            report["cn_composition_analysis"] = cn
+                            report["composition_tabs"] = build_cn_composition_tabs(cn)
+                    except ReportError as exc:
+                        report["notes"].append(f"语文作文点评不可用：{exc}")
         except ReportError as exc:
             report["notes"].append(str(exc))
 
@@ -251,9 +261,11 @@ def render_homework_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
         lines.append("逐题明细未取到：作业详情接口需要 App 登录态（app_token）。")
         lines.append("")
 
-    # 作文点评（作文 + 写作两类共用 getPpytReport）
+    # 作文点评：英语写作走 getPpytReport，语文作文走 findStuReport
     if report.get("composition_analysis"):
         lines += _render_composition_analysis(report, images)
+    elif report.get("cn_composition_analysis"):
+        lines += _render_cn_composition_analysis(report, images)
     elif report.get("report_kind") == "composition":
         prompt = report.get("composition_prompt") or {}
         lines += ["## 作文题面", ""]
@@ -504,11 +516,297 @@ def build_composition_tabs(analysis: Optional[Dict[str, Any]]) -> Dict[str, Any]
     }
 
 
+def build_cn_composition_tabs(analysis: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """把 ``findStuReport`` 的响应按手机「报告详情」的页签拆成结构化字典（语文作文）。
+
+    字段 → 页签（真实样本「高三作文训练12.8」验证）：
+
+    - 总评 ← ``ppytSelfAnalysis.overallResult``（totalComment / totalSuggestion）
+    - 全文润色 ← ``fullTextSuggestions``（审题立意 / 思辨能力 / 行文逻辑 / 内容 / 表达）
+               + ``contextPolish``（前半为原段 + 改动清单，后半为润色后整段，一一对应）
+    - 原文点评 ← ``article.paragraphs``（OCR 原文）+ ``fragmentCommentList``（片段点评）
+               + ``wordsCorrectResultList``（字词纠错）+ ``student.imageAnswer``（原卷）
+    - 写作点评 ← ``overallResult.writeComment`` 中 group 为 basic / development 的评分项
+    - 习作要求点评 ← ``writingDirectionCommentList``（平台没给时为空）
+    """
+    analysis = analysis or {}
+    data = analysis.get("ppytSelfAnalysis") or {}
+    student = analysis.get("student") or {}
+    overall = data.get("overallResult") or {}
+
+    def _write_items(group: str) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for item in overall.get("writeComment") or []:
+            if str(item.get("group") or "") != group:
+                continue
+            out.append({
+                "name": item.get("name") or "",
+                "score": item.get("score"),
+                "comment": item.get("comment") or "",
+            })
+        return out
+
+    # 全文润色：contextPolish 前半（oriPara）与后半（polishPara）按顺序一一对应
+    polish = data.get("contextPolish") or []
+    pairs: List[Dict[str, Any]] = []
+    half = len(polish) // 2
+    paired = (
+        half > 0
+        and len(polish) % 2 == 0
+        and all(x.get("oriPara") and not x.get("polishPara") for x in polish[:half])
+        and all(x.get("polishPara") and not x.get("oriPara") for x in polish[half:])
+    )
+    if paired:
+        for ori, pol in zip(polish[:half], polish[half:]):
+            pairs.append({
+                "original": str(ori.get("oriPara") or ""),
+                "polished": str(pol.get("polishPara") or ""),
+                "changes": [
+                    {"operation": op.get("operation") or "", "from": op.get("from") or "",
+                     "to": op.get("to") or ""}
+                    for op in (ori.get("polishResults") or [])
+                ],
+            })
+    else:
+        for item in polish:
+            if item.get("oriPara") and item.get("polishPara"):
+                pairs.append({
+                    "original": str(item.get("oriPara") or ""),
+                    "polished": str(item.get("polishPara") or ""),
+                    "changes": [
+                        {"operation": op.get("operation") or "", "from": op.get("from") or "",
+                         "to": op.get("to") or ""}
+                        for op in (item.get("polishResults") or [])
+                    ],
+                })
+
+    suggestions: List[Dict[str, Any]] = []
+    for item in data.get("fullTextSuggestions") or []:
+        suggestions.append({
+            "name": item.get("name") or "",
+            "summary": item.get("summary") or "",
+            "comment": item.get("comment") or "",
+            "suggestion": item.get("suggestion") or "",
+            "instances": [
+                {"instance": x.get("instance") or "", "suggestion": x.get("suggestion") or ""}
+                for x in (item.get("suggestionAndInstances") or [])
+                if isinstance(x, dict) and (x.get("instance") or x.get("suggestion"))
+            ],
+        })
+
+    paragraphs: List[Dict[str, Any]] = []
+    for index, para in enumerate((data.get("article") or {}).get("paragraphs") or []):
+        paragraphs.append({
+            "index": index,
+            "content": str(para.get("content") or ""),
+            "sentences": [str(s.get("content") or "") for s in (para.get("sentences") or [])],
+        })
+
+    fragments: List[Dict[str, Any]] = []
+    for frag in data.get("fragmentCommentList") or []:
+        comments = [
+            {
+                "label": c.get("labelCode") or "",
+                "polarity": c.get("polarity") or "",
+                "brief": c.get("briefComment") or "",
+                "comment": c.get("comment") or "",
+                "suggestion": c.get("suggestion") or "",
+            }
+            for c in (frag.get("commentDetailList") or [])
+        ]
+        fragments.append({
+            "paragraph": frag.get("graphIndex"),
+            "content": str(frag.get("fragmentContent") or ""),
+            "comments": comments,
+        })
+
+    words = [
+        {
+            "paragraph": w.get("graphIndex"),
+            "type": w.get("type") or "",
+            "from": w.get("from") or "",
+            "to": w.get("to") or "",
+        }
+        for w in (data.get("wordsCorrectResultList") or [])
+    ]
+
+    return {
+        "engine": "cn",
+        "score": {
+            "score": analysis.get("score", student.get("score")),
+            "standardScore": analysis.get("standScore", student.get("standardScore")),
+            "scoreRate": analysis.get("scoreRate", student.get("scoreRate")),
+            "level": analysis.get("level") or "",
+            "scoreGrade": student.get("scoreGrade"),
+        },
+        "student": {"name": student.get("studentName") or "", "id": student.get("studentId") or ""},
+        "overall": {
+            "label": "总评",
+            "text": overall.get("totalComment") or "",
+            "suggestion": overall.get("totalSuggestion") or "",
+        },
+        "full_polish": {"label": "全文润色", "suggestions": suggestions, "paragraphs": pairs},
+        "original": {
+            "label": "原文点评",
+            "ocr": "\n".join(p["content"] for p in paragraphs if p["content"]),
+            "images": _split_urls(student.get("imageAnswer")),
+            "paragraphs": paragraphs,
+            "fragments": fragments,
+            "word_corrections": words,
+        },
+        "writing": {
+            "label": "写作点评",
+            "basic": _write_items("basic"),
+            "development": _write_items("development"),
+        },
+        "requirement": {
+            "label": "习作要求点评",
+            "items": list(data.get("writingDirectionCommentList") or []),
+        },
+    }
+
+
 def _md_paragraphs(text: Any) -> List[str]:
     out: List[str] = []
     for line in str(text or "").splitlines():
         if line.strip():
             out += [line.strip(), ""]
+    return out
+
+
+def _render_cn_composition_analysis(report: Dict[str, Any], images: List[str]) -> List[str]:
+    """把语文作文 findStuReport 的 AI 点评渲染成 md（四页签：总评 / 全文润色 / 原文点评 / 写作点评）。"""
+    analysis = report.get("cn_composition_analysis") or {}
+    data = analysis.get("ppytSelfAnalysis") or {}
+    if not data:
+        return ["## 作文点评", "", "> ⚠ 点评数据未取到（接口返回为空）。", ""]
+    tabs = report.get("composition_tabs") or build_cn_composition_tabs(analysis)
+
+    out: List[str] = ["## 作文点评", "", "内容由平台 AI 生成，照原样收录。", ""]
+
+    score = tabs.get("score") or {}
+    if score.get("score") is not None and score.get("standardScore"):
+        grade = f"（等级 {score['level']}）" if score.get("level") else ""
+        out += [f"> 得分：{score.get('score')} / {score.get('standardScore')}{grade}　·　"
+                "以下四个页签与「全文润色」都来自同一次 findStuReport 响应。", ""]
+
+    # 一、总评
+    overall = tabs.get("overall") or {}
+    out += ["### 一、总评", ""]
+    if overall.get("text"):
+        out += _md_paragraphs(overall["text"])
+    if overall.get("suggestion"):
+        out += ["**写作建议**", ""] + _md_paragraphs(overall["suggestion"])
+    if not overall.get("text") and not overall.get("suggestion"):
+        out += ["> 平台未返回总评。", ""]
+
+    # 二、全文润色（全文建议 + 逐段对照）
+    full = tabs.get("full_polish") or {}
+    out += ["### 二、全文润色", ""]
+    suggestions = full.get("suggestions") or []
+    if suggestions:
+        out += ["#### 全文建议", ""]
+        for sug in suggestions:
+            head = f"**{sug.get('name') or '建议'}**"
+            if sug.get("summary"):
+                head += f"：{sug['summary']}"
+            out += [head, ""]
+            if sug.get("comment"):
+                out += _md_paragraphs(sug["comment"])
+            if sug.get("suggestion"):
+                out += [f"- 建议：{sug['suggestion']}", ""]
+            for inst in sug.get("instances") or []:
+                if inst.get("instance"):
+                    out += [f"  - 例：「{inst['instance']}」", ""]
+    pairs = full.get("paragraphs") or []
+    if pairs:
+        out += ["#### 逐段对照", ""]
+        for number, pair in enumerate(pairs, start=1):
+            changes = pair.get("changes") or []
+            out += [f"**第 {number} 段**", "",
+                    f"- 原文：{pair.get('original') or '—'}",
+                    f"- 润色：{pair.get('polished') or '—'}"]
+            if changes:
+                out.append(f"- 改动：共 {len(changes)} 处（替换 / 增补 / 删除）")
+            out.append("")
+    if not suggestions and not pairs:
+        out += ["> 平台未返回全文润色数据。", ""]
+
+    # 三、原文点评（原卷 + OCR 原文 + 片段点评 + 字词纠错）
+    original = tabs.get("original") or {}
+    out += ["### 三、原文点评", ""]
+    for index, url in enumerate(original.get("images") or [], start=1):
+        out += [f"![作文原卷{index}]({url})", ""]
+        images.append(url)
+    paragraphs = original.get("paragraphs") or []
+    if paragraphs:
+        out += ["**原文（OCR）**", ""]
+        for number, para in enumerate(paragraphs, start=1):
+            out += [f"{number}. {para.get('content') or '—'}", ""]
+    fragments = original.get("fragments") or []
+    if fragments:
+        out += ["#### 片段点评", ""]
+        for frag in fragments:
+            para_no = frag.get("paragraph")
+            where = f"（第 {para_no + 1} 段）" if isinstance(para_no, int) else ""
+            out += [f"- **片段{where}**：「{frag.get('content') or '—'}」"]
+            for c in frag.get("comments") or []:
+                label = c.get("label") or "点评"
+                polarity = {"positive": "亮点", "negative": "待改进"}.get(c.get("polarity") or "", "")
+                tag = f"（{polarity}）" if polarity else ""
+                body = c.get("comment") or c.get("brief") or ""
+                out.append(f"  - **{label}**{tag}：{body}" if body else f"  - **{label}**{tag}")
+                if c.get("brief") and c.get("comment"):
+                    out.append(f"    - 简评：{c['brief']}")
+                if c.get("suggestion"):
+                    out.append(f"    - 建议：{c['suggestion']}")
+            out.append("")
+    else:
+        out += ["> 平台未返回片段点评数据。", ""]
+    words = original.get("word_corrections") or []
+    if words:
+        out += ["#### 字词纠错", ""]
+        for w in words:
+            para_no = w.get("paragraph")
+            where = f"第 {para_no + 1} 段" if isinstance(para_no, int) else ""
+            kind = w.get("type")
+            if kind == "insert":
+                change = f"增补「{w.get('to') or ''}」"
+            elif kind == "delete":
+                change = f"删除「{w.get('from') or ''}」"
+            else:
+                change = f"「{w.get('from') or ''}」→「{w.get('to') or ''}」"
+            out.append(f"- {where}：{change}" if where else f"- {change}")
+        out.append("")
+
+    # 四、写作点评（基础等级 + 发展等级）
+    writing = tabs.get("writing") or {}
+    out += ["### 四、写作点评", ""]
+    basic = writing.get("basic") or []
+    development = writing.get("development") or []
+    for title, items in (("基础等级", basic), ("发展等级", development)):
+        if not items:
+            continue
+        out += [f"#### {title}", ""]
+        for item in items:
+            score_text = f"（{item.get('score')} 分）" if item.get("score") is not None else ""
+            out.append(f"- **{item.get('name') or '—'}**{score_text}：{item.get('comment') or ''}")
+        out.append("")
+    if not basic and not development:
+        out += ["> 平台未返回写作点评。", ""]
+
+    requirement = (tabs.get("requirement") or {}).get("items") or []
+    if requirement:
+        out += ["### 习作要求点评", ""]
+        for item in requirement:
+            if isinstance(item, dict):
+                text = (item.get("comment") or item.get("content") or item.get("name")
+                        or json.dumps(item, ensure_ascii=False))
+            else:
+                text = str(item)
+            out.append(f"- {text}")
+        out.append("")
+
     return out
 
 

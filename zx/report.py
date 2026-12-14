@@ -308,6 +308,23 @@ class ReportClient:
             clazzId=self.clazz_id,
         ) or {}
 
+    def cn_composition_report(self, homework_id: str, topic_id: str) -> Dict[str, Any]:
+        """语文作文「评批一体」报告（ali-bg findStuReport）。
+
+        一次请求返回总评 / 全文润色 / 原文点评 / 写作点评四个页签的全部数据
+        （在 ``ppytSelfAnalysis`` 里）；平台还没生成点评时返回 ``None``。
+        """
+        return self.get(
+            HW_BASE,
+            "/migrate/homework/findStuReport",
+            token=self.app_token or self.token,
+            examId=homework_id,
+            clazzId=self.clazz_id,
+            topicId=topic_id,
+            studentId=self.student_id,
+            schoolId=self.school_id,
+        )
+
     def _need_app_token(self) -> None:
         if not self.app_token:
             raise ReportError(

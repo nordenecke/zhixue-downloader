@@ -207,6 +207,11 @@ python zhixue_downloader.py reports --years 1 --json |
 > （一、个性点评（内容/词汇语法/篇章结构/卷面+等级）→ 二、作文原文（OCR/原卷图/好词/好句）→ 三、逐句批改
 > → 四、单句润色（写作阶段/结构润色/语言润色）→ 全文润色）；`report.json` 顶层带 `composition_tabs` 结构化字段
 > （personality / original / sentence_correction / sentence_polish / full_polish，外加 score/student）。
+> 语文作文（`ai_hw_composition`）走 ali-bg `findStuReport`，`report.md` 按手机页签展开：
+> 一、总评（+ 写作建议）→ 二、全文润色（全文建议 5 项 + 逐段原文/润色对照）→ 三、原文点评（原卷图 + OCR 原文
+> + 片段点评：标题/开头/未满足要求/佳句/结尾 + 字词纠错）→ 四、写作点评（基础等级/发展等级）；
+> `report.json` 顶层 `composition_tabs` 的 `engine` 为 `cn`，字段为 overall / full_polish / original / writing / requirement；
+> 原始响应另存 `cn_composition_analysis`。
 
 
 内容包括 成绩概览（班级/年级排名）、逐题作答表（题型/难度/得分/年级均分/我的答案/正确答案/知识点）、
