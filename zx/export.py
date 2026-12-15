@@ -77,11 +77,53 @@ def now_iso() -> str:
     return datetime.now(TZ).isoformat(timespec="seconds")
 
 
-def ms_to_text(value: Any) -> str:
+def parse_time_ms(value: Any) -> int:
+    """把毫秒/秒时间戳或日期字符串统一转成毫秒；解析不了返回 0。"""
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, (int, float)):
+        number = int(value)
+        if number <= 0:
+            return 0
+        return number * 1000 if number < 10**11 else number
+    if not isinstance(value, str):
+        return 0
+    text = value.strip()
+    if not text:
+        return 0
+    if text.isdigit():
+        return parse_time_ms(int(text))
     try:
-        millis = int(value)
-    except (TypeError, ValueError):
-        return ""
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=TZ)
+        return int(dt.timestamp() * 1000)
+    except ValueError:
+        pass
+    match = re.match(
+        r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})"
+        r"(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?",
+        text,
+    )
+    if not match:
+        return 0
+    try:
+        dt = datetime(
+            int(match.group(1)),
+            int(match.group(2)),
+            int(match.group(3)),
+            int(match.group(4) or 0),
+            int(match.group(5) or 0),
+            int(match.group(6) or 0),
+            tzinfo=TZ,
+        )
+    except ValueError:
+        return 0
+    return int(dt.timestamp() * 1000)
+
+
+def ms_to_text(value: Any) -> str:
+    millis = parse_time_ms(value)
     if millis <= 0:
         return ""
     return datetime.fromtimestamp(millis / 1000, TZ).strftime("%Y-%m-%d %H:%M")

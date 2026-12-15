@@ -747,5 +747,76 @@ class SyncConfigAndHelpersTestCase(unittest.TestCase):
         self.assertFalse(args2.full)
 
 
+class ReportTimeAndGuiRegressionTestCase(unittest.TestCase):
+    """回归：学情报告列表混有「毫秒时间戳」与「日期字符串」时不能崩。"""
+
+    def test_parse_time_accepts_date_strings(self):
+        from zx.export import ms_to_text, parse_time_ms
+
+        self.assertEqual(parse_time_ms("2026-09-13"), make_ms(2026, 9, 13, 0))
+        self.assertEqual(parse_time_ms("2026-09-13 12:30"), make_ms(2026, 9, 13, 12) + 30 * 60 * 1000)
+        self.assertEqual(parse_time_ms(make_ms(2026, 10, 1)), make_ms(2026, 10, 1))
+        self.assertEqual(parse_time_ms(""), 0)
+        self.assertEqual(ms_to_text("2026-09-13"), "2026-09-13 00:00")
+        self.assertEqual(ms_to_text(make_ms(2026, 10, 1)), "2026-10-01 10:00")
+
+    def test_cli_format_time_accepts_date_strings(self):
+        import zhixue_downloader as zd
+
+        self.assertTrue(zd.format_time("2026-09-13").startswith("2026-09-13"))
+        self.assertNotEqual(zd.format_time(make_ms(2026, 10, 1)), "-")
+        self.assertEqual(zd.format_time(""), "-")
+
+    def test_report_sort_key_mixed_sources(self):
+        from zx.gui import report_time_ms
+
+        items = [
+            {"_source": "exam", "examCreateDateTime": make_ms(2025, 11, 1)},
+            {"_source": "homework", "generateTime": "2026-09-13"},
+        ]
+        ordered = sorted(items, key=report_time_ms, reverse=True)
+        self.assertEqual(ordered[0]["_source"], "homework")
+        self.assertEqual(ordered[1]["_source"], "exam")
+        self.assertGreater(report_time_ms(items[1]), 0)
+
+    def test_sync_tab_and_button_exist(self):
+        import tkinter as tk
+
+        try:
+            from zx.gui import App
+
+            with TemporaryDirectory() as td:
+                cfg = Config(
+                    {
+                        "token": "",
+                        "sync_dir": str(Path(td) / "sync"),
+                        "sync_formats": ["json", "md"],
+                    }
+                )
+                try:
+                    app = App(cfg)
+                except tk.TclError as exc:
+                    self.skipTest(f"无图形环境：{exc}")
+                try:
+                    app.withdraw()
+                    app.update_idletasks()
+                    tabs = [
+                        str(app.notebook.tab(tab, "text")).strip()
+                        for tab in app.notebook.tabs()
+                    ]
+                    self.assertIn("数据同步", tabs)
+                    self.assertTrue(app.btn_sync.winfo_exists())
+                    self.assertTrue(app.btn_sync_top.winfo_exists())
+                    self.assertEqual(str(app.sync_dir_var.get()), str(Path(td) / "sync"))
+                    self.assertTrue(app.sync_json_var.get())
+                    self.assertTrue(app.sync_md_var.get())
+                    self.assertFalse(app.sync_pdf_var.get())
+                finally:
+                    app._stop = True
+                    app.destroy()
+        except ImportError as exc:
+            self.skipTest(str(exc))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -46,6 +46,7 @@ from .export import (
     export_single_paper,
     ms_to_text,
     num,
+    parse_time_ms,
     safe_name,
     subject_of,
 )
@@ -62,6 +63,17 @@ SUBJECT_ORDER = [
 ]
 DPI_SCALE = 1.0
 ALL_VALUE = "全部"
+
+
+def report_time_ms(item: Dict[str, Any]) -> int:
+    """列表项的排序/显示时间（考试是毫秒，作业可能给日期字符串）。"""
+    source = item.get("_source")
+    primary = item.get("generateTime") if source == "homework" else item.get("examCreateDateTime")
+    return (
+        parse_time_ms(primary)
+        or parse_time_ms(item.get("examCreateDateTime"))
+        or parse_time_ms(item.get("generateTime"))
+    )
 
 
 def _work_area() -> Optional[Tuple[int, int, int, int]]:
@@ -288,6 +300,12 @@ class App(tk.Tk):
         self._stop = False
         self._login_proc = None
         self._select_pairs: List[Tuple[Any, Any, bool]] = []
+        self.sync_dir_var = tk.StringVar(value=str(self.config_data.sync_dir))
+        self.sync_json_var = tk.BooleanVar(value="json" in self.config_data.sync_formats)
+        self.sync_md_var = tk.BooleanVar(value="md" in self.config_data.sync_formats)
+        self.sync_docx_var = tk.BooleanVar(value="docx" in self.config_data.sync_formats)
+        self.sync_pdf_var = tk.BooleanVar(value="pdf" in self.config_data.sync_formats)
+        self.sync_info_var = tk.StringVar(value="尚未同步。点「立即同步」开始。")
 
         self.scale = enable_dpi_awareness()
         self.title(APP_TITLE)
@@ -368,6 +386,8 @@ class App(tk.Tk):
         box.pack(side="right")
         self.btn_check = ttk.Button(box, text="校验", command=self.on_check_token, width=8)
         self.btn_check.pack(side="right", padx=(8, 0))
+        self.btn_sync_top = ttk.Button(box, text="同步数据", width=10, command=self.on_sync)
+        self.btn_sync_top.pack(side="right", padx=(8, 0))
         self.btn_login = ttk.Button(box, text="刷新登录态", width=14, command=self._show_login_menu)
         self._login_menu = tk.Menu(self.btn_login, tearoff=False)
         self._login_menu.add_command(
@@ -417,6 +437,7 @@ class App(tk.Tk):
         self._build_library_tab()
         self._build_report_tab()
         self._build_error_tab()
+        self._build_sync_tab()
         self._build_settings_tab()
 
     def _build_exam_tab(self) -> None:
@@ -1002,7 +1023,8 @@ class App(tk.Tk):
                 homeworks = []
             items = sorted(
                 exams + homeworks,
-                key=lambda x: -(x.get("examCreateDateTime") or x.get("generateTime") or 0),
+                key=report_time_ms,
+                reverse=True,
             )
             self.report_rows = items
             counter = collections.Counter(rt.badge(rt.kind_of(x)) or x.get("_source") for x in items)
@@ -1024,7 +1046,12 @@ class App(tk.Tk):
             from zx import report_types as rt
 
             kind_label = rt.badge(rt.kind_of(item)) or ("作业报告" if is_hw else "考试报告")
-            date_text = ms_to_text(item.get("examCreateDateTime")) if item.get("_source") != "homework" else ms_to_text(item.get("generateTime"))
+            raw_time = (
+                item.get("generateTime")
+                if item.get("_source") == "homework"
+                else item.get("examCreateDateTime")
+            )
+            date_text = ms_to_text(raw_time) or str(raw_time or "")[:16].replace("T", " ")
             name_text = item.get("examName") or item.get("homeworkName") or ""
             if item.get("newFlag"):
                 name_text = "new  " + name_text
@@ -1199,6 +1226,69 @@ class App(tk.Tk):
         self.error_tree.on_cell_click = self._on_error_cell
         self.error_tree.pack(fill="both", expand=True)
 
+    def _build_sync_tab(self) -> None:
+        """用户数据单向同步页：配置同步目录 / 格式，并可一键同步。"""
+        tab = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(tab, text="  数据同步  ")
+
+        ttk.Label(tab, text="用户数据单向同步（学情报告 / 错题本）", style="Section.TLabel").pack(
+            anchor="w"
+        )
+        ttk.Label(
+            tab,
+            text="把当前账号自己的全部学情报告与错题本同步到本地：不包含全国试卷，不筛选学年/学科；"
+            "按「学科 / 学年」分类，每次只同步有变化的部分。只读取平台，不会修改账号数据。",
+            style="Hint.TLabel",
+            wraplength=int(980 * self.scale),
+            justify="left",
+        ).pack(anchor="w", pady=(4, 10))
+
+        box = ttk.LabelFrame(tab, text="同步目录", style="Card.TLabelframe")
+        box.pack(fill="x", pady=(0, 8))
+        line = ttk.Frame(box)
+        line.pack(fill="x")
+        ttk.Entry(line, textvariable=self.sync_dir_var).pack(
+            side="left", fill="x", expand=True, padx=(0, 6)
+        )
+        ttk.Button(line, text="浏览…", width=8, command=self.choose_sync_dir).pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(line, text="打开", width=6, command=self.open_sync_dir).pack(side="left")
+
+        box2 = ttk.LabelFrame(tab, text="输出格式", style="Card.TLabelframe")
+        box2.pack(fill="x", pady=(0, 8))
+        line2 = ttk.Frame(box2)
+        line2.pack(fill="x")
+        for text, var in (
+            ("JSON", self.sync_json_var),
+            ("Markdown", self.sync_md_var),
+            ("Word", self.sync_docx_var),
+            ("PDF", self.sync_pdf_var),
+        ):
+            ttk.Checkbutton(line2, text=text, variable=var).pack(side="left", padx=(0, 14))
+
+        box3 = ttk.LabelFrame(tab, text="开始同步", style="Card.TLabelframe")
+        box3.pack(fill="x", pady=(0, 8))
+        line3 = ttk.Frame(box3)
+        line3.pack(fill="x")
+        self.btn_sync = ttk.Button(line3, text="立即同步", command=self.on_sync)
+        self.btn_sync.pack(side="left")
+        ttk.Button(line3, text="打开同步目录", command=self.open_sync_dir).pack(
+            side="left", padx=(8, 0)
+        )
+        ttk.Label(
+            line3,
+            text="点「立即同步」会先保存当前目录与格式设置；过程与结果看底部日志，可随时点「中止」。",
+            style="Hint.TLabel",
+        ).pack(side="left", padx=(10, 0))
+        ttk.Label(
+            tab,
+            textvariable=self.sync_info_var,
+            style="Hint.TLabel",
+            wraplength=int(980 * self.scale),
+            justify="left",
+        ).pack(anchor="w", pady=(4, 0))
+
     def _scrollable(self, parent) -> ttk.Frame:
         """把内容放进可滚动区域（设置项多，小窗口也要能看全）。"""
         wrap = ttk.Frame(parent)
@@ -1276,11 +1366,6 @@ class App(tk.Tk):
         )
         self.ax_token_var = tk.StringVar(value=str(self.config_data.get("axToken") or ""))
         self.ax_ui_var = tk.StringVar(value=str(self.config_data.get("axId") or ""))
-        self.sync_dir_var = tk.StringVar(value=str(self.config_data.sync_dir))
-        self.sync_json_var = tk.BooleanVar(value="json" in self.config_data.sync_formats)
-        self.sync_md_var = tk.BooleanVar(value="md" in self.config_data.sync_formats)
-        self.sync_docx_var = tk.BooleanVar(value="docx" in self.config_data.sync_formats)
-        self.sync_pdf_var = tk.BooleanVar(value="pdf" in self.config_data.sync_formats)
 
         def card(title: str, hint: str = "") -> ttk.Frame:
             box = ttk.LabelFrame(tab, text=title, style="Card.TLabelframe")
@@ -1420,8 +1505,8 @@ class App(tk.Tk):
                 side="left", padx=(10, 0)
             )
         line3 = row(box)
-        self.btn_sync = ttk.Button(line3, text="立即同步", command=self.on_sync)
-        self.btn_sync.pack(side="left")
+        self.btn_sync_settings = ttk.Button(line3, text="立即同步", command=self.on_sync)
+        self.btn_sync_settings.pack(side="left")
         ttk.Label(
             line3,
             text="点「立即同步」会先保存当前设置；同步过程与结果看底部日志，可随时点「中止」。",
@@ -1466,7 +1551,12 @@ class App(tk.Tk):
                     payload()
                 elif kind == "error":
                     self._append_log(f"✗ {payload}")
+                    if hasattr(self, "sync_info_var") and self.sync_info_var.get() == "同步中…":
+                        self.sync_info_var.set("同步失败，详见底部日志")
                     messagebox.showerror(APP_TITLE, str(payload))
+                elif kind == "sync_info":
+                    if hasattr(self, "sync_info_var"):
+                        self.sync_info_var.set(str(payload))
         except queue.Empty:
             pass
         if not self._stop:
@@ -1499,6 +1589,8 @@ class App(tk.Tk):
             self.btn_export_reports,
             self.btn_export_errors,
             self.btn_sync,
+            self.btn_sync_settings,
+            self.btn_sync_top,
             self.btn_sync_bar,
             self.btn_load_exams,
             self.btn_load_papers,
@@ -2350,6 +2442,7 @@ class App(tk.Tk):
             messagebox.showinfo(APP_TITLE, "还有任务在跑，请等它结束或点『中止』")
             return
         self.save_settings()
+        self.sync_info_var.set("同步中…（过程见底部日志）")
 
         def work() -> None:
             from zx.report import ReportClient
@@ -2384,6 +2477,7 @@ class App(tk.Tk):
                 self.log(f"同步完成，但有 {len(stats.errors)} 条失败/警告，详见上方日志")
             else:
                 self.log("同步完成，所有数据均为最新")
+            self._queue.put(("sync_info", stats.summary()))
             self.set_status("同步完成")
 
         self.run_task(work, "同步用户数据")

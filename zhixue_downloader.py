@@ -46,7 +46,7 @@ from zx.labels import (
     region_label,
 )
 from zx.throttle import RiskStop
-from zx.export import ExportOptions, export_exam, export_single_paper
+from zx.export import ExportOptions, export_exam, export_single_paper, parse_time_ms
 
 VERSION = "3.1.23"
 HEADERS_UA = (
@@ -68,9 +68,12 @@ def setup_console() -> None:
 
 
 def format_time(timestamp: Any) -> str:
+    millis = parse_time_ms(timestamp)
+    if millis <= 0:
+        return "-"
     try:
-        return time.strftime("%Y-%m-%d %H:%M", time.localtime(int(timestamp) // 1000))
-    except (TypeError, ValueError):
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(millis // 1000))
+    except (TypeError, ValueError, OverflowError, OSError):
         return "-"
 
 
