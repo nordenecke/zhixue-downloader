@@ -1233,6 +1233,8 @@ class App(tk.Tk):
             side="left", padx=8
         )
         ttk.Button(line, text="打开导出目录", command=self.open_output_dir).pack(side="left")
+        self.btn_sync_bar = ttk.Button(line, text="立即同步", command=self.on_sync)
+        self.btn_sync_bar.pack(side="left", padx=(8, 0))
         self.settings_hint = ttk.Label(line, text="导出目录选完立即生效；其余改动需要点「保存设置」", style="Hint.TLabel")
         self.settings_hint.pack(side="right")
 
@@ -1274,6 +1276,11 @@ class App(tk.Tk):
         )
         self.ax_token_var = tk.StringVar(value=str(self.config_data.get("axToken") or ""))
         self.ax_ui_var = tk.StringVar(value=str(self.config_data.get("axId") or ""))
+        self.sync_dir_var = tk.StringVar(value=str(self.config_data.sync_dir))
+        self.sync_json_var = tk.BooleanVar(value="json" in self.config_data.sync_formats)
+        self.sync_md_var = tk.BooleanVar(value="md" in self.config_data.sync_formats)
+        self.sync_docx_var = tk.BooleanVar(value="docx" in self.config_data.sync_formats)
+        self.sync_pdf_var = tk.BooleanVar(value="pdf" in self.config_data.sync_formats)
 
         def card(title: str, hint: str = "") -> ttk.Frame:
             box = ttk.LabelFrame(tab, text=title, style="Card.TLabelframe")
@@ -1384,6 +1391,43 @@ class App(tk.Tk):
             style="Hint.TLabel",
         ).pack(anchor="w")
 
+        # ---- 8 数据同步 ----
+        box = card(
+            "8　数据同步（学情报告 / 错题本）",
+            "单向同步当前账号自己的全部学情报告与错题本（不包含全国试卷，不筛选学年/学科）；"
+            "按「学科 / 学年」分类，每次只同步有变化的部分。",
+        )
+        line = row(box)
+        ttk.Label(line, text="同步目录").pack(side="left")
+        ttk.Entry(line, textvariable=self.sync_dir_var).pack(
+            side="left", fill="x", expand=True, padx=6
+        )
+        ttk.Button(
+            line, text="浏览…", width=8, command=self.choose_sync_dir
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            line, text="打开", width=6, command=self.open_sync_dir
+        ).pack(side="left")
+        line2 = row(box)
+        ttk.Label(line2, text="输出格式").pack(side="left")
+        for text, var in (
+            ("JSON", self.sync_json_var),
+            ("Markdown", self.sync_md_var),
+            ("Word", self.sync_docx_var),
+            ("PDF", self.sync_pdf_var),
+        ):
+            ttk.Checkbutton(line2, text=text, variable=var).pack(
+                side="left", padx=(10, 0)
+            )
+        line3 = row(box)
+        self.btn_sync = ttk.Button(line3, text="立即同步", command=self.on_sync)
+        self.btn_sync.pack(side="left")
+        ttk.Label(
+            line3,
+            text="点「立即同步」会先保存当前设置；同步过程与结果看底部日志，可随时点「中止」。",
+            style="Hint.TLabel",
+        ).pack(side="left", padx=(10, 0))
+
 
     def _build_status(self) -> None:
         frame = ttk.Frame(self, padding=(10, 4, 10, 8))
@@ -1454,6 +1498,8 @@ class App(tk.Tk):
             self.btn_export_library,
             self.btn_export_reports,
             self.btn_export_errors,
+            self.btn_sync,
+            self.btn_sync_bar,
             self.btn_load_exams,
             self.btn_load_papers,
             self.btn_load_all_years,
@@ -2268,6 +2314,80 @@ class App(tk.Tk):
         if path:
             self.profile_var.set(path)
 
+    def choose_sync_dir(self) -> None:
+        """选择同步目录：选完立即写进配置并保存，不需要再点「保存设置」。"""
+        path = filedialog.askdirectory(
+            initialdir=self.sync_dir_var.get() or str(self.config_data.sync_dir)
+        )
+        if not path:
+            return
+        target = Path(path)
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.log(f"⚠ 目录不可用（{exc}）：{target}")
+            return
+        self.sync_dir_var.set(str(target))
+        self.config_data["sync_dir"] = str(target)
+        try:
+            self.config_data.save()
+            self.log(f"同步目录已改为：{target}（已保存，立即生效）")
+        except Exception as exc:  # noqa: BLE001 - 存不下也算生效
+            self.log(f"⚠ 同步目录已切换但保存失败（{exc}）：{target}")
+
+    def open_sync_dir(self) -> None:
+        raw = self.sync_dir_var.get().strip() if hasattr(self, "sync_dir_var") else ""
+        path = Path(raw).expanduser() if raw else self.config_data.sync_dir
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(path))  # noqa: S606 - Windows 打开资源管理器
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(APP_TITLE, f"打不开目录：{exc}")
+
+    def on_sync(self) -> None:
+        """把当前账号的学情报告 / 错题本增量同步到本地。"""
+        if self._busy:
+            messagebox.showinfo(APP_TITLE, "还有任务在跑，请等它结束或点『中止』")
+            return
+        self.save_settings()
+
+        def work() -> None:
+            from zx.report import ReportClient
+            from zx.sync import normalize_formats, sync_user_data
+
+            client = self._client()
+            reporter = ReportClient(
+                self.config_data.token,
+                throttle=self._throttle(),
+                student_id=str(self.config_data.get("student_id") or ""),
+                school_id=str(self.config_data.get("school_id") or ""),
+                clazz_id=str(self.config_data.get("clazz_id") or ""),
+                app_token=str(self.config_data.get("app_token") or ""),
+            )
+            formats = normalize_formats(self.config_data.sync_formats)
+            root = self.config_data.sync_dir
+            self.set_status("同步用户数据…")
+            self.log(
+                f"同步到：{root}（格式：{' / '.join(formats)}；不包含全国试卷）"
+            )
+            stats = sync_user_data(
+                client,
+                reporter,
+                root,
+                formats=formats,
+                log=self.log,
+                should_stop=self._cancel.is_set,
+                threads=int(self.config_data.get("image_threads") or 6),
+            )
+            self._last_sync_root = root
+            if stats.errors:
+                self.log(f"同步完成，但有 {len(stats.errors)} 条失败/警告，详见上方日志")
+            else:
+                self.log("同步完成，所有数据均为最新")
+            self.set_status("同步完成")
+
+        self.run_task(work, "同步用户数据")
+
     def _newest_capture_dir(self) -> Optional[Path]:
         root = Path(__file__).resolve().parent.parent / "probe" / "cap"
         if not root.exists():
@@ -2320,6 +2440,13 @@ class App(tk.Tk):
         self.profile_var.set(str(cfg.get("chrome_profile") or chrome_mod.default_profile_dir()))
         self.ax_token_var.set(str(cfg.get("axToken") or ""))
         self.ax_ui_var.set(str(cfg.get("axId") or ""))
+        if hasattr(self, "sync_dir_var"):
+            self.sync_dir_var.set(str(cfg.sync_dir))
+            sync_formats = cfg.sync_formats
+            self.sync_json_var.set("json" in sync_formats)
+            self.sync_md_var.set("md" in sync_formats)
+            self.sync_docx_var.set("docx" in sync_formats)
+            self.sync_pdf_var.set("pdf" in sync_formats)
 
     def on_reset_defaults(self) -> None:
         """把「导出/限速/浏览器」这些设置恢复默认（保留账号 token 与导出目录）。"""
@@ -2335,7 +2462,7 @@ class App(tk.Tk):
             return
         from .config import DEFAULTS
 
-        keep = ("uid", "token", "tlsysSessionId", "output_dir", "axToken", "axId")
+        keep = ("uid", "token", "tlsysSessionId", "output_dir", "sync_dir", "axToken", "axId")
         for key, value in DEFAULTS.items():
             if key in keep:
                 continue
@@ -2384,6 +2511,18 @@ class App(tk.Tk):
         if hasattr(self, "ax_token_var"):
             self.config_data["axToken"] = self.ax_token_var.get().strip()
             self.config_data["axId"] = self.ax_ui_var.get().strip()
+        if hasattr(self, "sync_dir_var"):
+            self.config_data["sync_dir"] = self.sync_dir_var.get().strip()
+            sync_formats = []
+            if self.sync_json_var.get():
+                sync_formats.append("json")
+            if self.sync_md_var.get():
+                sync_formats.append("md")
+            if self.sync_docx_var.get():
+                sync_formats.append("docx")
+            if self.sync_pdf_var.get():
+                sync_formats.append("pdf")
+            self.config_data["sync_formats"] = sync_formats or ["json", "md"]
         from datetime import datetime
 
         try:

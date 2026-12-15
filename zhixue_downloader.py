@@ -1560,6 +1560,47 @@ def cmd_gui(cfg: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sync(cfg: Config, args: argparse.Namespace) -> int:
+    """单向同步当前用户的学情报告 / 错题本到本地（增量，不包含全国试卷）。"""
+    from zx.report import ReportClient
+    from zx.sync import normalize_formats, sync_user_data
+
+    client = ensure_client(cfg)
+    reporter = ReportClient(
+        cfg.token,
+        throttle=client.throttle,
+        student_id=str(cfg.get("student_id") or ""),
+        school_id=str(cfg.get("school_id") or ""),
+        clazz_id=str(cfg.get("clazz_id") or ""),
+        app_token=str(cfg.get("app_token") or ""),
+    )
+    root = Path(args.root).expanduser() if getattr(args, "root", None) else cfg.sync_dir
+    formats = normalize_formats(
+        getattr(args, "formats", None) or cfg.sync_formats
+    )
+    _log(
+        args,
+        f"开始同步到 {root}（格式：{' / '.join(formats)}，"
+        f"{'全量重导' if getattr(args, 'full', False) else '增量'}）…",
+    )
+    stats = sync_user_data(
+        client,
+        reporter,
+        root,
+        formats=formats,
+        full=bool(getattr(args, "full", False)),
+        log=lambda msg: _log(args, msg),
+        threads=int(
+            getattr(args, "threads", None) or cfg.get("image_threads") or 6
+        ),
+    )
+    if getattr(args, "json", False):
+        print(_json_text(stats.as_dict(), args))
+    if stats.stopped:
+        return 130
+    return 1 if stats.errors else 0
+
+
 # --------------------------------------------------------------------------- #
 # 入口
 # --------------------------------------------------------------------------- #
@@ -1698,6 +1739,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep_exp.add_argument("--rate-max", dest="rate_max", type=float, help="请求最大间隔秒（覆盖配置，仅本次）")
     p_rep_exp.add_argument("--concurrency", type=int, help="同时请求数（覆盖配置，仅本次）")
 
+    p_sync = sub.add_parser(
+        "sync",
+        help="单向同步当前用户的学情报告与错题本到本地（增量，不含全国试卷）",
+    )
+    p_sync.add_argument("--root", help="同步目录（默认取配置 sync_dir）")
+    p_sync.add_argument(
+        "--formats",
+        nargs="+",
+        choices=["json", "md", "docx", "pdf"],
+        help="同步输出格式（默认取配置 sync_formats，初始 json md）",
+    )
+    p_sync.add_argument("--full", action="store_true", help="忽略增量状态，全部重新导出")
+    p_sync.add_argument("--threads", type=int, help="图片并发数（默认 6）")
+    p_sync.add_argument("--json", action="store_true", help="只输出 JSON 统计（日志走 stderr）")
+
     p_lib = sub.add_parser("library", help="下载 App 试卷库（真题/模拟卷 PDF）")
     p_lib.add_argument("--harvest", metavar="CAPDIR", help="从抓包目录提取 axToken / AX-UI 并写入配置")
     p_lib.add_argument("--ax-token", dest="ax_token", help="直接指定 axToken（AT 头）")
@@ -1761,6 +1817,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "export-exam": cmd_export_exam,
         "reports": cmd_reports,
         "export-reports": cmd_export_reports,
+        "sync": cmd_sync,
         "export-papers": cmd_export_papers,
         "export-errors": cmd_export_errors,
         "library": cmd_library,

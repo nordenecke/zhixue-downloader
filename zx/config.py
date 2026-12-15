@@ -30,6 +30,9 @@ DEFAULTS: Dict[str, Any] = {
     "token": "",
     "output_dir": "",
     "formats": ["json", "md"],
+    # 用户数据单向同步（学情报告 / 错题本）：同步目录为空时用 <程序目录>/sync
+    "sync_dir": "",
+    "sync_formats": ["json", "md"],
     "download_images": True,
     "math_display": True,          # 复杂行内公式是否转成行间 $$…$$（默认开）
     "image_threads": 6,
@@ -156,6 +159,12 @@ class Config(dict):
         return fmts or ["json", "md"]
 
     @property
+    def sync_formats(self) -> List[str]:
+        fmts = [str(f).lower() for f in (self.get("sync_formats") or [])]
+        fmts = [f for f in fmts if f in ("json", "md", "docx", "pdf")]
+        return fmts or ["json", "md"]
+
+    @property
     def tree_dirs(self) -> bool:
         raw = self.get("tree_dirs")
         return True if raw is None else bool(raw)
@@ -167,6 +176,19 @@ class Config(dict):
         if raw:
             return Path(raw).expanduser()
         default = app_dir() / "output"
+        try:
+            default.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return default
+
+    @property
+    def sync_dir(self) -> Path:
+        """用户数据同步目录：设置里填了就用它；否则 <程序目录>/sync。"""
+        raw = str(self.get("sync_dir") or "").strip()
+        if raw:
+            return Path(raw).expanduser()
+        default = app_dir() / "sync"
         try:
             default.mkdir(parents=True, exist_ok=True)
         except OSError:

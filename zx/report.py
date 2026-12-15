@@ -21,7 +21,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 import requests
@@ -222,37 +222,46 @@ class ReportClient:
                 return app
         return self.token
 
-    def homework_list(self, years: int = 1) -> List[Dict[str, Any]]:
-        """`migrate/homework/getHomeworkList`：作业报告 tab 的列表。"""
+    def homework_list(
+        self,
+        years: int = 1,
+        year_bounds: Optional[Sequence[Tuple[int, int]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """`migrate/homework/getHomeworkList`：作业报告 tab 的列表。
+
+        默认取最近 ``years`` 个学年；传入 ``year_bounds``（``(start_ms, end_ms)`` 列表）
+        时按给定窗口逐学年拉取（同步功能用它覆盖全部学年）。
+        """
         items: List[Dict[str, Any]] = []
         seen: set = set()
-        start_ms, end_ms = recent_bounds(years)[0]
-        for page in range(1, 40):
-            result = self.get(
-                HW_BASE,
-                "/migrate/homework/getHomeworkList",
-                token=self._app_auth(),
-                studentId=self.student_id,
-                schoolId=self.school_id,
-                curPage=page,
-                pageSize=50,
-                startSchoolYear=start_ms,
-                endSchoolYear=end_ms,
-            )
-            batch = result or []
-            if not isinstance(batch, list):
-                batch = (result or {}).get("list") or []
-            fresh = 0
-            for item in batch:
-                key = str(item.get("homeworkId") or item.get("homeworkName"))
-                if key in seen:
-                    continue
-                seen.add(key)
-                item["_source"] = "homework"
-                items.append(item)
-                fresh += 1
-            if fresh == 0 or len(batch) < 50:
-                break
+        windows = list(year_bounds) if year_bounds is not None else recent_bounds(years)
+        for start_ms, end_ms in windows:
+            for page in range(1, 40):
+                result = self.get(
+                    HW_BASE,
+                    "/migrate/homework/getHomeworkList",
+                    token=self._app_auth(),
+                    studentId=self.student_id,
+                    schoolId=self.school_id,
+                    curPage=page,
+                    pageSize=50,
+                    startSchoolYear=start_ms,
+                    endSchoolYear=end_ms,
+                )
+                batch = result or []
+                if not isinstance(batch, list):
+                    batch = (result or {}).get("list") or []
+                fresh = 0
+                for item in batch:
+                    key = str(item.get("homeworkId") or item.get("homeworkName"))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    item["_source"] = "homework"
+                    items.append(item)
+                    fresh += 1
+                if fresh == 0 or len(batch) < 50:
+                    break
         return items
 
     def gece_token(self) -> str:
@@ -359,12 +368,18 @@ class ReportClient:
         keyword: str = "",
         subject: str = "",
         limit: int = 0,
+        year_bounds: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> List[Dict[str, Any]]:
-        """按学年拉报告列表（``report_type`` 取 exam / homework）。"""
+        """按学年拉报告列表（``report_type`` 取 exam / homework）。
+
+        ``year_bounds`` 用于指定全部学年窗口（每项 ``(start_ms, end_ms)``）；
+        不传则取最近 ``years`` 个学年。
+        """
         items: List[Dict[str, Any]] = []
         seen: set = set()
         page = 1
-        for start, end in recent_bounds(years):
+        windows = list(year_bounds) if year_bounds is not None else recent_bounds(years)
+        for start, end in windows:
             page = 1
             while page <= 30:
                 result = self.call(

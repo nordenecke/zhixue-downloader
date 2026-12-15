@@ -1,0 +1,751 @@
+"""用户数据单向同步（zx.sync）的自动化测试。
+
+全部脱网：用假的 ZhixueClient / ReportClient 提供数据，真实走
+build_report / build_homework_report / export_report / export_homework /
+export_paper 与文件落盘流程（仅导出 json / md，避免依赖 Word/PDF 转换器）。
+"""
+
+from __future__ import annotations
+
+import json
+import unittest
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from zx.api import AcademicYear, AuthError, NoTopicData
+from zx.config import Config
+from zx.schoolyear import CST, bounds
+from zx.sync import (
+    academic_year_of_ms,
+    normalize_formats,
+    sync_user_data,
+)
+
+
+def make_ms(year: int, month: int, day: int, hour: int = 10) -> int:
+    return int(datetime(year, month, day, hour, tzinfo=CST).timestamp() * 1000)
+
+
+def make_topic(number: int = 1) -> dict:
+    return {
+        "topicNumber": number,
+        "score": 0,
+        "standardScore": 2,
+        "contentHtml": f"<p>第 {number} 题题干</p>",
+        "analysisHtml": f"<p>第 {number} 题解析</p>",
+    }
+
+
+class FakeReportClient:
+    """报告接口假实现。list_reports / homework_list 不按学年过滤，
+    测试只关注同步层是否把「全部学年窗口」传进来。"""
+
+    def __init__(self):
+        self.exam_items = []
+        self.homework_items = []
+        self.papers_map = {}
+        self.topics_map = {}
+        self.homework_info_map = {}
+        self.homework_detail_map = {}
+        self.list_calls = []
+        self.homework_list_calls = []
+        self.papers_calls = []
+        self.fail_papers_for = {}
+
+    def list_reports(self, report_type="exam", years=3, keyword="", subject="", limit=0, year_bounds=None):
+        self.list_calls.append(
+            {
+                "report_type": report_type,
+                "years": years,
+                "keyword": keyword,
+                "subject": subject,
+                "limit": limit,
+                "year_bounds": list(year_bounds or []),
+            }
+        )
+        items = []
+        for item in self.exam_items:
+            item_type = item.get("_reportType") or "exam"
+            if report_type in ("all", item_type):
+                items.append(dict(item))
+        return items
+
+    def homework_list(self, years=1, year_bounds=None):
+        self.homework_list_calls.append({"years": years, "year_bounds": list(year_bounds or [])})
+        return [dict(item) for item in self.homework_items]
+
+    # build_report 用到的接口
+    def papers(self, exam_id):
+        self.papers_calls.append(exam_id)
+        if exam_id in self.fail_papers_for:
+            raise self.fail_papers_for[exam_id]
+        return {"paperList": [dict(p) for p in self.papers_map.get(exam_id, [])]}
+
+    def topics(self, exam_id, paper_id):
+        return [dict(t) for t in self.topics_map.get((exam_id, paper_id), [])]
+
+    def answer_info(self, exam_id, paper_id):
+        return {}
+
+    def knowledge(self, exam_id, paper_id):
+        return {}
+
+    def sheets(self, exam_id, paper_id):
+        return []
+
+    # build_homework_report 用到的接口
+    def homework_info(self, homework_id):
+        return dict(self.homework_info_map.get(homework_id, {}))
+
+    def homework_detail(self, homework_id):
+        return dict(self.homework_detail_map.get(homework_id, {}))
+
+
+class FakeZhixueClient:
+    """用户接口假实现。"""
+
+    def __init__(self):
+        self.years = []
+        self.exam_list = []
+        self.papers_map = {}
+        self.errorbooks = {}
+        self.academic_years_calls = 0
+        self.exams_calls = []
+        self.papers_calls = []
+        self.error_book_calls = []
+        self.academic_years_error = None
+        self.exams_error = None
+        self.error_book_failures = {}
+        self.papers_failures = {}
+
+    def academic_years(self):
+        self.academic_years_calls += 1
+        if self.academic_years_error is not None:
+            raise self.academic_years_error
+        return list(self.years)
+
+    def exams(self, years=None):
+        self.exams_calls.append([y.code for y in (years or [])])
+        if self.exams_error is not None:
+            raise self.exams_error
+        return [dict(e) for e in self.exam_list]
+
+    def papers(self, exam_id):
+        self.papers_calls.append(exam_id)
+        if exam_id in self.papers_failures:
+            raise self.papers_failures[exam_id]
+        return [dict(p) for p in self.papers_map.get(exam_id, [])]
+
+    def error_book(self, exam_id, paper_id):
+        self.error_book_calls.append((exam_id, paper_id))
+        if (exam_id, paper_id) in self.error_book_failures:
+            raise self.error_book_failures[(exam_id, paper_id)]
+        value = self.errorbooks.get((exam_id, paper_id), [])
+        if isinstance(value, Exception):
+            raise value
+        return [dict(t) for t in value]
+
+
+def build_fixture():
+    years = [
+        AcademicYear("2026-2027", "2026-2027 学年", *bounds(2026)),
+        AcademicYear("2025-2026", "2025-2026 学年", *bounds(2025)),
+        AcademicYear("2024-2025", "2024-2025 学年", *bounds(2024)),
+    ]
+
+    exam1 = {
+        "examId": "e1a2b3c4d5e6f708",
+        "examName": "高二上期中考试",
+        "examCreateDateTime": make_ms(2025, 11, 1),
+        "examType": "1",
+        "examTypeName": "期中考试",
+        "score": 180,
+        "standardTotalScore": 250,
+        "_reportType": "exam",
+    }
+    exam2 = {
+        "examId": "e2a2b3c4d5e6f708",
+        "examName": "高三联考",
+        "examCreateDateTime": make_ms(2026, 10, 1),
+        "examType": "2",
+        "examTypeName": "月考",
+        "score": 90,
+        "standardTotalScore": 100,
+        "_reportType": "exam",
+    }
+    exam3 = {
+        "examId": "e3a2b3c4d5e6f708",
+        "examName": "高一期末考试",
+        "examCreateDateTime": make_ms(2024, 12, 20),
+        "examType": "1",
+        "examTypeName": "期末考试",
+        "score": 80,
+        "standardTotalScore": 100,
+        "_reportType": "exam",
+    }
+    homework1 = {
+        "homeworkId": "hw00000001",
+        "homeworkName": "数学作业一",
+        "generateTime": "2026-09-13",
+        "subjectCode": "02",
+        "hwQueryType": "",
+        "_source": "homework",
+    }
+
+    report_client = FakeReportClient()
+    # 两个客户端各自持有一份列表项拷贝（真实接口也是两次独立请求）
+    report_client.exam_items = [dict(exam1), dict(exam2), dict(exam3)]
+    report_client.homework_items = [dict(homework1)]
+    report_client.papers_map = {
+        exam1["examId"]: [
+            {
+                "paperId": "p1000000001",
+                "subjectCode": "02",
+                "subjectName": "数学",
+                "paperName": "数学试卷",
+                "userScore": 120,
+                "standardScore": 150,
+                "showKnowledge": False,
+            },
+            {
+                "paperId": "p1000000002",
+                "subjectCode": "05",
+                "subjectName": "物理",
+                "paperName": "物理试卷",
+                "userScore": 60,
+                "standardScore": 100,
+                "showKnowledge": False,
+            },
+        ],
+        exam2["examId"]: [
+            {
+                "paperId": "p2000000001",
+                "subjectCode": "03",
+                "subjectName": "英语",
+                "paperName": "英语试卷",
+                "userScore": 90,
+                "standardScore": 100,
+                "showKnowledge": False,
+            }
+        ],
+        exam3["examId"]: [
+            {
+                "paperId": "p3000000001",
+                "subjectCode": "01",
+                "subjectName": "语文",
+                "paperName": "语文试卷",
+                "userScore": 80,
+                "standardScore": 100,
+                "showKnowledge": False,
+            }
+        ],
+    }
+    for exam_id, papers in report_client.papers_map.items():
+        for paper in papers:
+            report_client.topics_map[(exam_id, paper["paperId"])] = [make_topic(1)]
+    report_client.homework_info_map["hw00000001"] = {
+        "title": "数学作业一",
+        "myMasterRate": 0.8,
+        "submitTime": make_ms(2026, 9, 13),
+    }
+    report_client.homework_detail_map["hw00000001"] = {
+        "subjectName": "数学",
+        "score": 8,
+        "standardScore": 10,
+        "userHomeworkTopicDetailList": [
+            {
+                "topicNo": 1,
+                "myAnswer": "A",
+                "studentScore": 1,
+                "standardScore": 1,
+                "scoreStatus": "2",
+            }
+        ],
+    }
+
+    client = FakeZhixueClient()
+    client.years = years
+    client.exam_list = [dict(exam1), dict(exam2), dict(exam3)]
+    client.papers_map = {
+        exam_id: [dict(p) for p in papers]
+        for exam_id, papers in report_client.papers_map.items()
+    }
+    client.errorbooks = {
+        (exam1["examId"], "p1000000001"): [make_topic(1), make_topic(2)],
+        (exam1["examId"], "p1000000002"): NoTopicData(40217, "没有错题数据", "/x"),
+        (exam2["examId"], "p2000000001"): [make_topic(1)],
+        (exam3["examId"], "p3000000001"): [],
+    }
+    return client, report_client, years
+
+
+class SyncTestCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "同步目录"
+        self.client, self.report_client, self.years = build_fixture()
+        self.logs = []
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def sync(self, formats=("json", "md"), **kwargs):
+        return sync_user_data(
+            self.client,
+            self.report_client,
+            self.root,
+            formats=formats,
+            log=self.logs.append,
+            **kwargs,
+        )
+
+    def files(self):
+        return sorted(
+            p.relative_to(self.root).as_posix() for p in self.root.rglob("*") if p.is_file()
+        )
+
+    def find(self, prefix, filename):
+        for p in self.root.rglob(filename):
+            if p.relative_to(self.root).as_posix().startswith(prefix):
+                return p
+        raise AssertionError(f"找不到 {prefix} 下的 {filename}；现有文件：{self.files()}")
+
+    # ------------------------------------------------------------ 分类与范围
+    def test_organizes_by_subject_then_year_and_syncs_all_years(self):
+        stats = self.sync()
+        self.assertFalse(stats.errors, stats.errors)
+        self.assertFalse(stats.stopped)
+        # 3 场考试 + 1 份作业
+        self.assertEqual(stats.reports_total, 4)
+        self.assertEqual(stats.reports_new, 4)
+        self.assertEqual(stats.reports_failed, 0)
+        # 4 份试卷：数学错题、物理无错题、英语错题、语文错题（空）
+        self.assertEqual(stats.errorbooks_total, 4)
+        self.assertEqual(stats.errorbooks_new, 2)
+        self.assertEqual(stats.errorbooks_empty, 2)
+        self.assertEqual(stats.errorbooks_failed, 0)
+
+        paths = self.files()
+        # 学情报告按「学科 / 学年」分层；多科考试按学科拆分
+        math_2025 = [p for p in paths if p.startswith("学情报告/数学/2025-2026/")]
+        physics_2025 = [p for p in paths if p.startswith("学情报告/物理/2025-2026/")]
+        english_2026 = [p for p in paths if p.startswith("学情报告/英语/2026-2027/")]
+        chinese_2024 = [p for p in paths if p.startswith("学情报告/语文/2024-2025/")]
+        homework_2026 = [p for p in paths if p.startswith("学情报告/数学/2026-2027/作业报告/")]
+        self.assertTrue(math_2025, paths)
+        self.assertTrue(physics_2025, paths)
+        self.assertTrue(english_2026, paths)
+        self.assertTrue(chinese_2024, paths)
+        self.assertTrue(homework_2026, paths)
+        self.assertIn("report.json", " ".join(math_2025))
+        self.assertIn("report.md", " ".join(physics_2025))
+        # 学情报告里不该出现全国试卷/试卷库目录
+        self.assertFalse(any("全国试卷" in p or "试卷库" in p for p in paths))
+
+        # 多科考试拆分后每科只保留自己的试卷
+        math_json = next(
+            self.root / p for p in math_2025 if p.endswith("report.json")
+        )
+        physics_json = next(
+            self.root / p for p in physics_2025 if p.endswith("report.json")
+        )
+        math_data = json.loads(math_json.read_text(encoding="utf-8"))
+        physics_data = json.loads(physics_json.read_text(encoding="utf-8"))
+        self.assertEqual(len(math_data["papers"]), 1)
+        self.assertEqual(math_data["papers"][0]["subjectName"], "数学")
+        self.assertEqual(math_data["syncSubject"], "数学")
+        self.assertEqual(math_data["syncYear"], "2025-2026")
+        self.assertEqual(math_data["score"], 120)
+        self.assertEqual(math_data["standardTotalScore"], 150)
+        self.assertEqual(len(physics_data["papers"]), 1)
+        self.assertEqual(physics_data["papers"][0]["subjectName"], "物理")
+        self.assertEqual(physics_data["score"], 60)
+        self.assertEqual(physics_data["standardTotalScore"], 100)
+
+        # 作业报告归到 数学 / 2026-2027 / 作业报告
+        self.assertTrue(any(p.endswith("report.md") for p in homework_2026))
+
+        # 错题本按 学科 / 学年；无错题的试卷不生成目录
+        error_math = [p for p in paths if p.startswith("错题本/数学/2025-2026/")]
+        error_english = [p for p in paths if p.startswith("错题本/英语/2026-2027/")]
+        self.assertTrue(error_math, paths)
+        self.assertTrue(error_english, paths)
+        self.assertTrue(any(p.endswith("paper.json") for p in error_math))
+        self.assertTrue(any(p.endswith("paper.md") for p in error_english))
+        self.assertFalse(any(p.startswith("错题本/物理/") for p in paths))
+        self.assertFalse(any(p.startswith("错题本/语文/") for p in paths))
+
+        # 顶层只有两大块 + 状态文件
+        top = {p.split("/")[0] for p in paths}
+        self.assertEqual(top, {"学情报告", "错题本", ".sync_state.json"})
+
+    def test_queries_all_years_without_filters(self):
+        self.sync()
+        list_call = self.report_client.list_calls[-1]
+        self.assertEqual(list_call["report_type"], "exam")
+        self.assertEqual(list_call["keyword"], "")
+        self.assertEqual(list_call["subject"], "")
+        self.assertEqual(len(list_call["year_bounds"]), 3)
+        expect_windows = [(y.begin_ms, y.end_ms) for y in self.years]
+        self.assertEqual(sorted(list_call["year_bounds"]), sorted(expect_windows))
+        self.assertEqual(
+            sorted(self.report_client.homework_list_calls[-1]["year_bounds"]),
+            sorted(expect_windows),
+        )
+        self.assertEqual(self.client.exams_calls[-1], [y.code for y in self.years])
+
+    # ------------------------------------------------------------ 增量
+    def test_second_run_is_noop(self):
+        first = self.sync()
+        self.assertEqual(first.reports_new, 4)
+        # 记录首次之后各接口调用次数
+        report_paper_calls = len(self.report_client.papers_calls)
+        error_calls = len(self.client.error_book_calls)
+        client_paper_calls = len(self.client.papers_calls)
+        state_text = (self.root / ".sync_state.json").read_text(encoding="utf-8")
+        snapshot = {p: (self.root / p).stat().st_mtime_ns for p in self.files()}
+
+        second = self.sync()
+        self.assertEqual(second.reports_total, 4)
+        self.assertEqual(second.reports_new, 0)
+        self.assertEqual(second.reports_updated, 0)
+        self.assertEqual(second.reports_unchanged, 4)
+        self.assertEqual(second.errorbooks_total, 4)
+        self.assertEqual(second.errorbooks_new, 0)
+        self.assertEqual(second.errorbooks_updated, 0)
+        self.assertEqual(second.errorbooks_unchanged, 4)
+        self.assertEqual(second.errorbooks_empty, 0)
+        self.assertEqual(second.reports_failed + second.errorbooks_failed, 0)
+        # 没有重新抓取报告详情 / 错题本
+        self.assertEqual(len(self.report_client.papers_calls), report_paper_calls)
+        self.assertEqual(len(self.client.error_book_calls), error_calls)
+        # 试卷列表仍然需要拉取用于枚举错题本（但不会重导）
+        self.assertGreaterEqual(len(self.client.papers_calls), client_paper_calls)
+        # 状态文件没有变化时不会重写，已有文件也不会被重写
+        self.assertEqual(
+            (self.root / ".sync_state.json").read_text(encoding="utf-8"), state_text
+        )
+        for rel, mtime in snapshot.items():
+            if rel == ".sync_state.json":
+                continue
+            self.assertEqual((self.root / rel).stat().st_mtime_ns, mtime, rel)
+
+    def test_changed_report_only_refetches_changed_item(self):
+        self.sync()
+        report_papers_before = list(self.report_client.papers_calls)
+        # 修改第二场考试列表项（分数变化）→ 只应重跑这一条
+        self.report_client.exam_items[1]["score"] = 95
+        self.report_client.papers_map["e2a2b3c4d5e6f708"][0]["userScore"] = 96
+
+        stats = self.sync()
+        self.assertEqual(stats.reports_total, 4)
+        self.assertEqual(stats.reports_updated, 1)
+        self.assertEqual(stats.reports_unchanged, 3)
+        self.assertEqual(stats.reports_new, 0)
+        self.assertEqual(stats.reports_failed, 0)
+        new_paper_calls = self.report_client.papers_calls[len(report_papers_before):]
+        self.assertEqual(new_paper_calls, ["e2a2b3c4d5e6f708"])
+        # 错题本列表项没变，全部跳过
+        self.assertEqual(stats.errorbooks_unchanged, 4)
+        self.assertEqual(stats.errorbooks_updated, 0)
+        self.assertEqual(stats.errorbooks_new, 0)
+
+        # 学情报告 json 已更新；其他报告文件未改动
+        updated = self.find("学情报告/英语/2026-2027/", "report.json")
+        self.assertEqual(json.loads(updated.read_text(encoding="utf-8"))["score"], 96)
+
+    def test_changed_errorbook_paper_only_refetches_that_paper(self):
+        self.sync()
+        error_calls_before = list(self.client.error_book_calls)
+        # 修改数学试卷的元数据 → 只重跑这份试卷的错题本
+        self.client.papers_map["e1a2b3c4d5e6f708"][0]["paperName"] = "数学试卷（修订）"
+        stats = self.sync()
+        self.assertEqual(stats.errorbooks_total, 4)
+        self.assertEqual(stats.errorbooks_updated, 1)
+        self.assertEqual(stats.errorbooks_unchanged, 3)
+        self.assertEqual(stats.errorbooks_failed, 0)
+        new_calls = self.client.error_book_calls[len(error_calls_before):]
+        self.assertEqual(new_calls, [("e1a2b3c4d5e6f708", "p1000000001")])
+        # 报告未变化，不重抓详情
+        self.assertEqual(stats.reports_new + stats.reports_updated, 0)
+        self.assertEqual(stats.reports_unchanged, 4)
+
+    def test_format_change_reexports_and_prunes_old_formats(self):
+        self.sync(formats=("json", "md"))
+        stats = self.sync(formats=("json",))
+        # 格式变化触发全部重导
+        self.assertEqual(stats.reports_updated, 4)
+        self.assertEqual(stats.errorbooks_updated, 2)
+        self.assertEqual(stats.errorbooks_empty, 2)
+        paths = self.files()
+        self.assertTrue(any(p.endswith("report.json") for p in paths))
+        self.assertTrue(any(p.endswith("paper.json") for p in paths))
+        self.assertFalse(any(p.endswith("report.md") for p in paths))
+        self.assertFalse(any(p.endswith("paper.md") for p in paths))
+
+    def test_missing_local_file_triggers_resync(self):
+        self.sync()
+        target = self.find("学情报告/数学/2025-2026/", "report.json")
+        target.unlink()
+        error_json = self.find("错题本/数学/2025-2026/", "paper.json")
+        error_json.unlink()
+
+        stats = self.sync()
+        self.assertEqual(stats.reports_updated, 1)
+        self.assertEqual(stats.reports_unchanged, 3)
+        self.assertEqual(stats.errorbooks_updated, 1)
+        self.assertEqual(stats.errorbooks_unchanged, 3)
+        self.assertTrue(target.is_file())
+        self.assertTrue(error_json.is_file())
+
+    # ------------------------------------------------------------ 错题本空数据 / 更新
+    def test_errorbook_becoming_empty_removes_old_output(self):
+        self.sync()
+        old_folder = next((self.root / "错题本/英语/2026-2027").iterdir())
+        self.assertTrue(old_folder.is_dir())
+        # 让英语试卷的错题变空，同时改一下列表元数据让指纹变化
+        self.client.errorbooks[("e2a2b3c4d5e6f708", "p2000000001")] = []
+        self.client.exam_list[1]["examName"] = "高三联考（修订）"
+
+        stats = self.sync()
+        self.assertEqual(stats.errorbooks_empty, 1)  # 英语本次变为空；语文保持空状态未变化
+        self.assertEqual(stats.errorbooks_updated, 0)
+        self.assertEqual(stats.errorbooks_unchanged, 3)
+        self.assertFalse(old_folder.exists())
+        self.assertFalse(any((self.root / "错题本/英语/2026-2027").iterdir()))
+        state = json.loads((self.root / ".sync_state.json").read_text(encoding="utf-8"))
+        entry = state["items"]["errorbook:e2a2b3c4d5e6f708:p2000000001"]
+        self.assertEqual(entry["status"], "empty")
+        self.assertEqual(entry["folder"], "")
+
+    # ------------------------------------------------------------ 容错 / 恢复
+    def test_corrupted_state_is_rebuilt(self):
+        self.sync()
+        state_file = self.root / ".sync_state.json"
+        state_file.write_text("{not valid json", encoding="utf-8")
+        stats = self.sync()
+        self.assertEqual(stats.reports_new, 4)
+        self.assertEqual(stats.errorbooks_new, 2)
+        self.assertFalse(stats.errors)
+        rebuilt = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertEqual(rebuilt["version"], 1)
+        self.assertIn("report:exam:e1a2b3c4d5e6f708", rebuilt["items"])
+        self.assertTrue(any("损坏" in line for line in self.logs))
+
+    def test_failed_item_keeps_old_state_and_output(self):
+        self.sync()
+        old_report = self.find("学情报告/英语/2026-2027/", "report.json")
+        old_text = old_report.read_text(encoding="utf-8")
+        old_error = self.find("错题本/数学/2025-2026/", "paper.json")
+        old_error_text = old_error.read_text(encoding="utf-8")
+        state0 = json.loads((self.root / ".sync_state.json").read_text(encoding="utf-8"))
+        old_error_fp = state0["items"][
+            "errorbook:e1a2b3c4d5e6f708:p1000000001"
+        ]["fingerprint"]
+
+        # 触发变化，但让抓取失败
+        self.report_client.exam_items[1]["score"] = 95
+        self.report_client.papers_map["e2a2b3c4d5e6f708"][0]["userScore"] = 96
+        self.report_client.fail_papers_for["e2a2b3c4d5e6f708"] = RuntimeError("模拟网络错误")
+        self.client.papers_map["e1a2b3c4d5e6f708"][0]["paperName"] = "数学试卷（修订）"
+        self.client.error_book_failures[("e1a2b3c4d5e6f708", "p1000000001")] = RuntimeError(
+            "模拟接口错误"
+        )
+
+        stats = self.sync()
+        self.assertEqual(stats.reports_failed, 1)
+        self.assertEqual(stats.errorbooks_failed, 1)
+        self.assertTrue(stats.errors)
+        # 旧文件与旧状态都保留，下次还能重试
+        self.assertEqual(old_report.read_text(encoding="utf-8"), old_text)
+        self.assertEqual(old_error.read_text(encoding="utf-8"), old_error_text)
+        state = json.loads((self.root / ".sync_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            state["items"]["errorbook:e1a2b3c4d5e6f708:p1000000001"]["fingerprint"],
+            old_error_fp,
+        )
+        old_fp = state["items"]["report:exam:e2a2b3c4d5e6f708"]["fingerprint"]
+
+        # 恢复接口后再同步：只重试失败的两项
+        del self.report_client.fail_papers_for["e2a2b3c4d5e6f708"]
+        del self.client.error_book_failures[("e1a2b3c4d5e6f708", "p1000000001")]
+        stats2 = self.sync()
+        self.assertEqual(stats2.reports_failed, 0)
+        self.assertEqual(stats2.errorbooks_failed, 0)
+        self.assertEqual(stats2.reports_updated, 1)
+        self.assertEqual(stats2.errorbooks_updated, 1)
+        new_fp = json.loads((self.root / ".sync_state.json").read_text(encoding="utf-8"))[
+            "items"
+        ]["report:exam:e2a2b3c4d5e6f708"]["fingerprint"]
+        self.assertNotEqual(new_fp, old_fp)
+        self.assertEqual(
+            json.loads(old_report.read_text(encoding="utf-8"))["score"], 96
+        )
+
+    def test_auth_error_aborts_and_persists_progress(self):
+        # 第一次正常同步一部分
+        self.client.errorbooks[("e1a2b3c4d5e6f708", "p1000000001")] = [make_topic(1)]
+        self.client.errorbooks[("e2a2b3c4d5e6f708", "p2000000001")] = [make_topic(1)]
+        self.client.exam_list = [self.client.exam_list[0]]
+        self.client.exams_error = AuthError(401, "登录失效")
+        # 报告先同步成功，然后错题本考试列表抛 AuthError
+        with self.assertRaises(AuthError):
+            self.sync()
+        state = json.loads((self.root / ".sync_state.json").read_text(encoding="utf-8"))
+        self.assertIn("report:exam:e1a2b3c4d5e6f708", state["items"])
+        self.assertTrue(any(p.startswith("学情报告/") for p in self.files()))
+
+    def test_stop_callback_halts_and_saves_state(self):
+        calls = {"n": 0}
+
+        def should_stop():
+            calls["n"] += 1
+            # 让第一份报告写完，第二份开始前停
+            return calls["n"] > 3
+
+        stats = self.sync(should_stop=should_stop)
+        self.assertTrue(stats.stopped)
+        state = json.loads((self.root / ".sync_state.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(state["items"]), 1)
+        self.assertLess(stats.reports_total, 4)
+
+    def test_unsafe_state_paths_are_not_touched(self):
+        self.sync()
+        outside = self.root.parent / "不要删我.txt"
+        outside.write_text("keep", encoding="utf-8")
+        state_file = self.root / ".sync_state.json"
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        state["items"]["report:exam:e1a2b3c4d5e6f708"]["outputs"] = [
+            {"folder": "../不要删我.txt", "formats": ["json", "md"]}
+        ]
+        state_file.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+        stats = self.sync()
+        self.assertFalse(stats.errors, stats.errors)
+        self.assertTrue(outside.exists())
+        self.assertEqual(outside.read_text(encoding="utf-8"), "keep")
+
+    def test_sync_reports_permission_fallback(self):
+        # 根目录不可写时 resolve_root 会回退并写日志
+        alt = Path(self._tmp.name) / "回退目录"
+        alt.mkdir()
+        client, report_client, _years = build_fixture()
+        with patch("zx.sync.resolve_root", return_value=(alt, "模拟回退")):
+            stats = sync_user_data(
+                client,
+                report_client,
+                self.root,
+                formats=("json",),
+                log=self.logs.append,
+            )
+        self.assertEqual(Path(stats.root), alt)
+        self.assertTrue((alt / "学情报告").is_dir())
+
+
+class SyncConfigAndHelpersTestCase(unittest.TestCase):
+    def test_normalize_formats(self):
+        self.assertEqual(normalize_formats(None), ("json", "md"))
+        self.assertEqual(normalize_formats([]), ("json", "md"))
+        self.assertEqual(normalize_formats("md"), ("md",))
+        self.assertEqual(
+            normalize_formats(["PDF", "json", "json", "xls"]), ("pdf", "json")
+        )
+
+    def test_academic_year_boundary(self):
+        # 8 月 1 日切学年（北京时间）
+        self.assertEqual(academic_year_of_ms(make_ms(2026, 7, 31, 23)), "2025-2026")
+        self.assertEqual(academic_year_of_ms(make_ms(2026, 8, 1, 0)), "2026-2027")
+        self.assertEqual(academic_year_of_ms(0), "")
+        self.assertEqual(academic_year_of_ms(None), "")
+
+    def test_config_defaults(self):
+        cfg = Config()
+        self.assertEqual(cfg.sync_formats, ["json", "md"])
+        self.assertTrue(str(cfg.sync_dir).endswith("sync"))
+        cfg["sync_formats"] = ["pdf", "bogus"]
+        self.assertEqual(cfg.sync_formats, ["pdf"])
+
+    def test_config_roundtrip_sync_fields(self):
+        with TemporaryDirectory() as td:
+            path = Path(td) / "zhixue_config.json"
+            cfg = Config(path=path)
+            cfg["sync_dir"] = str(Path(td) / "my_sync")
+            cfg["sync_formats"] = ["md", "pdf"]
+            cfg.save()
+            loaded = Config.load(path)
+            self.assertEqual(loaded.sync_formats, ["md", "pdf"])
+            self.assertEqual(str(loaded.sync_dir), cfg["sync_dir"])
+
+    def test_cmd_sync_passes_config_and_args(self):
+        import zhixue_downloader as zd
+
+        class FakeStats:
+            stopped = False
+            errors = []
+
+            def as_dict(self):
+                return {"ok": True}
+
+        with TemporaryDirectory() as td:
+            cfg = Config({"token": "x", "sync_formats": ["json", "md"]})
+            fake_client = SimpleNamespace(throttle=object())
+            args = SimpleNamespace(
+                root=str(Path(td) / "out"),
+                formats=None,
+                full=True,
+                json=True,
+                json_raw=True,
+                threads=3,
+            )
+            with patch.object(zd, "ensure_client", return_value=fake_client), patch(
+                "zx.report.ReportClient", return_value=object()
+            ), patch("zx.sync.sync_user_data", return_value=FakeStats()) as mocked:
+                rc = zd.cmd_sync(cfg, args)
+            self.assertEqual(rc, 0)
+            call = mocked.call_args
+            self.assertIs(call.args[0], fake_client)
+            self.assertEqual(str(call.args[2]), args.root)
+            self.assertEqual(call.kwargs["formats"], ("json", "md"))
+            self.assertTrue(call.kwargs["full"])
+            self.assertEqual(call.kwargs["threads"], 3)
+
+        # 有错误时返回非零
+        bad_stats = FakeStats()
+        bad_stats.errors = ["boom"]
+        with TemporaryDirectory() as td:
+            cfg = Config({"token": "x"})
+            fake_client = SimpleNamespace(throttle=object())
+            args = SimpleNamespace(
+                root=str(Path(td) / "out"),
+                formats=["md"],
+                full=False,
+                json=False,
+                json_raw=False,
+                threads=None,
+            )
+            with patch.object(zd, "ensure_client", return_value=fake_client), patch(
+                "zx.report.ReportClient", return_value=object()
+            ), patch("zx.sync.sync_user_data", return_value=bad_stats):
+                self.assertEqual(zd.cmd_sync(cfg, args), 1)
+
+    def test_cli_parser_sync(self):
+        import zhixue_downloader as zd
+
+        args = zd.build_parser().parse_args(
+            ["sync", "--root", "D:/tmp/out", "--formats", "json", "md", "--full"]
+        )
+        self.assertEqual(args.command, "sync")
+        self.assertEqual(args.root, "D:/tmp/out")
+        self.assertEqual(args.formats, ["json", "md"])
+        self.assertTrue(args.full)
+        args2 = zd.build_parser().parse_args(["sync"])
+        self.assertEqual(args2.command, "sync")
+        self.assertIsNone(args2.root)
+        self.assertFalse(args2.full)
+
+
+if __name__ == "__main__":
+    unittest.main()
