@@ -420,6 +420,8 @@ class _Syncer:
         log: Callable[[str], None] = lambda *_: None,
         should_stop: Optional[Callable[[], bool]] = None,
         threads: int = 6,
+        progress: Optional[Callable[[int, int], None]] = None,
+        status: Optional[Callable[[str], None]] = None,
     ):
         self.client = client
         self.report_client = report_client
@@ -429,6 +431,8 @@ class _Syncer:
         self.log = log
         self.should_stop = should_stop or (lambda: False)
         self.threads = max(1, int(threads or 6))
+        self._progress_cb = progress or (lambda *_: None)
+        self._status_cb = status or (lambda *_: None)
         self.stats = SyncStats(
             root=str(self.root), formats=self.formats, startedAt=now_iso()
         )
@@ -453,6 +457,19 @@ class _Syncer:
             tree=False,
             duplicate="overwrite",
         )
+
+    # ------------------------------------------------------------ 界面进度
+    def _progress(self, done: int, total: int) -> None:
+        try:
+            self._progress_cb(int(done), int(total))
+        except Exception:  # noqa: BLE001 - 界面回调异常不能打断同步
+            pass
+
+    def _status(self, text: str) -> None:
+        try:
+            self._status_cb(str(text))
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------ 路径工具
     def _rel(self, folder: Path) -> str:
@@ -760,14 +777,26 @@ class _Syncer:
         self.state = _SyncState(self.root, log=self.log)
         self.state.load()
 
+        self._status("获取学年列表…")
         years = _resolve_years(self.client, self.log)
         windows = [(year.begin_ms, year.end_ms) for year in years]
+        if years:
+            self.log(
+                f"学年范围：{years[-1].code} ～ {years[0].code}（共 {len(years)} 个学年）"
+            )
+        report_total = 0
+        report_done = 0
 
         try:
             exam_items: List[Dict[str, Any]] = []
+            self._status("拉取考试报告列表…")
+            self.log(f"拉取考试报告列表（{len(windows)} 个学年）…")
             try:
                 exam_items = (
-                    self.report_client.list_reports("exam", year_bounds=windows) or []
+                    self.report_client.list_reports(
+                        "exam", year_bounds=windows, progress=self._status
+                    )
+                    or []
                 )
             except (AuthError, RiskStop):
                 raise
@@ -775,10 +804,16 @@ class _Syncer:
                 message = f"考试报告列表获取失败：{exc}"
                 self.stats.errors.append(message)
                 self.log(f"⚠ {message}")
+            self.log(f"考试报告：{len(exam_items)} 份")
+            self._status("拉取作业报告列表…")
+            self.log(f"拉取作业报告列表（{len(windows)} 个学年）…")
             homework_items: List[Dict[str, Any]] = []
             try:
                 homework_items = (
-                    self.report_client.homework_list(year_bounds=windows) or []
+                    self.report_client.homework_list(
+                        year_bounds=windows, progress=self._status
+                    )
+                    or []
                 )
             except (AuthError, RiskStop):
                 raise
@@ -786,30 +821,42 @@ class _Syncer:
                 message = f"作业报告列表获取失败：{exc}"
                 self.stats.errors.append(message)
                 self.log(f"⚠ {message}")
+            self.log(f"作业报告：{len(homework_items)} 份")
 
+            report_total = len(exam_items) + len(homework_items)
+            self._progress(0, report_total)
             for source, items in (("exam", exam_items), ("homework", homework_items)):
                 for item in items:
                     if self._stop_requested():
                         self.stats.stopped = True
                         break
+                    label = (
+                        (item.get("examName") or item.get("homeworkName") or "")
+                        if isinstance(item, dict)
+                        else ""
+                    )
+                    self._status(
+                        f"同步学情报告 {report_done + 1}/{report_total}："
+                        f"{label or '未命名'}"
+                    )
                     try:
                         self._sync_report_item(item, source)
                     except (AuthError, RiskStop):
                         raise
                     except Exception as exc:  # noqa: BLE001
                         self.stats.reports_failed += 1
-                        label = (
-                            (item.get("examName") or item.get("homeworkName") or "")
-                            if isinstance(item, dict)
-                            else ""
-                        )
                         message = f"学情报告同步失败：{label or exc}"
                         self.stats.errors.append(message)
                         self.log(f"✗ {message}（{exc}）")
+                    finally:
+                        report_done += 1
+                        self._progress(report_done, report_total)
                 if self.stats.stopped:
                     break
 
             if not self.stats.stopped:
+                self._status("拉取考试列表（错题本）…")
+                self.log("拉取考试列表（错题本）…")
                 exams: List[Dict[str, Any]] = []
                 try:
                     exams = self.client.exams(years=years) or []
@@ -819,13 +866,19 @@ class _Syncer:
                     message = f"考试列表获取失败（错题本）：{exc}"
                     self.stats.errors.append(message)
                     self.log(f"⚠ {message}")
-                for exam in exams:
+                tasks: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+                exam_total = len(exams)
+                for exam_index, exam in enumerate(exams, start=1):
                     if self._stop_requested():
                         self.stats.stopped = True
                         break
                     exam_id = str(exam.get("examId") or "").strip()
                     if not exam_id:
                         continue
+                    exam_name = str(exam.get("examName") or exam_id)
+                    self._status(
+                        f"读取错题本试卷列表 {exam_index}/{exam_total}：{exam_name}"
+                    )
                     try:
                         papers = self.client.papers(exam_id) or []
                     except (AuthError, RiskStop):
@@ -837,23 +890,38 @@ class _Syncer:
                         self.log(f"✗ {message}（{exc}）")
                         continue
                     for paper in papers:
-                        if self._stop_requested():
-                            self.stats.stopped = True
-                            break
-                        try:
-                            self._sync_errorbook_paper(exam, paper)
-                        except (AuthError, RiskStop):
-                            raise
-                        except Exception as exc:  # noqa: BLE001
-                            self.stats.errorbooks_failed += 1
-                            label = str(paper.get("paperName") or paper.get("paperId") or "")
-                            message = (
-                                f"错题本同步失败：{exam.get('examName') or exam_id} / {label}"
-                            )
-                            self.stats.errors.append(message)
-                            self.log(f"✗ {message}（{exc}）")
-                    if self.stats.stopped:
+                        if isinstance(paper, dict):
+                            tasks.append((exam, paper))
+                error_total = len(tasks)
+                total_all = report_total + error_total
+                self._progress(report_done, total_all)
+                self.log(f"错题本：{exam_total} 场考试，{error_total} 份试卷")
+                error_done = 0
+                for task_index, (exam, paper) in enumerate(tasks, start=1):
+                    if self._stop_requested():
+                        self.stats.stopped = True
                         break
+                    exam_id = str(exam.get("examId") or "").strip()
+                    exam_name = str(exam.get("examName") or exam_id)
+                    paper_name = str(paper.get("paperName") or paper.get("paperId") or "")
+                    self._status(
+                        f"同步错题本 {task_index}/{error_total}：{exam_name} / {paper_name}"
+                    )
+                    try:
+                        self._sync_errorbook_paper(exam, paper)
+                    except (AuthError, RiskStop):
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        self.stats.errorbooks_failed += 1
+                        label = str(paper.get("paperName") or paper.get("paperId") or "")
+                        message = (
+                            f"错题本同步失败：{exam.get('examName') or exam_id} / {label}"
+                        )
+                        self.stats.errors.append(message)
+                        self.log(f"✗ {message}（{exc}）")
+                    finally:
+                        error_done += 1
+                        self._progress(report_done + error_done, total_all)
         finally:
             self._save_state()
         self.stats.finishedAt = now_iso()
@@ -871,6 +939,8 @@ def sync_user_data(
     log: Callable[[str], None] = lambda *_: None,
     should_stop: Optional[Callable[[], bool]] = None,
     threads: int = 6,
+    progress: Optional[Callable[[int, int], None]] = None,
+    status: Optional[Callable[[str], None]] = None,
 ) -> SyncStats:
     """同步当前用户的学情报告与错题本到 ``root``。
 
@@ -888,5 +958,7 @@ def sync_user_data(
         log=log,
         should_stop=should_stop,
         threads=threads,
+        progress=progress,
+        status=status,
     )
     return runner.run()

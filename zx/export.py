@@ -289,6 +289,10 @@ class ImageDownloader:
                 todo.append(url)
         if not todo:
             return results
+        total = len(todo)
+        step = max(5, total // 10)
+        self.log(f"  图片下载：待下载 {total} 张…")
+        finished = 0
         with ThreadPoolExecutor(max_workers=self.threads) as pool:
             futures = {
                 pool.submit(self._fetch, url, target_dir, index): url
@@ -297,6 +301,7 @@ class ImageDownloader:
             for future in as_completed(futures):
                 if self.throttle.is_stopped:
                     break
+                finished += 1
                 url = futures[future]
                 try:
                     path = future.result()
@@ -307,6 +312,10 @@ class ImageDownloader:
                 if path:
                     results[url] = path
                     self.count += 1
+                if finished == total or finished % step == 0:
+                    self.log(f"  图片下载：{finished}/{total}")
+        if finished < total:
+            self.log(f"  图片下载已停止：{finished}/{total}")
         return results
 
 

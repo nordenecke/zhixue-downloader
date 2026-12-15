@@ -119,6 +119,7 @@ def build_homework_report(
     }
 
     if with_detail:
+        say("  读取作业详情…")
         try:
             report["info"] = client.homework_info(str(item.get("homeworkId")))
         except ReportError as exc:

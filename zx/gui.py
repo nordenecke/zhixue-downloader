@@ -1535,32 +1535,45 @@ class App(tk.Tk):
     # ------------------------------------------------------------- 消息循环
     def _drain_queue(self) -> None:
         try:
-            while True:
-                kind, payload = self._queue.get_nowait()
-                if kind == "log":
-                    self._append_log(str(payload))
-                elif kind == "status":
-                    self.status_label.configure(text=str(payload))
-                elif kind == "progress":
-                    done, total = payload
-                    self.progress.configure(maximum=max(total, 1), value=done)
-                elif kind == "login":
-                    token, uid, session_id = (list(payload) + ["", ""])[:3]
-                    self._apply_token(token, uid, session_id)
-                elif kind == "after":
-                    payload()
-                elif kind == "error":
-                    self._append_log(f"✗ {payload}")
-                    if hasattr(self, "sync_info_var") and self.sync_info_var.get() == "同步中…":
-                        self.sync_info_var.set("同步失败，详见底部日志")
-                    messagebox.showerror(APP_TITLE, str(payload))
-                elif kind == "sync_info":
-                    if hasattr(self, "sync_info_var"):
-                        self.sync_info_var.set(str(payload))
-        except queue.Empty:
-            pass
-        if not self._stop:
-            self.after(120, self._drain_queue)
+            for _ in range(200):
+                try:
+                    kind, payload = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    if kind == "log":
+                        self._append_log(str(payload))
+                    elif kind == "status":
+                        self.status_label.configure(text=str(payload))
+                    elif kind == "progress":
+                        done, total = payload
+                        self.progress.configure(maximum=max(total, 1), value=done)
+                    elif kind == "login":
+                        token, uid, session_id = (list(payload) + ["", ""])[:3]
+                        self._apply_token(token, uid, session_id)
+                    elif kind == "after":
+                        payload()
+                    elif kind == "error":
+                        self._append_log(f"✗ {payload}")
+                        if (
+                            hasattr(self, "sync_info_var")
+                            and self.sync_info_var.get() == "同步中…"
+                        ):
+                            self.sync_info_var.set("同步失败，详见底部日志")
+                        messagebox.showerror(APP_TITLE, str(payload))
+                    elif kind == "sync_info":
+                        if hasattr(self, "sync_info_var"):
+                            self.sync_info_var.set(str(payload))
+                except Exception as exc:  # noqa: BLE001 - 单条界面消息失败不能卡死日志刷新
+                    try:
+                        self._append_log(
+                            f"⚠ 界面消息处理异常：{exc.__class__.__name__}: {exc}"
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+        finally:
+            if not self._stop:
+                self.after(120, self._drain_queue)
 
     def _append_log(self, text: str) -> None:
         stamp = datetime.now().strftime("%H:%M:%S")
@@ -2443,6 +2456,7 @@ class App(tk.Tk):
             return
         self.save_settings()
         self.sync_info_var.set("同步中…（过程见底部日志）")
+        self.set_progress(0, 1)
 
         def work() -> None:
             from zx.report import ReportClient
@@ -2471,6 +2485,8 @@ class App(tk.Tk):
                 log=self.log,
                 should_stop=self._cancel.is_set,
                 threads=int(self.config_data.get("image_threads") or 6),
+                progress=self.set_progress,
+                status=self.set_status,
             )
             self._last_sync_root = root
             if stats.errors:

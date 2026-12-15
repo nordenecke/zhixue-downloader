@@ -226,6 +226,7 @@ class ReportClient:
         self,
         years: int = 1,
         year_bounds: Optional[Sequence[Tuple[int, int]]] = None,
+        progress: Optional[Callable[[str], None]] = None,
     ) -> List[Dict[str, Any]]:
         """`migrate/homework/getHomeworkList`：作业报告 tab 的列表。
 
@@ -235,8 +236,12 @@ class ReportClient:
         items: List[Dict[str, Any]] = []
         seen: set = set()
         windows = list(year_bounds) if year_bounds is not None else recent_bounds(years)
-        for start_ms, end_ms in windows:
+        say = progress or (lambda *_: None)
+        for wi, (start_ms, end_ms) in enumerate(windows, start=1):
             for page in range(1, 40):
+                say(
+                    f"作业报告列表：第 {wi}/{len(windows)} 个学年，第 {page} 页…"
+                )
                 result = self.get(
                     HW_BASE,
                     "/migrate/homework/getHomeworkList",
@@ -369,6 +374,7 @@ class ReportClient:
         subject: str = "",
         limit: int = 0,
         year_bounds: Optional[Sequence[Tuple[int, int]]] = None,
+        progress: Optional[Callable[[str], None]] = None,
     ) -> List[Dict[str, Any]]:
         """按学年拉报告列表（``report_type`` 取 exam / homework）。
 
@@ -379,9 +385,13 @@ class ReportClient:
         seen: set = set()
         page = 1
         windows = list(year_bounds) if year_bounds is not None else recent_bounds(years)
-        for start, end in windows:
+        say = progress or (lambda *_: None)
+        for wi, (start, end) in enumerate(windows, start=1):
             page = 1
             while page <= 30:
+                say(
+                    f"考试报告列表：第 {wi}/{len(windows)} 个学年，第 {page} 页…"
+                )
                 result = self.call(
                     "/getPageAllExamList",
                     pageIndex=page,
@@ -518,8 +528,12 @@ def build_report(
             }
         ]
     papers: List[Dict[str, Any]] = []
-    for paper in paper_list:
+    for paper_index, paper in enumerate(paper_list, start=1):
         paper_id = str(paper.get("paperId") or "")
+        log(
+            f"  读取试卷 {paper_index}/{len(paper_list)}："
+            f"{paper.get('paperName') or paper_id or '试卷'}"
+        )
         item: Dict[str, Any] = {
             "paperId": paper_id,
             "subjectCode": paper.get("subjectCode") or "",

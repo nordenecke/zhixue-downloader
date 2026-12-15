@@ -55,7 +55,16 @@ class FakeReportClient:
         self.papers_calls = []
         self.fail_papers_for = {}
 
-    def list_reports(self, report_type="exam", years=3, keyword="", subject="", limit=0, year_bounds=None):
+    def list_reports(
+        self,
+        report_type="exam",
+        years=3,
+        keyword="",
+        subject="",
+        limit=0,
+        year_bounds=None,
+        progress=None,
+    ):
         self.list_calls.append(
             {
                 "report_type": report_type,
@@ -66,6 +75,8 @@ class FakeReportClient:
                 "year_bounds": list(year_bounds or []),
             }
         )
+        if progress:
+            progress("考试报告列表：测试进度")
         items = []
         for item in self.exam_items:
             item_type = item.get("_reportType") or "exam"
@@ -73,8 +84,10 @@ class FakeReportClient:
                 items.append(dict(item))
         return items
 
-    def homework_list(self, years=1, year_bounds=None):
+    def homework_list(self, years=1, year_bounds=None, progress=None):
         self.homework_list_calls.append({"years": years, "year_bounds": list(year_bounds or [])})
+        if progress:
+            progress("作业报告列表：测试进度")
         return [dict(item) for item in self.homework_items]
 
     # build_report 用到的接口
@@ -644,6 +657,28 @@ class SyncTestCase(unittest.TestCase):
         self.assertEqual(Path(stats.root), alt)
         self.assertTrue((alt / "学情报告").is_dir())
 
+    def test_progress_status_and_phase_logs_are_reported(self):
+        progress = []
+        status = []
+        stats = self.sync(
+            progress=lambda done, total: progress.append((done, total)),
+            status=status.append,
+        )
+        self.assertEqual(stats.stopped, False)
+        self.assertTrue(progress)
+        dones = [done for done, _total in progress]
+        self.assertEqual(dones, sorted(dones), "进度不应回退")
+        self.assertEqual(progress[-1][0], progress[-1][1])
+        self.assertEqual(
+            progress[-1][1], stats.reports_total + stats.errorbooks_total
+        )
+        self.assertIn("考试报告列表：测试进度", status)
+        self.assertIn("作业报告列表：测试进度", status)
+        self.assertTrue(any("拉取考试报告列表" in line for line in self.logs))
+        self.assertTrue(any("拉取作业报告列表" in line for line in self.logs))
+        self.assertTrue(any("读取试卷" in line for line in self.logs))
+        self.assertTrue(any("错题本：" in line for line in self.logs))
+
 
 class SyncConfigAndHelpersTestCase(unittest.TestCase):
     def test_normalize_formats(self):
@@ -811,6 +846,39 @@ class ReportTimeAndGuiRegressionTestCase(unittest.TestCase):
                     self.assertTrue(app.sync_json_var.get())
                     self.assertTrue(app.sync_md_var.get())
                     self.assertFalse(app.sync_pdf_var.get())
+                finally:
+                    app._stop = True
+                    app.destroy()
+        except ImportError as exc:
+            self.skipTest(str(exc))
+
+    def test_drain_queue_survives_bad_event(self):
+        import tkinter as tk
+
+        try:
+            from zx.gui import App
+
+            with TemporaryDirectory() as td:
+                cfg = Config(
+                    {
+                        "token": "",
+                        "sync_dir": str(Path(td) / "sync"),
+                        "sync_formats": ["json", "md"],
+                    }
+                )
+                try:
+                    app = App(cfg)
+                except tk.TclError as exc:
+                    self.skipTest(f"无图形环境：{exc}")
+                try:
+                    app.withdraw()
+                    app._stop = True
+                    app._queue.put(("progress", None))
+                    app._queue.put(("log", "队列仍然继续"))
+                    app._drain_queue()
+                    text = app.log_text.get("1.0", "end")
+                    self.assertIn("界面消息处理异常", text)
+                    self.assertIn("队列仍然继续", text)
                 finally:
                     app._stop = True
                     app.destroy()
