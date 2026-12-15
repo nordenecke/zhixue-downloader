@@ -2455,6 +2455,22 @@ class App(tk.Tk):
             messagebox.showinfo(APP_TITLE, "还有任务在跑，请等它结束或点『中止』")
             return
         self.save_settings()
+        from zx.sync import normalize_formats, sync_scope_text
+
+        formats = normalize_formats(self.config_data.sync_formats)
+        root = self.config_data.sync_dir
+        message = (
+            "即将单向同步当前账号的以下数据到本地（不包含全国试卷）：\n\n"
+            f"{sync_scope_text()}\n\n"
+            "内容：学情报告、错题本（仅同步新增或变化的部分）\n"
+            f"同步目录：{root}\n"
+            f"输出格式：{' / '.join(formats)}\n\n"
+            "确认开始同步？"
+        )
+        if not messagebox.askyesno(APP_TITLE, message, parent=self, default=messagebox.YES):
+            self.sync_info_var.set("已取消同步")
+            self.log("已取消同步")
+            return
         self.sync_info_var.set("同步中…（过程见底部日志）")
         self.set_progress(0, 1)
 

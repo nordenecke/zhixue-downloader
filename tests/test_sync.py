@@ -886,5 +886,289 @@ class ReportTimeAndGuiRegressionTestCase(unittest.TestCase):
             self.skipTest(str(exc))
 
 
+class SyncScopeAndPerformanceTestCase(unittest.TestCase):
+    """最近 3 学年范围、同步前确认提示、并行拉取与分页完整性。"""
+
+    def test_resolve_years_keeps_latest_three(self):
+        from zx.sync import _resolve_years
+
+        client = FakeZhixueClient()
+        client.years = [
+            AcademicYear(f"{start}-{start + 1}", f"{start}-{start + 1} 学年", *bounds(start))
+            for start in range(2017, 2027)
+        ]
+        years = _resolve_years(client, lambda *_: None)
+        self.assertEqual(
+            [year.code for year in years],
+            ["2026-2027", "2025-2026", "2024-2025"],
+        )
+
+    def test_resolve_years_fallback_is_three_years(self):
+        from zx.sync import _resolve_years, recent_year_codes
+
+        client = FakeZhixueClient()
+        client.academic_years_error = RuntimeError("接口不可用")
+        years = _resolve_years(client, lambda *_: None)
+        self.assertEqual([year.code for year in years], recent_year_codes())
+        self.assertEqual(len(years), 3)
+
+    def test_scope_text_contains_years_and_subjects(self):
+        from zx.sync import recent_year_codes, sync_scope_text
+
+        text = sync_scope_text()
+        self.assertIn("最近 3 个学年", text)
+        self.assertIn("全部学科", text)
+        self.assertIn("数学", text)
+        self.assertIn("物理", text)
+        for code in recent_year_codes():
+            self.assertIn(code, text)
+
+    def test_sync_passes_only_three_year_windows(self):
+        client = FakeZhixueClient()
+        client.years = [
+            AcademicYear(f"{start}-{start + 1}", f"{start}-{start + 1} 学年", *bounds(start))
+            for start in range(2017, 2027)
+        ]
+        report_client = FakeReportClient()
+        with TemporaryDirectory() as td:
+            stats = sync_user_data(
+                client, report_client, Path(td) / "sync", log=lambda *_: None
+            )
+        self.assertFalse(stats.errors, stats.errors)
+        self.assertEqual(len(report_client.list_calls[0]["year_bounds"]), 3)
+        self.assertEqual(len(report_client.homework_list_calls[0]["year_bounds"]), 3)
+        self.assertEqual(len(client.exams_calls[0]), 3)
+        self.assertEqual(
+            client.exams_calls[0],
+            ["2026-2027", "2025-2026", "2024-2025"],
+        )
+
+    def test_cli_parser_sync_yes_flag(self):
+        import zhixue_downloader as zd
+
+        args = zd.build_parser().parse_args(["sync", "--yes"])
+        self.assertTrue(args.yes)
+        self.assertFalse(zd.build_parser().parse_args(["sync"]).yes)
+
+    def test_build_report_runs_independent_calls_concurrently(self):
+        import threading
+        import time
+
+        from zx.report import build_report
+
+        class SlowClient:
+            def __init__(self):
+                self.throttle = SimpleNamespace(concurrency=4)
+                self.lock = threading.Lock()
+                self.active = 0
+                self.max_active = 0
+
+            def _work(self):
+                with self.lock:
+                    self.active += 1
+                    self.max_active = max(self.max_active, self.active)
+                time.sleep(0.05)
+                with self.lock:
+                    self.active -= 1
+
+            def papers(self, exam_id):
+                return {
+                    "paperList": [
+                        {
+                            "paperId": "p1",
+                            "subjectName": "数学",
+                            "paperName": "数学卷",
+                            "userScore": 100,
+                            "standardScore": 150,
+                            "showKnowledge": True,
+                        },
+                        {
+                            "paperId": "p2",
+                            "subjectName": "物理",
+                            "paperName": "物理卷",
+                            "userScore": 60,
+                            "standardScore": 100,
+                            "showKnowledge": False,
+                        },
+                    ]
+                }
+
+            def topics(self, exam_id, paper_id):
+                self._work()
+                return [
+                    {
+                        "topicNumber": 1,
+                        "contentHtml": "<p>题干</p>",
+                        "analysisHtml": "<p>解析</p>",
+                    }
+                ]
+
+            def answer_info(self, exam_id, paper_id):
+                self._work()
+                return {1: {"sectionName": "单选", "difficult": "简单", "gradeAvgScore": 1.5}}
+
+            def knowledge(self, exam_id, paper_id):
+                self._work()
+                return {"k": 1}
+
+            def sheets(self, exam_id, paper_id):
+                self._work()
+                return ["https://img.example/a.png"]
+
+        client = SlowClient()
+        exam = {
+            "examId": "e1",
+            "examName": "测试考试",
+            "examCreateDateTime": make_ms(2026, 10, 1),
+            "_reportType": "exam",
+        }
+        report = build_report(client, exam, log=lambda *_: None)
+        self.assertGreaterEqual(client.max_active, 2)
+        self.assertEqual(len(report["papers"]), 2)
+        math_paper, physics_paper = report["papers"]
+        self.assertEqual(math_paper["topics"][0]["sectionName"], "单选")
+        self.assertEqual(math_paper["knowledge"], {"k": 1})
+        self.assertEqual(math_paper["sheets"], ["https://img.example/a.png"])
+        self.assertEqual(physics_paper["knowledge"], {})
+        self.assertTrue(physics_paper["sheets"])
+        self.assertFalse(math_paper["analysisMissing"])
+
+    def test_report_list_reads_past_old_30_page_cap(self):
+        from zx.report import ReportClient
+        from zx.throttle import Throttle
+
+        class PagedExamClient(ReportClient):
+            def __init__(self):
+                super().__init__(
+                    "token",
+                    throttle=Throttle(min_delay=0, max_delay=0, concurrency=2, retries=0),
+                )
+
+            def call(self, path, **params):
+                page = int(params.get("pageIndex") or 1)
+                if path == "/getPageAllExamList":
+                    if page <= 32:
+                        return {
+                            "examInfoList": [
+                                {
+                                    "examId": f"e{page}",
+                                    "examName": f"考试{page}",
+                                    "examCreateDateTime": page,
+                                }
+                            ],
+                            "hasNextPage": page < 32,
+                        }
+                    return {"examInfoList": [], "hasNextPage": False}
+                return {}
+
+        client = PagedExamClient()
+        items = client.list_reports(
+            "exam",
+            year_bounds=[bounds(2026)],
+            progress=lambda *_: None,
+        )
+        self.assertEqual(len(items), 32)
+        self.assertEqual({item["examId"] for item in items}, {f"e{i}" for i in range(1, 33)})
+
+    def test_homework_list_does_not_stop_at_short_first_page(self):
+        from zx.report import ReportClient
+        from zx.throttle import Throttle
+
+        class PagedHomeworkClient(ReportClient):
+            def __init__(self):
+                super().__init__(
+                    "token",
+                    throttle=Throttle(min_delay=0, max_delay=0, concurrency=2, retries=0),
+                )
+
+            def get(self, base, path, **params):
+                page = int(params.get("curPage") or 1)
+                if page == 1:
+                    return [
+                        {
+                            "homeworkId": f"h{i}",
+                            "homeworkName": f"作业{i}",
+                            "generateTime": "2026-09-13",
+                        }
+                        for i in range(10)
+                    ]
+                if page == 2:
+                    return [
+                        {
+                            "homeworkId": f"h{i}",
+                            "homeworkName": f"作业{i}",
+                            "generateTime": "2026-09-13",
+                        }
+                        for i in range(10, 20)
+                    ]
+                return []
+
+        client = PagedHomeworkClient()
+        items = client.homework_list(year_bounds=[bounds(2026)], progress=lambda *_: None)
+        self.assertEqual(len(items), 20)
+
+    def test_report_client_uses_thread_local_session(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        from zx.report import ReportClient
+        from zx.throttle import Throttle
+
+        client = ReportClient(
+            "token",
+            throttle=Throttle(min_delay=0, max_delay=0, concurrency=2, retries=0),
+        )
+        main_session = client._http()
+        barrier = threading.Barrier(2)
+
+        def worker():
+            session = client._http()
+            barrier.wait(timeout=5)
+            return session
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            s1, s2 = list(pool.map(lambda _: worker(), range(2)))
+        self.assertIsNot(s1, main_session)
+        self.assertIsNot(s2, main_session)
+        self.assertIsNot(s1, s2)
+
+    def test_gui_sync_confirmation_shows_scope_and_can_cancel(self):
+        import tkinter as tk
+
+        try:
+            from zx.gui import App
+
+            with TemporaryDirectory() as td:
+                cfg = Config(
+                    {
+                        "token": "",
+                        "sync_dir": str(Path(td) / "sync"),
+                        "sync_formats": ["json", "md"],
+                    }
+                )
+                try:
+                    app = App(cfg)
+                except tk.TclError as exc:
+                    self.skipTest(f"无图形环境：{exc}")
+                try:
+                    app.withdraw()
+                    app.save_settings = lambda: None
+                    with patch("zx.gui.messagebox.askyesno", return_value=False) as asked:
+                        app.on_sync()
+                    self.assertTrue(asked.called)
+                    message = asked.call_args.args[1]
+                    self.assertIn("学年范围", message)
+                    self.assertIn("全部学科", message)
+                    self.assertIn("最近 3 个学年", message)
+                    self.assertEqual(app.sync_info_var.get(), "已取消同步")
+                    app._drain_queue()
+                    self.assertIn("已取消同步", app.log_text.get("1.0", "end"))
+                finally:
+                    app._stop = True
+                    app.destroy()
+        except ImportError as exc:
+            self.skipTest(str(exc))
+
+
 if __name__ == "__main__":
     unittest.main()

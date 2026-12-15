@@ -4,7 +4,7 @@
 
 * 单向：只读取智学网当前账号的数据写到本地，不向平台回写任何内容；
 * 只同步当前用户自己的数据（学情报告 / 错题本），不包含「全国试卷」试卷库；
-* 不做关键词 / 学科 / 学年过滤：覆盖账号下全部学年、全部学科；
+* 不做关键词 / 学科过滤：覆盖账号下全部学科、最近 3 个学年（含当前学年）；
 * 输出目录第一层按「学科」，第二层按「学年」分类；
 * 增量：``<同步目录>/.sync_state.json`` 记录每条数据的内容指纹与已落盘文件；
   每次同步先比对状态与本地文件，只重新抓取 / 重写发生变化、缺失或格式变更的部分。
@@ -49,6 +49,7 @@ REPORT_DIR = "学情报告"
 ERRORBOOK_DIR = "错题本"
 SUPPORTED_FORMATS = ("json", "md", "docx", "pdf")
 DEFAULT_FORMATS = ("json", "md")
+SYNC_YEARS = 3
 
 # 列表里会随「已读/新消息」变化的字段，不参与内容指纹
 _VOLATILE_KEYS = {
@@ -92,6 +93,22 @@ def academic_year_of_ms(ms: Any) -> str:
         return ""
     start = dt.year if (dt.month, dt.day) >= (8, 1) else dt.year - 1
     return f"{start}-{start + 1}"
+
+
+def recent_year_codes(count: int = SYNC_YEARS, now: datetime | None = None) -> List[str]:
+    """最近 ``count`` 个学年的代码（新的在前），用于同步前范围确认。"""
+    base = current_year_start(now)
+    return [f"{start}-{start + 1}" for start in range(base, base - max(1, count), -1)]
+
+
+def sync_scope_text() -> str:
+    """同步前向用户展示的「学科 + 学年」范围说明。"""
+    codes = list(reversed(recent_year_codes()))
+    subjects = "、".join(rt.SUBJECT_NAMES.values())
+    return (
+        f"学年范围：最近 {SYNC_YEARS} 个学年（{'、'.join(codes)}）\n"
+        f"学科范围：全部学科（{subjects}，按实际报告自动归类）"
+    )
 
 
 def _parse_ms(value: Any) -> int:
@@ -261,7 +278,7 @@ def _resolve_years(client: Any, log: Callable[[str], None]) -> List[AcademicYear
     except (AuthError, RiskStop):
         raise
     except Exception as exc:  # noqa: BLE001 - 学年接口失败时仍尽量同步
-        log(f"⚠ 学年列表获取失败（{exc}），改用最近 12 个学年窗口继续")
+        log(f"⚠ 学年列表获取失败（{exc}），改用最近 {SYNC_YEARS} 个学年窗口继续")
         raw = []
     years: List[AcademicYear] = []
     seen: set = set()
@@ -280,10 +297,10 @@ def _resolve_years(client: Any, log: Callable[[str], None]) -> List[AcademicYear
                 begin_ms=bounds(start)[0],
                 end_ms=bounds(start)[1],
             )
-            for start in range(current, current - 12, -1)
+            for start in range(current, current - SYNC_YEARS, -1)
         ]
     years.sort(key=lambda item: item.code, reverse=True)
-    return years
+    return years[:SYNC_YEARS]
 
 
 class _SyncState:

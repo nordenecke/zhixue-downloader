@@ -18,6 +18,8 @@ import datetime as _dt
 
 import json
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -52,6 +54,53 @@ GECE_AUTH = {
     "channel": "40000561",
 }
 CST = timezone(timedelta(hours=8))
+
+# 列表接口每页最多返回 10 条（服务端忽略更大的 pageSize），这里只做防死循环保护。
+MAX_LIST_PAGES = 500
+
+
+def _request_workers(client: Any, cap: int = 8) -> int:
+    """按限速器的并发上限决定线程池大小（不额外突破用户的限速配置）。"""
+    throttle = getattr(client, "throttle", None)
+    value = getattr(throttle, "concurrency", 2) if throttle is not None else 2
+    try:
+        workers = int(value)
+    except (TypeError, ValueError):
+        workers = 2
+    return max(1, min(cap, workers))
+
+
+def _iter_pages(
+    fetch_page: Callable[[int], Any],
+    max_pages: int,
+    workers: int = 1,
+):
+    """按页拉取列表；并发>1 时提前预取下一页（服务端只给 hasNextPage）。
+
+    预取最多只会多请求一页（每学年末尾），由全局 Throttle 继续控制请求间隔。
+    """
+    if workers <= 1:
+        for page in range(1, max_pages + 1):
+            yield page, fetch_page(page)
+        return
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="zx-pages")
+    try:
+        current = pool.submit(fetch_page, 1)
+        speculative = pool.submit(fetch_page, 2) if max_pages >= 2 else None
+        for page in range(1, max_pages + 1):
+            result = current.result()
+            yield page, result
+            if page >= max_pages:
+                break
+            if speculative is not None:
+                current = speculative
+                speculative = None
+            else:
+                current = pool.submit(fetch_page, page + 1)
+            if page + 1 < max_pages:
+                speculative = pool.submit(fetch_page, page + 2)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
 
 REPORT_TYPES = {"exam": "考试报告", "homework": "作业报告"}
 TYPE_LABELS = {
@@ -112,14 +161,19 @@ class ReportClient:
     session: requests.Session = field(default_factory=http.new_session, repr=False)
     _gece_token: str = field(default="", init=False, repr=False)
     _gece_exp: int = field(default=0, init=False, repr=False)
+    _local: threading.local = field(default_factory=threading.local, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.throttle = self.throttle or Throttle()
         self.student_id = self.student_id or "1500000100275880990"
         self.school_id = self.school_id or "2300000001000059358"
         self.clazz_id = self.clazz_id or "1500000100275870109"
-        self.session.trust_env = False
-        self.session.headers.update(
+        self._configure_session(self.session)
+
+    @staticmethod
+    def _configure_session(session: requests.Session) -> None:
+        session.trust_env = False
+        session.headers.update(
             {
                 "Origin": "https://www.zhixue.com",
                 "Referer": "https://www.zhixue.com/",
@@ -128,13 +182,25 @@ class ReportClient:
             }
         )
 
+    def _http(self) -> requests.Session:
+        """每个线程使用自己的 Session（requests.Session 不保证跨线程安全）。"""
+        session = getattr(self._local, "session", None)
+        if session is None:
+            if threading.current_thread() is threading.main_thread():
+                session = self.session
+            else:
+                session = http.new_session()
+            self._configure_session(session)
+            self._local.session = session
+        return session
+
     # ------------------------------------------------------------ HTTP
     def call(self, path: str, **params: Any) -> Any:
         params["token"] = self.token
         url = BASE + path
 
         def once() -> Any:
-            resp = self.session.get(url, params=params, timeout=self.timeout)
+            resp = self._http().get(url, params=params, timeout=self.timeout)
             if resp.status_code == 429:
                 raise RiskStop("报告接口返回 429，已停止")
             if resp.status_code >= 500:
@@ -160,7 +226,7 @@ class ReportClient:
         url = base + path
 
         def once() -> Any:
-            resp = self.session.get(url, params=params, timeout=self.timeout)
+            resp = self._http().get(url, params=params, timeout=self.timeout)
             if resp.status_code == 429:
                 raise RiskStop("报告接口返回 429，已停止")
             if resp.status_code == 404:
@@ -188,7 +254,7 @@ class ReportClient:
         params = {"token": token} if token else None
 
         def once() -> Any:
-            resp = self.session.post(
+            resp = self._http().post(
                 url, params=params, json=body, timeout=self.timeout, headers=headers or {}
             )
             if resp.status_code >= 500:
@@ -237,8 +303,9 @@ class ReportClient:
         seen: set = set()
         windows = list(year_bounds) if year_bounds is not None else recent_bounds(years)
         say = progress or (lambda *_: None)
+        workers = min(2, _request_workers(self))
         for wi, (start_ms, end_ms) in enumerate(windows, start=1):
-            for page in range(1, 40):
+            def fetch_page(page: int, start_ms: int = start_ms, end_ms: int = end_ms, wi: int = wi):
                 say(
                     f"作业报告列表：第 {wi}/{len(windows)} 个学年，第 {page} 页…"
                 )
@@ -256,17 +323,25 @@ class ReportClient:
                 batch = result or []
                 if not isinstance(batch, list):
                     batch = (result or {}).get("list") or []
-                fresh = 0
-                for item in batch:
-                    key = str(item.get("homeworkId") or item.get("homeworkName"))
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    item["_source"] = "homework"
-                    items.append(item)
-                    fresh += 1
-                if fresh == 0 or len(batch) < 50:
-                    break
+                return batch
+
+            page_iter = _iter_pages(fetch_page, MAX_LIST_PAGES, workers=workers)
+            try:
+                for page, batch in page_iter:
+                    fresh = 0
+                    for item in batch:
+                        key = str(item.get("homeworkId") or item.get("homeworkName"))
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        item["_source"] = "homework"
+                        items.append(item)
+                        fresh += 1
+                    # 服务端每页实际只给 10 条（不是请求的 50），不能用 len<50 判断末页
+                    if fresh == 0:
+                        break
+            finally:
+                page_iter.close()
         return items
 
     def gece_token(self) -> str:
@@ -383,16 +458,15 @@ class ReportClient:
         """
         items: List[Dict[str, Any]] = []
         seen: set = set()
-        page = 1
         windows = list(year_bounds) if year_bounds is not None else recent_bounds(years)
         say = progress or (lambda *_: None)
+        workers = 1 if limit else min(2, _request_workers(self))
         for wi, (start, end) in enumerate(windows, start=1):
-            page = 1
-            while page <= 30:
+            def fetch_page(page: int, start: int = start, end: int = end, wi: int = wi):
                 say(
                     f"考试报告列表：第 {wi}/{len(windows)} 个学年，第 {page} 页…"
                 )
-                result = self.call(
+                return self.call(
                     "/getPageAllExamList",
                     pageIndex=page,
                     pageSize=20,
@@ -401,19 +475,24 @@ class ReportClient:
                     reportType=report_type,
                     actualPosition=0,
                 ) or {}
-                batch = result.get("examInfoList") or []
-                for exam in batch:
-                    key = str(exam.get("examId") or "")
-                    if not key or key in seen:
-                        continue
-                    seen.add(key)
-                    exam["_reportType"] = report_type
-                    items.append(exam)
-                    if limit and len(items) >= limit:
-                        return self._filter(items, keyword, subject)
-                if not result.get("hasNextPage") or not batch:
-                    break
-                page += 1
+
+            page_iter = _iter_pages(fetch_page, MAX_LIST_PAGES, workers=workers)
+            try:
+                for page, result in page_iter:
+                    batch = result.get("examInfoList") or []
+                    for exam in batch:
+                        key = str(exam.get("examId") or "")
+                        if not key or key in seen:
+                            continue
+                        seen.add(key)
+                        exam["_reportType"] = report_type
+                        items.append(exam)
+                        if limit and len(items) >= limit:
+                            return self._filter(items, keyword, subject)
+                    if not result.get("hasNextPage") or not batch:
+                        break
+            finally:
+                page_iter.close()
         return self._filter(items, keyword, subject)
 
     @staticmethod
@@ -528,6 +607,7 @@ def build_report(
             }
         ]
     papers: List[Dict[str, Any]] = []
+    tasks: List[Tuple[int, str, Callable[[], Any]]] = []
     for paper_index, paper in enumerate(paper_list, start=1):
         paper_id = str(paper.get("paperId") or "")
         log(
@@ -553,16 +633,49 @@ def build_report(
             "missingTopics": 0,
             "noMainData": bool(paper.get("_noMain")),
         }
+        idx = len(papers)
+        papers.append(item)
         if with_topics and paper_id:
-            try:
-                item["topics"] = client.topics(exam_id, paper_id)
-            except ZhixueError as exc:
-                log(f"  题目作答获取失败：{exc}")
-            try:
-                extra = client.answer_info(exam_id, paper_id)
-            except ZhixueError as exc:
+            tasks.append((idx, "topics", lambda e=exam_id, p=paper_id: client.topics(e, p)))
+            tasks.append((idx, "answerInfo", lambda e=exam_id, p=paper_id: client.answer_info(e, p)))
+            if item["showKnowledge"]:
+                tasks.append((idx, "knowledge", lambda e=exam_id, p=paper_id: client.knowledge(e, p)))
+        if with_sheets and paper_id:
+            tasks.append((idx, "sheets", lambda e=exam_id, p=paper_id: client.sheets(e, p)))
+
+    # 同一场考试各科/各接口互相独立：在限速器并发上限内并行，失败语义与顺序调用一致。
+    results: Dict[Tuple[int, str], Any] = {}
+    if tasks:
+        workers = min(len(tasks), _request_workers(client))
+        if workers <= 1:
+            for idx, kind, fn in tasks:
+                try:
+                    results[(idx, kind)] = fn()
+                except ZhixueError as exc:
+                    results[(idx, kind)] = exc
+        else:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="zx-report") as pool:
+                future_map = {pool.submit(fn): (idx, kind) for idx, kind, fn in tasks}
+                for future in as_completed(future_map):
+                    key = future_map[future]
+                    try:
+                        results[key] = future.result()
+                    except ZhixueError as exc:
+                        results[key] = exc
+
+    for idx, item in enumerate(papers):
+        paper_id = item["paperId"]
+        if with_topics and paper_id:
+            raw_topics = results.get((idx, "topics"))
+            if isinstance(raw_topics, ZhixueError):
+                log(f"  题目作答获取失败：{raw_topics}")
+                raw_topics = []
+            item["topics"] = raw_topics if raw_topics is not None else []
+            extra = results.get((idx, "answerInfo"))
+            if isinstance(extra, ZhixueError):
+                log(f"  题型信息获取失败：{extra}")
                 extra = {}
-                log(f"  题型信息获取失败：{exc}")
+            extra = extra or {}
             item["answerInfo"] = extra
             for topic in item["topics"]:
                 more = extra.get(int(topic.get("topicNumber") or 0) or -1) or {}
@@ -576,16 +689,17 @@ def build_report(
             item["missingTopics"] = len(lacking) if item["topics"] else len(extra)
             item["analysisMissing"] = not item["topics"] or bool(lacking)
             if item["showKnowledge"]:
-                try:
-                    item["knowledge"] = client.knowledge(exam_id, paper_id)
-                except ZhixueError as exc:
-                    log(f"  知识点获取失败：{exc}")
+                raw_kn = results.get((idx, "knowledge"))
+                if isinstance(raw_kn, ZhixueError):
+                    log(f"  知识点获取失败：{raw_kn}")
+                else:
+                    item["knowledge"] = raw_kn if raw_kn is not None else {}
         if with_sheets and paper_id:
-            try:
-                item["sheets"] = client.sheets(exam_id, paper_id)
-            except ZhixueError as exc:
-                log(f"  答题卡获取失败：{exc}")
-        papers.append(item)
+            raw_sheets = results.get((idx, "sheets"))
+            if isinstance(raw_sheets, ZhixueError):
+                log(f"  答题卡获取失败：{raw_sheets}")
+            else:
+                item["sheets"] = raw_sheets if raw_sheets is not None else []
     no_data = (
         bool(papers)
         and all(p.get("noMainData") for p in papers)
