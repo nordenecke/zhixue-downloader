@@ -69,11 +69,13 @@ def state_of(topic: Dict[str, Any]) -> str:
         return "未批"
     if answer in (None, "", "null") and topic.get("studentScore") in (None, ""):
         return "未交"
-    if status in ("1",):
-        return "正确"
-    if status in ("3",):
-        return "错误"
+    # 实测口径（App「答题情况」与得分率一致）：2=正确、1=错误、3=半对（答了但不全对）
+    # 例：周练08 状态 2×13、1×3、未批×7 → 正确率 13/(23-7)=81.3%，与 App 一致
     if status in ("2",):
+        return "正确"
+    if status in ("1",):
+        return "错误"
+    if status in ("3",):
         return "半对"
     # 兜底：按分数判断
     try:
@@ -188,11 +190,6 @@ def _score_text(report: Dict[str, Any]) -> str:
     detail = report.get("detail") or {}
     score = detail.get("score")
     if score is None:
-        for topic in report.get("topics") or []:
-            if topic.get("studentScore") is not None:
-                score = topic.get("studentScore")
-                break
-    if score is None:
         return ""
     full = detail.get("standardScore")
     if full in (None, 0):
@@ -222,11 +219,20 @@ def render_homework_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
         rate = detail.get("scoreRate")
     rows: List[Tuple[str, str]] = [
         ("类型", kind_label),
-        ("学科", rt.subject_name(item.get("subjectCode"), item.get("subjectName") or "")),
+        (
+            "学科",
+            detail.get("subjectName")
+            or item.get("subjectName")
+            or rt.subject_name(item.get("subjectCode"), ""),
+        ),
         ("提交时间", _time_text(info.get("submitTime") or detail.get("submitTime"))),
         (score_label, _ratio(rate)),
-        ("得分", _score_text(report)),
     ]
+    # 智批作业（自动批改）手机端只展示「我的正确率」，没有总分口径；逐题得分(0/1) 不能当总分。
+    if report.get("kind") != "auto":
+        score_text = _score_text(report)
+        if score_text:
+            rows.append(("得分", score_text))
     lines += ["## 概览", ""] + _kv_table(rows) + [""]
 
     # 知识点（智批作业通常为空）
@@ -258,7 +264,7 @@ def render_homework_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
             lines.append(f"| {no} | {answer or '—'} | {score} | {state_of(topic)} |")
         lines.append("")
     else:
-        lines.append("逐题明细未取到：作业详情接口需要 App 登录态（app_token）。")
+        lines.append("逐题明细为空：平台未返回逐题数据（详情接口不可用时也会为空，见上方提示）。")
         lines.append("")
 
     # 作文点评：英语写作走 getPpytReport，语文作文走 findStuReport
@@ -289,7 +295,46 @@ def render_homework_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
             lines.append("")
             images.append(url)
 
-    return "\n".join(lines).strip() + "\n", images
+    md = "\n".join(lines).strip() + "\n"
+    failures = report.get("imageFailures") or []
+    if failures:
+        from . import formats as _fmt
+
+        md = _fmt.replace_failed_images(
+            md,
+            {
+                f.get("url"): f.get("reason") or "未知原因"
+                for f in failures
+                if isinstance(f, dict) and f.get("url")
+            },
+        )
+    return md, images
+
+
+def homework_folder(
+    item: Dict[str, Any], root: Any, options: Any, detail: Optional[Dict[str, Any]] = None
+) -> "Any":
+    """计算一份作业报告的目标目录（与 export_homework 同规则，供跳过/续传预判）。"""
+    from pathlib import Path as _Path
+
+    from . import formats as fmt
+
+    name = item.get("homeworkName") or "作业报告"
+    when = _time_text(item.get("generateTime")) or _time_text(item.get("submitTime"))
+    day = when.split(" ")[0] or ""
+    folder = fmt.safe_part(f"{name}_{str(item.get('homeworkId') or '')[:8]}", 90) or "作业报告"
+    base = _Path(root)
+    if getattr(options, "tree", True):
+        base = fmt.tree_dir(
+            base,
+            subject=(detail or {}).get("subjectName")
+            or item.get("subjectName")
+            or rt.subject_name(item.get("subjectCode"), ""),
+            grade=getattr(options, "grade", "") or "",
+            year=fmt.year_of(item.get("generateTime")),
+            region=getattr(options, "region", "") or "",
+        )
+    return base / "作业报告" / day / folder if day else base / "作业报告" / folder
 
 
 def export_homework(
@@ -304,42 +349,47 @@ def export_homework(
     from . import formats as fmt
     from .export import ImageDownloader
 
-    md_text, images = render_homework_markdown(report)
     item = report.get("homework") or {}
     name = item.get("homeworkName") or "作业报告"
-    when = _time_text(item.get("generateTime")) or _time_text(item.get("submitTime"))
-    day = when.split(" ")[0] or ""
-    folder = fmt.safe_part(f"{name}_{str(item.get('homeworkId') or '')[:8]}", 90) or "作业报告"
+    target = homework_folder(item, root, options, report.get("detail") or {})
+    if (getattr(options, "duplicate", "overwrite") or "overwrite") == "skip" and target.is_dir() and any(target.iterdir()):
+        if log:
+            log(f"  跳过（已存在）：{target}")
+        return target, []
 
-    base = _Path(root)
-    if getattr(options, "tree", True):
-        base = fmt.tree_dir(
-            base,
-            subject=rt.subject_name(item.get("subjectCode"), item.get("subjectName") or ""),
-            grade=getattr(options, "grade", "") or "",
-            year=fmt.year_of(item.get("generateTime")),
-            region=getattr(options, "region", "") or "",
-        )
-    target = base / "作业报告" / day / folder if day else base / "作业报告" / folder
+    md_text, images = render_homework_markdown(report)
     target.mkdir(parents=True, exist_ok=True)
 
     downloaded: List[_Path] = []
-    if getattr(options, "images", True) and images:
+    local_map: Dict[str, str] = {}
+    failed: Dict[str, str] = {}
+    all_urls = list(dict.fromkeys(list(images) + fmt.collect_payload_image_urls(report)))
+    if getattr(options, "images", True) and all_urls:
         pool = ImageDownloader(log=log or (lambda *_: None), threads=getattr(options, "threads", 6))
         assets = target / "paper.assets"
         assets.mkdir(parents=True, exist_ok=True)
-        mapping = pool.download(images, assets)
+        mapping = pool.download(all_urls, assets)
+        failed = fmt.parse_download_failures(pool.failed)
         for url, path in mapping.items():
             md_text = md_text.replace(url, f"paper.assets/{path.name}")
+            local_map[url] = f"paper.assets/{path.name}"
             downloaded.append(path)
+        if failed:
+            md_text = fmt.replace_failed_images(md_text, failed)
 
+    payload = fmt.localize_urls(report, local_map) if local_map else report
+    if isinstance(payload, dict):
+        payload = dict(payload)
+        payload["markdown"] = md_text
+        if failed:
+            payload["imageFailures"] = [{"url": u, "reason": r} for u, r in failed.items()]
     files = fmt.write_outputs(
         target,
         stem="report",
         formats=tuple(getattr(options, "formats", ("json", "md"))),
         title=name,
         md_text=md_text,
-        payload=report,
+        payload=payload,
         images=[Path(str(src)) for src in []],
         log=log,
     )

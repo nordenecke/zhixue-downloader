@@ -33,7 +33,7 @@ requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
 from . import formats as fmt
 from .paths import resolve_root
-from .api import AuthError, ZhixueError
+from .api import AuthError, ZhixueError, jwt_expiry
 from .export import ImageDownloader, ExportOptions, _as_url_list, safe_name
 from .htmlmd import html_to_markdown, text_only
 from .schoolyear import recent_bounds
@@ -77,6 +77,14 @@ def ms_date(value: Any) -> str:
     except (TypeError, ValueError):
         return ""
     return datetime.fromtimestamp(ms / 1000, CST).strftime("%Y-%m-%d")
+
+
+def report_folder(root: Path, report: Dict[str, Any]) -> Path:
+    """一份考试报告的落盘目录（导出与「跳过已存在」续传共用）。"""
+    kind = "作业报告" if report.get("reportType") == "homework" else "考试报告"
+    return root / kind / (report.get("date") or "未知日期") / safe_name(
+        f"{report.get('examName') or '学情报告'}_{str(report.get('examId'))[:8]}", 100
+    )
 
 
 def type_label(code: str) -> str:
@@ -200,6 +208,20 @@ class ReportClient:
         return self.throttle.call(once)
 
     # ------------------------------------------------------------ 作业报告（另一套接口）
+    def _app_auth(self) -> str:
+        """作业接口的 token：App token 有效就用它，过期/为空时退回网页 token。
+
+        实测（2026-12-15）gece 的 getStuTokenById 与 ali-bg 的 getHomeworkList /
+        getAiCompositionTopic / findStuReport 都接受网页 JWT，所以 App token
+        过期后无需重新抓包，直接用网页登录态即可。
+        """
+        app = (self.app_token or "").strip()
+        if app and app != self.token:
+            exp = jwt_expiry(app)
+            if exp is None or exp > _dt.datetime.now().timestamp() + 30:
+                return app
+        return self.token
+
     def homework_list(self, years: int = 1) -> List[Dict[str, Any]]:
         """`migrate/homework/getHomeworkList`：作业报告 tab 的列表。"""
         items: List[Dict[str, Any]] = []
@@ -209,7 +231,7 @@ class ReportClient:
             result = self.get(
                 HW_BASE,
                 "/migrate/homework/getHomeworkList",
-                token=self.app_token or self.token,
+                token=self._app_auth(),
                 studentId=self.student_id,
                 schoolId=self.school_id,
                 curPage=page,
@@ -242,7 +264,7 @@ class ReportClient:
         payload = self.post(
             GECE_SCHOOL_BASE,
             "/api/platform/wow/getStuTokenById",
-            {"token": self.app_token, "studentId": self.student_id},
+            {"token": self._app_auth(), "studentId": self.student_id},
             headers=GECE_AUTH,
         )
         token = (payload or {}).get("token") or \
@@ -301,7 +323,7 @@ class ReportClient:
         return self.get(
             HW_BASE,
             "/migrate/homework/getAiCompositionTopic",
-            token=self.app_token or self.token,
+            token=self._app_auth(),
             examId=homework_id,
             studentId=self.student_id,
             schoolId=self.school_id,
@@ -317,7 +339,7 @@ class ReportClient:
         return self.get(
             HW_BASE,
             "/migrate/homework/findStuReport",
-            token=self.app_token or self.token,
+            token=self._app_auth(),
             examId=homework_id,
             clazzId=self.clazz_id,
             topicId=topic_id,
@@ -326,13 +348,8 @@ class ReportClient:
         )
 
     def _need_app_token(self) -> None:
-        if not self.app_token:
-            raise ReportError(
-                -1,
-                "作业详情需要 App 登录态（app_token）："
-                "网页 token 调用会返回「UserDetails don't have necessary value」。"
-                "先按文档抓一次 App 的 token（probe\\run_capture.cmd --decrypt）。"
-            )
+        if not self._app_auth():
+            raise ReportError(-1, "作业详情需要登录态（token）：请先刷新登录态。")
 
     # ------------------------------------------------------------ 查询
     def list_reports(
@@ -525,12 +542,8 @@ def build_report(
                     topic["difficult"] = more.get("difficult") or ""
                     topic["gradeAvgScore"] = more.get("gradeAvgScore")
             # 解析是否缺失：「题干/答案/解析」全靠 getPaperAnalysis，拿不到就是平台没发布
-            lacking = [
-                topic
-                for topic in item["topics"]
-                if not str(topic.get("analysisHtml") or "").strip()
-                and not str(topic.get("topicAnalysisImgUrl") or "").strip()
-            ]
+            # 占位文案（"学校没有制作解析，无法查看"）也不算有解析，见 _has_analysis。
+            lacking = [topic for topic in item["topics"] if not _has_analysis(topic)]
             item["missingTopics"] = len(lacking) if item["topics"] else len(extra)
             item["analysisMissing"] = not item["topics"] or bool(lacking)
             if item["showKnowledge"]:
@@ -544,7 +557,14 @@ def build_report(
             except ZhixueError as exc:
                 log(f"  答题卡获取失败：{exc}")
         papers.append(item)
+    no_data = (
+        bool(papers)
+        and all(p.get("noMainData") for p in papers)
+        and not any(p.get("topics") for p in papers)
+        and not any(p.get("sheets") for p in papers)
+    )
     return {
+        "exam": exam,
         "examId": exam_id,
         "examName": exam.get("examName") or "",
         "examType": exam.get("examType") or "",
@@ -555,6 +575,7 @@ def build_report(
         "standardTotalScore": exam.get("standardTotalScore"),
         "reportType": exam.get("_reportType") or "exam",
         "papers": papers,
+        "noReportData": no_data,
         "fetchedAt": datetime.now(CST).isoformat(timespec="seconds"),
     }
 
@@ -587,8 +608,18 @@ def render_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
     lines.extend(meta)
     lines.append("")
 
+    no_data = bool(report.get("noReportData"))
+    if no_data:
+        lines.extend(
+            [
+                "> ℹ **暂无报告数据**：平台未开放本场考试的成绩与逐题明细（手机端同样只有名称/类型）。"
+                "列表信息与原始字段已保留在 JSON 中。",
+                "",
+            ]
+        )
+
     # 解析缺失汇总（放在最显眼的位置）
-    missing_papers = [p for p in (report.get("papers") or []) if p.get("analysisMissing")]
+    missing_papers = [] if no_data else [p for p in (report.get("papers") or []) if p.get("analysisMissing")]
     if missing_papers:
         total_missing = sum(int(p.get("missingTopics") or 0) for p in missing_papers)
         names = [p.get("subjectName") for p in missing_papers if p.get("subjectName")]
@@ -607,7 +638,7 @@ def render_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
     # 概览
     lines.append("## 成绩概览")
     lines.append("")
-    lines.append("| 科目 | 得分 | 满分 | 得分率 | 班级排名 | 年级排名 |")
+    lines.append("| 科目 | 得分 | 满分 | 得分率 | 年级名次 | 班级名次 |")
     lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
     for paper in report.get("papers") or []:
         rate = paper.get("scoreRate")
@@ -618,13 +649,15 @@ def render_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
                 "—" if paper.get("noMainData") else _num(paper.get("userScore")),
                 "—" if paper.get("noMainData") else _num(paper.get("standardScore")),
                 rate_text,
-                paper.get("clazzRank") if paper.get("clazzRank") not in (None, 0) else "—",
                 paper.get("gradeRank") if paper.get("gradeRank") not in (None, 0) else "—",
+                paper.get("clazzRank") if paper.get("clazzRank") not in (None, 0) else "—",
             )
         )
     lines.append("")
 
     for paper in report.get("papers") or []:
+        if no_data:
+            continue
         subject = paper.get("subjectName") or paper.get("paperName") or "逐题明细"
         lines.append(f"## {subject}")
         lines.append("")
@@ -746,6 +779,18 @@ def render_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
                 images.append(url)
 
     md = "\n".join(lines).rstrip() + "\n"
+    failures = report.get("imageFailures") or []
+    if failures:
+        from . import formats as _fmt
+
+        md = _fmt.replace_failed_images(
+            md,
+            {
+                f.get("url"): f.get("reason") or "未知原因"
+                for f in failures
+                if isinstance(f, dict) and f.get("url")
+            },
+        )
     return md, images
 
 
@@ -789,23 +834,31 @@ def _topic_block(topic: Dict[str, Any], images: List[str]) -> List[str]:
     right = _answer_md(topic.get("standardAnswer"))
     if right:
         out.extend([f"**正确答案**：{right}", ""])
-    analysis = html_to_markdown(topic.get("analysisHtml") or "", collect_images=images)
+    has_analysis = _has_analysis(topic)
+    analysis = html_to_markdown(topic.get("analysisHtml") or "", collect_images=images) if has_analysis else ""
     if analysis.strip():
         out.extend(["**解析**", "", analysis.strip(), ""])
     if topic.get("topicAnalysisImgUrl"):
         images.append(topic["topicAnalysisImgUrl"])
         out.extend([f"![]({topic['topicAnalysisImgUrl']})", ""])
-    if not _has_analysis(topic):
+    if not has_analysis:
         out.extend(["> ⚠ **解析暂缺**：平台未发布本题解析，需用户补充。", ""])
     return out
 
 
+_ANALYSIS_PLACEHOLDERS = ("没有制作解析", "无法查看", "暂无解析", "解析暂缺", "无解析")
+
+
 def _has_analysis(topic: Dict[str, Any]) -> bool:
     """是否拿到了题干/答案/解析（`getPaperAnalysis` 有数据）。"""
-    return bool(
-        str(topic.get("analysisHtml") or "").strip()
-        or str(topic.get("topicAnalysisImgUrl") or "").strip()
-    )
+    if str(topic.get("topicAnalysisImgUrl") or "").strip():
+        return True
+    text = str(topic.get("analysisHtml") or "").strip()
+    if not text:
+        return False
+    # 平台对「学校没有制作解析」的题目会返回占位文案（如 "学校没有制作解析，无法查看"），
+    # 不算有解析，避免逐题表解析列误标 ✓。
+    return not any(ph in text for ph in _ANALYSIS_PLACEHOLDERS)
 
 
 # ---------------------------------------------------------------- 导出
@@ -830,10 +883,7 @@ def export_report(
     root, note = resolve_root(Path(root))
     if note:
         log(note.splitlines()[0])
-    kind = "作业报告" if report.get("reportType") == "homework" else "考试报告"
-    folder = root / kind / (report.get("date") or "未知日期") / safe_name(
-        f"{report.get('examName') or '学情报告'}_{str(report.get('examId'))[:8]}", 100
-    )
+    folder = report_folder(root, report)
     if (options.duplicate or "overwrite") == "skip" and folder.is_dir() and any(folder.iterdir()):
         log(f"  跳过（已存在）：{folder}")
         return ReportResult(name=report.get("examName") or "", folder=folder, skipped=True)
@@ -844,16 +894,26 @@ def export_report(
 
     assets = folder / "report.assets"
     mapping: Dict[str, Path] = {}
-    if options.images and image_urls:
+    failed: Dict[str, str] = {}
+    rel_dir = assets.name  # report.assets/，与 md 同目录，相对引用
+    all_urls = list(dict.fromkeys(list(image_urls) + fmt.collect_payload_image_urls(report)))
+    if options.images and all_urls:
         downloader = ImageDownloader(log=log, threads=options.threads)
-        mapping = downloader.download(image_urls, assets)
+        mapping = downloader.download(all_urls, assets)
         result.images = downloader.count
-        rel_dir = assets.name  # report.assets/，与 md 同目录，相对引用
+        failed = fmt.parse_download_failures(downloader.failed)
+    if mapping:
         for url, path in mapping.items():
             md = md.replace(f"]({url})", f"]({rel_dir}/{path.name})")
+    if failed:
+        md = fmt.replace_failed_images(md, failed)
 
-    payload = dict(report)
-    payload["markdown"] = md
+    local_map = {url: f"{rel_dir}/{path.name}" for url, path in mapping.items()}
+    payload = fmt.localize_urls(report, local_map) if local_map else dict(report)
+    if isinstance(payload, dict):
+        payload["markdown"] = md
+        if failed:
+            payload["imageFailures"] = [{"url": u, "reason": r} for u, r in failed.items()]
 
     for fmt_name in options.formats:
         try:

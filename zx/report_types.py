@@ -26,7 +26,7 @@ from typing import Any, Dict, Optional
 @dataclass(frozen=True)
 class ReportKind:
     key: str
-    label: str            # 手机列表上显示的标签
+    label: str            # 本工具内部的细分类型名（导出文档里的「类型」）
     source: str           # exam / homework
     api: str              # 详情接口族
     score_label: str      # 「我的得分率」/「我的正确率」
@@ -34,6 +34,7 @@ class ReportKind:
     has_topics: bool
     has_composition: bool
     layout: str           # 详情页主要区块（供文档与渲染分支用）
+    badge: str = ""       # 手机 App 列表卡片左上角的徽标文字（实测截图：作业/写作/手阅作业/限时作业/周考）
 
 
 KINDS: Dict[str, ReportKind] = {
@@ -63,11 +64,13 @@ KINDS: Dict[str, ReportKind] = {
         "auto", "智批作业", "homework", "platform/wow/getHomeworkReportInfo",
         "我的正确率", False, True, False,
         "正确率 + 提交时间 → 答题情况（五态）→ 作答原卷",
+        badge="作业",
     ),
     "paper": ReportKind(
         "paper", "手阅作业", "homework", "platform/wow/getHomeworkReportInfo",
         "我的得分率", True, True, False,
         "得分率 + 提交时间 → 知识点掌握 → 答题情况 → 作答原卷",
+        badge="作业",
     ),
     "writing": ReportKind(
         "writing", "写作", "homework", "platform/wow/getHomeworkReportInfo",
@@ -78,19 +81,35 @@ KINDS: Dict[str, ReportKind] = {
         "composition", "作文", "homework", "migrate/homework/getAiCompositionTopic",
         "我的得分率", True, False, True,
         "等级 + 分数 → 个性点评（内容/词汇语法/篇章结构/卷面）/ 作文原文 / 逐句批改 / 单句润色",
+        badge="作业",
     ),
 }
 
+# 权威来源：api-parentreport/report/getsubject（手机 App「学情报告」筛选页同款列表）。
+# 旧表把 04/05/06/07/08/09 猜成 物理/化学/生物/政治/历史/地理，与接口实际编码不符
+# （接口里 05=物理、06=化学、09=美术、12=历史、13=生物学、14=地理、27=政治），
+# 导致作业报告（只有 subjectCode 没有 subjectName）学科错位、目录树建错。
 SUBJECT_NAMES = {
-    "01": "语文", "02": "数学", "03": "英语", "04": "物理", "05": "化学",
-    "06": "生物", "07": "政治", "08": "历史", "09": "地理",
-    "1": "语文", "2": "数学", "3": "英语", "4": "物理", "5": "化学",
-    "6": "生物", "7": "政治", "8": "历史", "9": "地理",
+    "01": "语文",
+    "02": "数学",
+    "03": "英语",
+    "05": "物理",
+    "06": "化学",
+    "09": "美术",
+    "12": "历史",
+    "13": "生物学",
+    "14": "地理",
+    "27": "政治",
+    "90": "物理选修",
+    "91": "化学选修",
+    "92": "生物选修",
 }
 
 
 def subject_name(code: Any, fallback: str = "") -> str:
     text = str(code or "").strip()
+    if len(text) == 1 and text.isdigit():
+        text = text.zfill(2)
     return SUBJECT_NAMES.get(text, fallback or text)
 
 
@@ -131,3 +150,11 @@ def kind(key: str) -> Optional[ReportKind]:
 def label(key: str) -> str:
     k = KINDS.get(key)
     return k.label if k else ""
+
+
+def badge(key: str) -> str:
+    """手机 App 列表徽标文字（作业报告 tab 实测只有「作业」与「写作」两种徽标）。"""
+    k = KINDS.get(key)
+    if not k:
+        return ""
+    return k.badge or k.label

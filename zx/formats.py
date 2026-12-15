@@ -22,6 +22,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 SUPPORTED = ("json", "md", "docx", "pdf")
 
@@ -629,6 +630,92 @@ def images_to_pdf(
 
 
 # --------------------------------------------------------------------- 汇总
+def localize_urls(value: Any, mapping: Dict[str, str]) -> Any:
+    """把 payload 里的远程图片地址换成同目录相对路径（JSON 也能离线看）。
+
+    ``mapping`` 形如 ``{远程URL: 相对路径}``，按 URL 长度降序替换，避免短 URL 误伤长 URL。
+    """
+    if not mapping:
+        return value
+    items = sorted(mapping.items(), key=lambda kv: len(kv[0]), reverse=True)
+    if isinstance(value, str):
+        if "http" not in value:
+            return value
+        for url, rel in items:
+            if url and url in value:
+                value = value.replace(url, rel)
+        return value
+    if isinstance(value, list):
+        return [localize_urls(item, mapping) for item in value]
+    if isinstance(value, tuple):
+        return [localize_urls(item, mapping) for item in value]
+    if isinstance(value, dict):
+        return {key: localize_urls(item, mapping) for key, item in value.items()}
+    return value
+
+
+_IMG_URL_EXT = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg")
+_URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>\\]+")
+
+
+def collect_payload_image_urls(value: Any) -> List[str]:
+    """收集 payload 里出现的所有图片 URL。
+
+    字段里既有纯 URL，也有 JSON 字符串化后的 URL 数组（如 ``imageAnswer``），
+    统一用正则从字符串里捞；只保留路径以图片扩展名结尾的（不含 HTML 正文——那部分由渲染器收集）。
+    """
+    out: List[str] = []
+    seen = set()
+
+    def scan(text: str) -> None:
+        for match in _URL_IN_TEXT.finditer(text):
+            url = match.group(0).rstrip(".,;)]}")
+            if url in seen:
+                continue
+            if urlparse(url).path.lower().endswith(_IMG_URL_EXT):
+                seen.add(url)
+                out.append(url)
+
+    def walk(node: Any) -> None:
+        if isinstance(node, str):
+            if "http" in node:
+                scan(node)
+        elif isinstance(node, dict):
+            for key, item in node.items():
+                if key == "markdown":
+                    continue
+                walk(item)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                walk(item)
+
+    walk(value)
+    return out
+
+
+def parse_download_failures(failed_lines: Iterable[str]) -> Dict[str, str]:
+    """把 ImageDownloader.failed 的 ``"<url> (<原因>)"`` 解析成 {url: 原因}。"""
+    out: Dict[str, str] = {}
+    for line in failed_lines or []:
+        text = str(line or "").strip()
+        match = re.match(r"^(https?://\S+)\s+\((.*)\)$", text)
+        if match:
+            out[match.group(1)] = match.group(2)
+    return out
+
+
+def replace_failed_images(md: str, failed: Dict[str, str]) -> str:
+    """把无法下载（平台 403/归档等）的图片引用换成人可读的缺失说明，避免留下死链。"""
+    if not failed:
+        return md
+    for url, reason in failed.items():
+        pattern = re.compile(r"!\[[^\]]*\]\(" + re.escape(url) + r"\)")
+        tail = url.split("?")[0].rsplit("/", 1)[-1]
+        note = f"（图片无法下载：{reason}；原图 {tail} 在平台侧不可用）"
+        md = pattern.sub(lambda _m, _n=note: _n, md)
+    return md
+
+
 def write_outputs(
     base: Path,
     *,

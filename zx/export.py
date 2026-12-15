@@ -46,18 +46,9 @@ from .htmlmd import html_to_markdown, IMG_MD
 TZ = timezone(timedelta(hours=8))
 ILLEGAL = re.compile(r'[\\/:*?"<>|\r\n\t]')
 
-SUBJECT_NAMES = {
-    "01": "语文",
-    "02": "数学",
-    "03": "英语",
-    "04": "物理",
-    "05": "化学",
-    "06": "生物",
-    "07": "政治",
-    "08": "历史",
-    "09": "地理",
-    "10": "技术",
-}
+# 与学情报告共用同一张学科编码表（接口实际编码：05=物理、06=化学、09=美术、
+# 12=历史、13=生物学、14=地理、27=政治、90/91/92=选修），见 zx/report_types.py。
+from .report_types import SUBJECT_NAMES  # noqa: E402,F401
 
 EXT_BY_TYPE = {
     "image/jpeg": ".jpg",

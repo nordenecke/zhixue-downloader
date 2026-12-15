@@ -1005,7 +1005,7 @@ class App(tk.Tk):
                 key=lambda x: -(x.get("examCreateDateTime") or x.get("generateTime") or 0),
             )
             self.report_rows = items
-            counter = collections.Counter(rt.label(rt.kind_of(x)) or x.get("_source") for x in items)
+            counter = collections.Counter(rt.badge(rt.kind_of(x)) or x.get("_source") for x in items)
             detail = "、".join(f"{k} {v}" for k, v in counter.most_common())
             self.log(f"学情报告：{len(items)} 条（近 {years} 学年）｜{detail}")
             self.fill_report_tree()
@@ -1023,7 +1023,7 @@ class App(tk.Tk):
             is_hw = self._report_is_homework(item)
             from zx import report_types as rt
 
-            kind_label = rt.label(rt.kind_of(item)) or ("作业报告" if is_hw else "考试报告")
+            kind_label = rt.badge(rt.kind_of(item)) or ("作业报告" if is_hw else "考试报告")
             date_text = ms_to_text(item.get("examCreateDateTime")) if item.get("_source") != "homework" else ms_to_text(item.get("generateTime"))
             name_text = item.get("examName") or item.get("homeworkName") or ""
             if item.get("newFlag"):
@@ -1041,7 +1041,7 @@ class App(tk.Tk):
             )
         from zx import report_types as rt
 
-        labels = sorted({rt.label(rt.kind_of(x)) for x in getattr(self, "report_rows", [])} - {""})
+        labels = sorted({rt.badge(rt.kind_of(x)) for x in getattr(self, "report_rows", [])} - {""})
         if hasattr(self, "report_kind_box"):
             self.report_kind_box.configure(values=[ALL_VALUE] + labels)
         self.apply_report_filter()
@@ -1054,7 +1054,7 @@ class App(tk.Tk):
         kept = 0
         for iid in self.report_tree.all_iids():
             item = self.report_tree.payload(iid) or {}
-            label = rt.label(rt.kind_of(item))
+            label = rt.badge(rt.kind_of(item))
             ok_kind = kind == ALL_VALUE or kind == label
             ok_kw = not keyword or keyword in str(item.get("examName") or item.get("homeworkName") or "").lower()
             if ok_kind and ok_kw:

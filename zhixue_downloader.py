@@ -565,6 +565,7 @@ def export_options(cfg: Config, args: argparse.Namespace) -> ExportOptions:
         tree=not getattr(args, "no_tree", False),
         grade=str(cfg.get("grade_label") or ""),
         region=str(cfg.get("region_label") or ""),
+        duplicate=str(getattr(args, "duplicate", None) or cfg.get("duplicate_policy") or "overwrite"),
     )
 
 
@@ -718,6 +719,9 @@ def read_ids(source: str) -> List[Dict[str, str]]:
         parts = re.split(r"[\s,:]+", line)
         if len(parts) >= 2:
             out.append({"examId": parts[0], "paperId": parts[1]})
+        elif parts and parts[0]:
+            # 兼容「每行一个 id」的清单（如 reports --json 导出的 examId 列表）
+            out.append({"examId": parts[0], "paperId": ""})
     return out
 
 
@@ -1074,7 +1078,8 @@ def report_rows(cfg: Config, args: argparse.Namespace) -> List[Dict[str, Any]]:
                 "shortId": exam_id[:8],
                 "date": format_time(item.get("examCreateDateTime")),
                 "reportType": "exam",
-                "kind": rt.label(rt.kind_of(item)) or item.get("examTypeName") or "考试报告",
+                "kind": rt.badge(rt.kind_of(item)) or item.get("examTypeName") or "考试报告",
+                "subkind": rt.label(rt.kind_of(item)),
                 "name": item.get("examName") or "",
                 "score": item.get("score") if item.get("score") is not None else "",
                 "new": bool(item.get("newFlag")),
@@ -1100,7 +1105,8 @@ def report_rows(cfg: Config, args: argparse.Namespace) -> List[Dict[str, Any]]:
                          if item.get("generateTime") and not str(item.get("generateTime")).isdigit()
                          else format_time(item.get("generateTime"))),
                         "reportType": "homework",
-                        "kind": rt.label(rt.kind_of(item)) or "作业报告",
+                        "kind": rt.badge(rt.kind_of(item)) or "作业报告",
+                        "subkind": rt.label(rt.kind_of(item)),
                         "name": item.get("homeworkName") or "",
                         "score": "",
                         "new": bool(item.get("newFlag")),
@@ -1188,9 +1194,17 @@ def cmd_export_reports(cfg: Config, args: argparse.Namespace) -> int:
     options = export_options(cfg, args)
     if getattr(args, "topics", True) is False:
         options = replace(options, include_topics=False) if False else options
+    thr = Throttle.from_config(cfg)
+    if getattr(args, "rate_min", None) is not None:
+        thr.min_delay = max(0.0, float(args.rate_min))
+    if getattr(args, "rate_max", None) is not None:
+        thr.max_delay = max(thr.min_delay, float(args.rate_max))
+    if getattr(args, "concurrency", None) is not None:
+        thr.concurrency = max(1, int(args.concurrency))
+    thr.__post_init__()
     client = ReportClient(
         cfg.token,
-        throttle=Throttle.from_config(cfg),
+        throttle=thr,
         student_id=str(cfg.get("student_id") or ""),
         school_id=str(cfg.get("school_id") or ""),
         clazz_id=str(cfg.get("clazz_id") or ""),
@@ -1205,12 +1219,40 @@ def cmd_export_reports(cfg: Config, args: argparse.Namespace) -> int:
         try:
             raw = row.get("raw") or row
             if raw.get("_source") == "homework":
+                from zx.homework_report import homework_folder
+
+                target = homework_folder(raw, root, options)
+            else:
+                from zx.report import report_folder
+
+                target = report_folder(
+                    root,
+                    {
+                        "date": (row.get("date") or "")[:10],
+                        "examName": name,
+                        "examId": row["examId"],
+                        "reportType": "exam",
+                    },
+                )
+            if (getattr(options, "duplicate", "overwrite") or "overwrite") == "skip" and target.is_dir() and any(target.iterdir()):
+                _log(args, f"  跳过（已存在）：{target}")
+                results.append(
+                    {
+                        "examId": row["examId"],
+                        "name": name,
+                        "folder": str(target),
+                        "files": [],
+                        "skipped": True,
+                    }
+                )
+                continue
+            if raw.get("_source") == "homework":
                 from zx.homework_report import build_homework_report, export_homework
 
                 homework = build_homework_report(
                     client,
                     raw,
-                    with_detail=bool(cfg.get("app_token")),
+                    with_detail=True,
                     log=lambda msg: _log(args, "  " + msg),
                 )
                 folder, files = export_homework(homework, root, options, log=lambda msg: _log(args, "  " + msg))
@@ -1555,6 +1597,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--no-sheets", action="store_true", help="不下载答题卡原卷")
         p.add_argument("--no-errors", action="store_true", help="不下载错题本")
         p.add_argument("--threads", type=int, help="图片并发数（默认 6）")
+        p.add_argument("--duplicate", choices=["overwrite", "skip"],
+                       help="目标目录已存在：overwrite 覆盖（默认）/ skip 跳过（默认取配置 duplicate_policy）")
         p.add_argument(
             "--math-display",
             dest="math_display",
@@ -1650,6 +1694,9 @@ def build_parser() -> argparse.ArgumentParser:
                            help="从文件/stdin 读取 examId 清单（JSON 或每行一个）")
     p_rep_exp.add_argument("--no-topics", dest="no_topics", action="store_true", help="不拉题目作答明细",
                            default=argparse.SUPPRESS)
+    p_rep_exp.add_argument("--rate-min", dest="rate_min", type=float, help="请求最小间隔秒（覆盖配置，仅本次）")
+    p_rep_exp.add_argument("--rate-max", dest="rate_max", type=float, help="请求最大间隔秒（覆盖配置，仅本次）")
+    p_rep_exp.add_argument("--concurrency", type=int, help="同时请求数（覆盖配置，仅本次）")
 
     p_lib = sub.add_parser("library", help="下载 App 试卷库（真题/模拟卷 PDF）")
     p_lib.add_argument("--harvest", metavar="CAPDIR", help="从抓包目录提取 axToken / AX-UI 并写入配置")
