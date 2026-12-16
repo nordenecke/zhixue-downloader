@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import io
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 
 class MathNormalizeTestCase(unittest.TestCase):
@@ -149,6 +151,115 @@ class ExportPaperJsonPostprocessTestCase(unittest.TestCase):
             self.assertNotIn("page-break", payload["markdown"])
             self.assertNotIn("ZX:LAND", payload["markdown"])
             self.assertTrue((folder / "paper.assets" / "img1.png").is_file())
+
+
+class ImageDownloaderCacheTestCase(unittest.TestCase):
+    """图片下载缓存：目录索引复用 + 跨报告共享下载器复制，避免重复下载/清理。"""
+
+    def _png_bytes(self) -> bytes:
+        try:
+            from PIL import Image
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest(f"Pillow 不可用：{exc}")
+        with TemporaryDirectory() as td:
+            path = Path(td) / "sample.png"
+            image = Image.new("RGBA", (60, 40), (0, 0, 0, 0))
+            for y in range(10, 30):
+                for x in range(15, 45):
+                    image.putpixel((x, y), (20, 40, 200, 255))
+            image.save(path)
+            return path.read_bytes()
+
+    def _new_downloader(self, payload: bytes):
+        from zx.export import ImageDownloader
+        from zx.throttle import Throttle
+
+        calls = []
+
+        class Response:
+            status_code = 200
+            headers = {"Content-Type": "image/png"}
+            content = payload
+
+        class Session:
+            def get(self, url, **kwargs):
+                calls.append(url)
+                return Response()
+
+        downloader = ImageDownloader(
+            threads=2,
+            throttle=Throttle(min_delay=0, max_delay=0, concurrency=1, retries=0),
+        )
+        downloader.session = Session()
+        return downloader, calls
+
+    def test_local_index_skips_second_download_and_cleanup(self):
+        png = self._png_bytes()
+        with TemporaryDirectory() as td:
+            assets = Path(td) / "report.assets"
+            url = "https://img.example/a.png"
+            first, calls1 = self._new_downloader(png)
+            mapped1 = first.download([url], assets)
+            self.assertEqual(calls1, [url])
+            self.assertTrue(mapped1[url].is_file())
+            self.assertTrue((assets / ".image_index.json").is_file())
+
+            second, calls2 = self._new_downloader(png)
+            with patch("zx.images.clean_transparent") as clean_mock:
+                mapped2 = second.download([url], assets)
+                clean_mock.assert_not_called()
+            self.assertEqual(calls2, [])
+            self.assertEqual(mapped2[url], mapped1[url])
+            self.assertEqual(mapped2[url].read_bytes(), mapped1[url].read_bytes())
+
+    def test_shared_downloader_copies_cached_file_without_redownload_or_reclean(self):
+        png = self._png_bytes()
+        import zx.images as images_mod
+
+        with TemporaryDirectory() as td:
+            dir_a = Path(td) / "a"
+            dir_b = Path(td) / "b"
+            url = "https://img.example/x.png"
+            downloader, calls = self._new_downloader(png)
+            with patch(
+                "zx.images.clean_transparent",
+                wraps=images_mod.clean_transparent,
+            ) as clean_mock:
+                mapped_a = downloader.download([url], dir_a)
+                mapped_b = downloader.download([url], dir_b)
+                self.assertEqual(calls, [url])
+                self.assertEqual(clean_mock.call_count, 1)
+            self.assertEqual(mapped_a[url].parent, dir_a)
+            self.assertEqual(mapped_b[url].parent, dir_b)
+            self.assertTrue(mapped_b[url].is_file())
+            self.assertEqual(mapped_a[url].read_bytes(), mapped_b[url].read_bytes())
+            self.assertTrue((dir_b / ".image_index.json").is_file())
+
+    def test_shared_downloader_keeps_failure_reason_for_repeated_url(self):
+        from zx import formats
+        from zx.export import ImageDownloader
+        from zx.throttle import Throttle
+
+        class Response:
+            status_code = 403
+            headers = {}
+            content = b""
+
+        class Session:
+            def get(self, url, **kwargs):
+                return Response()
+
+        with TemporaryDirectory() as td:
+            downloader = ImageDownloader(
+                threads=1,
+                throttle=Throttle(min_delay=0, max_delay=0, concurrency=1, retries=0),
+            )
+            downloader.session = Session()
+            url = "https://img.example/forbidden.png"
+            self.assertEqual(downloader.download([url], Path(td) / "a"), {})
+            self.assertEqual(downloader.download([url], Path(td) / "b"), {})
+            failed = formats.parse_download_failures(downloader.failed)
+            self.assertEqual(failed.get(url), "HTTP 403")
 
 
 if __name__ == "__main__":

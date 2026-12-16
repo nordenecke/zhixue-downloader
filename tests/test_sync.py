@@ -1790,6 +1790,41 @@ class SyncFixesTestCase(unittest.TestCase):
         self.assertTrue(args.refresh)
         self.assertFalse(zd.build_parser().parse_args(["sync"]).refresh)
 
+    def test_sync_shares_one_image_downloader_across_tasks(self):
+        import zx.sync as sync_mod
+
+        used = []
+        original_report = sync_mod.export_report
+        original_homework = sync_mod.export_homework
+        original_paper = sync_mod.export_paper
+
+        def spy_report(*args, **kwargs):
+            used.append(kwargs.get("downloader"))
+            return original_report(*args, **kwargs)
+
+        def spy_homework(*args, **kwargs):
+            used.append(kwargs.get("downloader"))
+            return original_homework(*args, **kwargs)
+
+        def spy_paper(*args, **kwargs):
+            used.append(args[4])
+            return original_paper(*args, **kwargs)
+
+        with patch.object(sync_mod, "export_report", side_effect=spy_report), patch.object(
+            sync_mod, "export_homework", side_effect=spy_homework
+        ), patch.object(sync_mod, "export_paper", side_effect=spy_paper):
+            stats = sync_user_data(
+                self.client,
+                self.report_client,
+                self.root,
+                formats=("json", "md"),
+                log=self.logs.append,
+            )
+        self.assertFalse(stats.errors, stats.errors)
+        self.assertGreaterEqual(len(used), 6)
+        self.assertIsNotNone(used[0])
+        self.assertTrue(all(item is used[0] for item in used))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -33,4 +33,5 @@ config/
 edge-profile/
 chrome-profile/
 sync/
+sync-json/
 .vscode/

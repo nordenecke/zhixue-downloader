@@ -86,6 +86,12 @@ def clean_transparent(
             info = dict(src.info)
             im = src.convert("RGBA")
 
+        # 所有像素都高于水印/透明阈值时，既没有可去的水印也没有可裁的透明边，
+        # 直接返回，省掉逐通道 mask 计算（大量不透明题图走这条快路径）。
+        alpha_min, _alpha_max = im.getchannel("A").getextrema()
+        if alpha_min > _WM_ALPHA_MAX:
+            return None
+
         im, removed = _strip_watermark(im)
         alpha = im.getchannel("A").point(lambda v: 0 if v <= alpha_floor else v)
         im.putalpha(alpha)

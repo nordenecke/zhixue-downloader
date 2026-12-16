@@ -20,6 +20,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -197,6 +199,9 @@ class ExportResult:
 class ImageDownloader:
     """线程池下载图片，按 URL 去重，按内容哈希命名。"""
 
+    INDEX_FILE = ".image_index.json"
+    INDEX_VERSION = 1
+
     def __init__(
         self,
         log: Callable[[str], None] = lambda *_: None,
@@ -219,31 +224,123 @@ class ImageDownloader:
         self.failed: List[str] = []
         self.count = 0
         self._cleaned: set = set()
+        self._clean_ok: Dict[Path, bool] = {}
         self._clean_warned = False
+        self._failure_by_url: Dict[str, str] = {}
+        self._file_lock = threading.RLock()
 
-    def _clean_file(self, path: Path) -> None:
+    def _note_failed(self, url: str, reason: str) -> None:
+        self._failure_by_url[url] = reason
+        self.failed.append(f"{url} ({reason})")
+
+    def _clean_file(self, path: Path) -> bool:
         """对下载/复用到的图片做去水印+裁剪；Pillow 不可用时只提示一次。"""
-        if path in self._cleaned:
-            return
-        self._cleaned.add(path)
-        if path.suffix.lower() not in (".png", ".gif", ".webp", ".bmp"):
-            return
-        from .images import clean_transparent, pillow_available
+        with self._file_lock:
+            if path in self._cleaned:
+                return self._clean_ok.get(path, True)
+            self._cleaned.add(path)
+            if path.suffix.lower() not in (".png", ".gif", ".webp", ".bmp"):
+                self._clean_ok[path] = True
+                return True
+            from .images import clean_transparent, pillow_available
 
-        ok, err = pillow_available()
-        if not ok:
-            if not self._clean_warned:
-                self._clean_warned = True
-                self.log(
-                    f"  [!] 图片去水印/裁剪不可用（Pillow 加载失败：{err}），"
-                    "图片将保持原样；请检查启动用的 Python 版本与 vendor/Pillow 是否匹配"
-                )
+            ok, err = pillow_available()
+            if not ok:
+                if not self._clean_warned:
+                    self._clean_warned = True
+                    self.log(
+                        f"  [!] 图片去水印/裁剪不可用（Pillow 加载失败：{err}），"
+                        "图片将保持原样；请检查启动用的 Python 版本与 vendor/Pillow 是否匹配"
+                    )
+                self._clean_ok[path] = False
+                return False
+            info = clean_transparent(path)
+            self._clean_ok[path] = True
+            if info:
+                (bw, bh), (aw, ah) = info["before"], info["after"]
+                extra = f"，去水印 {info['removed']} px" if info["removed"] else ""
+                self.log(f"  裁图：{path.name} {bw}x{bh} → {aw}x{ah}{extra}")
+            return True
+
+    @classmethod
+    def _load_index(cls, target_dir: Path) -> Dict[str, Dict[str, Any]]:
+        path = target_dir / cls.INDEX_FILE
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict) or data.get("version") != cls.INDEX_VERSION:
+            return {}
+        raw = data.get("urls")
+        out: Dict[str, Dict[str, Any]] = {}
+        if not isinstance(raw, dict):
+            return out
+        for url, entry in raw.items():
+            if isinstance(entry, str):
+                name, cleaned = entry, False
+            elif isinstance(entry, dict):
+                name = str(entry.get("file") or "")
+                cleaned = bool(entry.get("cleaned"))
+            else:
+                continue
+            if url and name and Path(name).name == name:
+                out[str(url)] = {"file": name, "cleaned": cleaned}
+        return out
+
+    @classmethod
+    def _save_index(cls, target_dir: Path, index: Dict[str, Dict[str, Any]]) -> None:
+        if not index:
             return
-        info = clean_transparent(path)
-        if info:
-            (bw, bh), (aw, ah) = info["before"], info["after"]
-            extra = f"，去水印 {info['removed']} px" if info["removed"] else ""
-            self.log(f"  裁图：{path.name} {bw}x{bh} → {aw}x{ah}{extra}")
+        path = target_dir / cls.INDEX_FILE
+        payload = json.dumps(
+            {"version": cls.INDEX_VERSION, "urls": index},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        try:
+            if path.is_file() and path.read_text(encoding="utf-8") == payload:
+                return
+        except OSError:
+            pass
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            pass
+
+    def _materialize(
+        self,
+        url: str,
+        cached: Path,
+        target_dir: Path,
+        index: Dict[str, Dict[str, Any]],
+    ) -> Optional[Path]:
+        """把共享缓存里的图片落到当前目录（同目录直接复用，跨目录复制）。"""
+        with self._file_lock:
+            if not cached.is_file():
+                return None
+            cleaned = self._clean_ok.get(cached, False)
+            if cached.parent == target_dir:
+                if not cleaned:
+                    cleaned = self._clean_file(cached)
+                index[url] = {"file": cached.name, "cleaned": bool(cleaned)}
+                return cached
+            target_dir.mkdir(parents=True, exist_ok=True)
+            dest = target_dir / cached.name
+            if not dest.exists():
+                try:
+                    shutil.copy2(cached, dest)
+                except OSError:
+                    return None
+            if not cleaned:
+                cleaned = self._clean_file(dest)
+            else:
+                self._cleaned.add(dest)
+                self._clean_ok[dest] = True
+            index[url] = {"file": dest.name, "cleaned": bool(cleaned)}
+            return dest
 
     def _fetch(self, url: str, target_dir: Path, index: int) -> Optional[Path]:
         def once() -> requests.Response:
@@ -262,17 +359,17 @@ class ImageDownloader:
         try:
             response = self.throttle.call(once)
         except RiskStop as exc:
-            self.failed.append(f"{url} ({exc})")
+            self._note_failed(url, str(exc))
             return None
         except (TransientError, requests.RequestException) as exc:
-            self.failed.append(f"{url} ({exc.__class__.__name__}: {exc})")
+            self._note_failed(url, f"{exc.__class__.__name__}: {exc}")
             return None
         if response.status_code != 200:
-            self.failed.append(f"{url} (HTTP {response.status_code})")
+            self._note_failed(url, f"HTTP {response.status_code}")
             return None
         body = response.content
         if not body:
-            self.failed.append(f"{url} (空内容)")
+            self._note_failed(url, "空内容")
             return None
         content_type = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         ext = EXT_BY_TYPE.get(content_type)
@@ -280,24 +377,29 @@ class ImageDownloader:
             suffix = Path(urlparse(url).path).suffix.lower()
             ext = suffix if suffix in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp") else ".jpg"
         digest = hashlib.sha1(body).hexdigest()[:10]
-        target_dir.mkdir(parents=True, exist_ok=True)
-        # 同一张图被多个字段引用时只存一份
-        reuse = next(target_dir.glob(f"img_*_{digest}{ext}"), None)
-        if reuse is not None:
-            # 复用的旧文件也必须补做去水印/裁剪（旧版本可能没清理过）
-            self._clean_file(reuse)
-            return reuse
-        path = target_dir / f"img_{index:03d}_{digest}{ext}"
-        path.write_bytes(body)
-        # 题图/图标常见「大画布 + 水印底纹 + 小内容」：先去掉半透明水印，再裁透明边
-        self._clean_file(path)
-        return path
+        with self._file_lock:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            # 同一张图被多个字段引用时只存一份
+            reuse = next(target_dir.glob(f"img_*_{digest}{ext}"), None)
+            if reuse is not None:
+                # 复用的旧文件也必须补做去水印/裁剪（旧版本可能没清理过）
+                self._clean_file(reuse)
+                return reuse
+            path = target_dir / f"img_{index:03d}_{digest}{ext}"
+            path.write_bytes(body)
+            # 题图/图标常见「大画布 + 水印底纹 + 小内容」：先去掉半透明水印，再裁透明边
+            self._clean_file(path)
+            return path
 
     def download(self, urls: Iterable[str], target_dir: Path) -> Dict[str, Path]:
         """下载一组 URL，返回 {url: 本地路径}（失败的 URL 不在结果里）。"""
+        target_dir = Path(target_dir)
         results: Dict[str, Path] = {}
         todo: List[str] = []
         seen = set()
+        index = self._load_index(target_dir)
+        index_dirty = False
+        reused = 0
         for url in urls:
             if not url or url in seen:
                 continue
@@ -305,10 +407,43 @@ class ImageDownloader:
             if url in self._cache:
                 cached = self._cache[url]
                 if cached:
-                    results[url] = cached
+                    local = self._materialize(url, cached, target_dir, index)
+                    if local is not None:
+                        results[url] = local
+                        reused += 1
+                        index_dirty = True
+                        continue
+                    self._cache.pop(url, None)
+                else:
+                    reason = self._failure_by_url.get(url)
+                    if reason:
+                        self._note_failed(url, reason)
+                    continue
+            entry = index.get(url)
+            if entry:
+                cached_path = target_dir / entry["file"]
+                if cached_path.is_file():
+                    cleaned = bool(entry.get("cleaned"))
+                    if not cleaned:
+                        cleaned = self._clean_file(cached_path)
+                        entry["cleaned"] = bool(cleaned)
+                        index_dirty = True
+                    else:
+                        self._cleaned.add(cached_path)
+                        self._clean_ok[cached_path] = True
+                    self._cache[url] = cached_path
+                    results[url] = cached_path
+                    reused += 1
+                    continue
+                index.pop(url, None)
+                index_dirty = True
             else:
                 todo.append(url)
+                continue
+            todo.append(url)
         if not todo:
+            if index_dirty:
+                self._save_index(target_dir, index)
             return results
         total = len(todo)
         step = max(5, total // 10)
@@ -328,7 +463,7 @@ class ImageDownloader:
                     path = future.result()
                 except Exception as exc:  # noqa: BLE001
                     path = None
-                    self.failed.append(f"{url} ({exc})")
+                    self._note_failed(url, str(exc))
                 self._cache[url] = path
                 if path:
                     results[url] = path
@@ -337,6 +472,21 @@ class ImageDownloader:
                     self.log(f"  图片下载：{finished}/{total}")
         if finished < total:
             self.log(f"  图片下载已停止：{finished}/{total}")
+        for url, path in results.items():
+            try:
+                local = path.relative_to(target_dir).as_posix()
+            except ValueError:
+                continue
+            if "/" in local:
+                continue
+            entry = {"file": path.name, "cleaned": bool(self._clean_ok.get(path, False))}
+            if index.get(url) != entry:
+                index[url] = entry
+                index_dirty = True
+        if index_dirty:
+            self._save_index(target_dir, index)
+        if reused:
+            self.log(f"  图片复用：{reused} 张（跳过下载/清理）")
         return results
 
 

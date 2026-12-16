@@ -343,6 +343,7 @@ def export_homework(
     root: Any,
     options: Any,
     log: Optional[Any] = None,
+    downloader: Optional[Any] = None,
 ) -> Any:
     """落盘：目录与格式跟随其它报告的选项（目录树 / md / json / docx / pdf）。"""
     from pathlib import Path as _Path
@@ -366,11 +367,15 @@ def export_homework(
     failed: Dict[str, str] = {}
     all_urls = list(dict.fromkeys(list(images) + fmt.collect_payload_image_urls(report)))
     if getattr(options, "images", True) and all_urls:
-        pool = ImageDownloader(log=log or (lambda *_: None), threads=getattr(options, "threads", 6))
+        pool = downloader or ImageDownloader(
+            log=log or (lambda *_: None), threads=getattr(options, "threads", 6)
+        )
         assets = target / "paper.assets"
         assets.mkdir(parents=True, exist_ok=True)
         mapping = pool.download(all_urls, assets)
         failed = fmt.parse_download_failures(pool.failed)
+        allowed = set(all_urls)
+        failed = {url: reason for url, reason in failed.items() if url in allowed}
         for url, path in mapping.items():
             md_text = md_text.replace(url, f"paper.assets/{path.name}")
             local_map[url] = f"paper.assets/{path.name}"

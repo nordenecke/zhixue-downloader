@@ -1317,6 +1317,9 @@ class _Syncer:
             duplicate="overwrite",
         )
         self._report_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        # 整个同步运行共用一个图片下载器：同一 URL 只下载/清理一次，
+        # 后续报告直接复制已处理好的本地文件，避免重复网络请求与去水印裁剪。
+        self.image_downloader = ImageDownloader(log=self.log, threads=self.threads)
 
     # ------------------------------------------------------------ 界面进度
     def _progress(self, done: int, total: int) -> None:
@@ -1426,7 +1429,11 @@ class _Syncer:
             report_payload["syncSubject"] = task.subject
             report_payload["syncYear"] = task.year
             target, _files = export_homework(
-                report_payload, base, self.report_options, log=self.log
+                report_payload,
+                base,
+                self.report_options,
+                log=self.log,
+                downloader=self.image_downloader,
             )
             folder = Path(target)
             actual = tuple(
@@ -1444,7 +1451,11 @@ class _Syncer:
                 raise RuntimeError(f"报告中没有找到「{task.subject}」学科的试卷")
             report_payload = _subject_report(report, task.subject, papers, task.year)
             result = export_report(
-                report_payload, base, self.report_options, log=self.log
+                report_payload,
+                base,
+                self.report_options,
+                log=self.log,
+                downloader=self.image_downloader,
             )
             folder = Path(result.folder)
             actual = tuple(
@@ -1559,13 +1570,12 @@ class _Syncer:
         if not folder_rel:
             raise RuntimeError(f"错题本目录不在同步根目录内：{folder}")
         proxy = _ErrorBookProxy(self.client, topics)
-        downloader = ImageDownloader(log=self.log, threads=self.threads)
         export_paper(
             proxy,
             exam,
             paper,
             folder,
-            downloader,
+            self.image_downloader,
             self.error_options,
             self.log,
         )

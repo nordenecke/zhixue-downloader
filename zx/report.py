@@ -1045,6 +1045,7 @@ def export_report(
     options: ExportOptions,
     *,
     log: Callable[[str], None] = lambda *_: None,
+    downloader: Optional[ImageDownloader] = None,
 ) -> ReportResult:
     """把一份报告写盘：``<root>/<类型>/<日期>/<考试名>/``。"""
     root, note = resolve_root(Path(root))
@@ -1065,10 +1066,13 @@ def export_report(
     rel_dir = assets.name  # report.assets/，与 md 同目录，相对引用
     all_urls = list(dict.fromkeys(list(image_urls) + fmt.collect_payload_image_urls(report)))
     if options.images and all_urls:
-        downloader = ImageDownloader(log=log, threads=options.threads)
-        mapping = downloader.download(all_urls, assets)
-        result.images = downloader.count
-        failed = fmt.parse_download_failures(downloader.failed)
+        pool = downloader or ImageDownloader(log=log, threads=options.threads)
+        mapping = pool.download(all_urls, assets)
+        result.images = len(mapping)
+        failed = fmt.parse_download_failures(pool.failed)
+        # 共享下载器会累积多个报告的失败记录，这里只保留本报告的 URL。
+        allowed = set(all_urls)
+        failed = {url: reason for url, reason in failed.items() if url in allowed}
     if mapping:
         for url, path in mapping.items():
             md = md.replace(f"]({url})", f"]({rel_dir}/{path.name})")
