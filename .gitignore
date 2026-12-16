@@ -32,3 +32,5 @@ vendor/
 config/
 edge-profile/
 chrome-profile/
+sync/
+.vscode/
