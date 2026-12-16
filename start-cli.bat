@@ -4,13 +4,17 @@ for %%I in ("%~dp0.") do set "HERE=%%~fI"
 cd /d "%HERE%"
 set "PYTHONPATH=%HERE%\vendor;%PYTHONPATH%"
 
-rem choose a Python that can actually import bundled requests + Pillow
+rem Pick a Python that can import both bundled requests and bundled Pillow.
 set "PY="
 set "PY_REQ="
+call :probe_py "py -3.14"
 call :probe_py "py -3.13"
 call :probe_py "py -3.12"
+call :probe_py "py -3.11"
+call :probe_py "py -3.10"
 call :probe_py "py -3"
 call :probe_py "python"
+call :probe_py "python3"
 if not defined PY set "PY=%PY_REQ%"
 if not defined PY (
   where py >nul 2>&1 && set "PY=py -3"
@@ -26,14 +30,10 @@ if not defined PY (
   pause
   exit /b 1
 )
-rem Pillow must match the Python ABI, otherwise image watermark/crop cleanup is skipped
+
 %PY% -c "from PIL import Image" >nul 2>&1
-if not "%errorlevel%"=="0" (
-  echo.
-  echo [!] This Python cannot load bundled Pillow (image cleanup will be skipped).
-  echo     Install a matching Python or run install-deps.bat to reinstall deps.
-  echo.
-)
+if errorlevel 1 call :warn_pillow
+
 rem self-heal: charset_normalizer's compiled ext can crash the interpreter (0xC0000005)
 %PY% -c "import requests" >nul 2>&1
 if "%errorlevel%"=="0" goto zx_deps_ok
@@ -44,8 +44,8 @@ if exist "%HERE%\vendor\charset_normalizer" (
 )
 if "%errorlevel%"=="0" goto zx_deps_ok
 echo.
-echo [!] requests still fails: Python version likely incompatible with bundled deps.
-echo     Install Python 3.12 or 3.13, or run install-deps.bat to reinstall deps.
+echo [!] requests still fails: Python version is probably incompatible with bundled deps.
+echo     Install a matching Python or run install-deps.bat to reinstall dependencies.
 echo.
 :zx_deps_ok
 
@@ -59,11 +59,17 @@ exit /b 0
 
 :probe_py
 if defined PY goto :eof
-if defined PY_REQ goto :eof
 %~1 -c "import requests" >nul 2>&1
 if errorlevel 1 goto :eof
-set "PY_REQ=%~1"
+if not defined PY_REQ set "PY_REQ=%~1"
 %~1 -c "from PIL import Image" >nul 2>&1
 if errorlevel 1 goto :eof
 set "PY=%~1"
+goto :eof
+
+:warn_pillow
+echo.
+echo [!] This Python cannot load bundled Pillow (image cleanup will be skipped).
+echo     Install a matching Python or run install-deps.bat to reinstall dependencies.
+echo.
 goto :eof
