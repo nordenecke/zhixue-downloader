@@ -4,16 +4,16 @@ for %%I in ("%~dp0.") do set "HERE=%%~fI"
 cd /d "%HERE%"
 set "PYTHONPATH=%HERE%\vendor;%PYTHONPATH%"
 
-rem prefer 3.13/3.12 (binary wheels are stable there); fall back to whatever py -3 gives
+rem choose a Python that can actually import bundled requests + Pillow
 set "PY="
-where py >nul 2>&1 && (
-  py -3.13 -c "import sys" >nul 2>&1
-  if not errorlevel 1 set "PY=py -3.13"
-  if not defined PY (
-    py -3.12 -c "import sys" >nul 2>&1
-    if not errorlevel 1 set "PY=py -3.12"
-  )
-  if not defined PY set "PY=py -3"
+set "PY_REQ="
+call :probe_py "py -3.13"
+call :probe_py "py -3.12"
+call :probe_py "py -3"
+call :probe_py "python"
+if not defined PY set "PY=%PY_REQ%"
+if not defined PY (
+  where py >nul 2>&1 && set "PY=py -3"
 )
 if not defined PY (
   where python >nul 2>&1 && set "PY=python"
@@ -26,12 +26,12 @@ if not defined PY (
   pause
   exit /b 1
 )
-rem very new Python (>=3.14) may not have ready binary wheels yet: warn, do not block
-%PY% -c "import sys;v=sys.version_info;sys.exit(1 if (v[0]==3 and v[1]>=14) else 0)" >nul 2>&1
+rem Pillow must match the Python ABI, otherwise image watermark/crop cleanup is skipped
+%PY% -c "from PIL import Image" >nul 2>&1
 if not "%errorlevel%"=="0" (
   echo.
-  echo [!] Detected Python 3.14+. Some binary deps have no wheel yet.
-  echo     If requests / PyMuPDF fail later, install Python 3.12 or 3.13.
+  echo [!] This Python cannot load bundled Pillow (image cleanup will be skipped).
+  echo     Install a matching Python or run install-deps.bat to reinstall deps.
   echo.
 )
 rem self-heal: charset_normalizer's compiled ext can crash the interpreter (0xC0000005)
@@ -55,3 +55,15 @@ if "%~1"=="" (
   %PY% "%HERE%\zhixue_downloader.py" %*
 )
 pause
+exit /b 0
+
+:probe_py
+if defined PY goto :eof
+if defined PY_REQ goto :eof
+%~1 -c "import requests" >nul 2>&1
+if errorlevel 1 goto :eof
+set "PY_REQ=%~1"
+%~1 -c "from PIL import Image" >nul 2>&1
+if errorlevel 1 goto :eof
+set "PY=%~1"
+goto :eof

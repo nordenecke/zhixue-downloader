@@ -49,6 +49,12 @@ from .throttle import RiskStop
 
 SYNC_STATE_NAME = ".sync_state.json"
 STATE_VERSION = 2
+PLAN_CACHE_NAME = ".sync_plan_cache.json"
+PLAN_CACHE_VERSION = 1
+PLAN_CACHE_TTL = 600.0
+# 导出管线版本：公式规范化 / 图片去水印裁剪 / JSON 本地化等后处理升级后递增，
+# 旧状态里的条目会被视为需要重新导出（避免旧版本导出的问题文件被当成「未变化」跳过）。
+PIPELINE_VERSION = 1
 REPORT_DIR = "学情报告"
 ERRORBOOK_DIR = "错题本"
 SUPPORTED_FORMATS = ("json", "md", "docx", "pdf")
@@ -238,6 +244,10 @@ def _homework_subject(item: Dict[str, Any], report: Optional[Dict[str, Any]] = N
 
 
 def _paper_matches(paper: Dict[str, Any], subject: str, code: str) -> bool:
+    # 报告主数据接口失败时 build_report 会生成无学科的占位 paper，它应归入本次
+    # 按学科列表拉到的任务学科，而不是让同步任务反复失败。
+    if paper.get("noMainData") or paper.get("_noMain"):
+        return True
     pcode = _normalize_code(paper.get("subjectCode"))
     if code and pcode and pcode == code:
         return True
@@ -261,6 +271,9 @@ def _subject_report(
     prepared: List[Dict[str, Any]] = []
     for paper in papers:
         clone = dict(paper)
+        if paper.get("noMainData") or paper.get("_noMain"):
+            clone["subjectName"] = subject
+            clone["subjectCode"] = ""
         clone["syncSubject"] = subject
         clone["syncYear"] = year
         prepared.append(clone)
@@ -283,6 +296,10 @@ def _normalize_year(raw: Any) -> Optional[AcademicYear]:
         code = str(raw.get("code") or raw.get("name") or "").strip()
         begin = _parse_ms(raw.get("begin_ms") or raw.get("beginTime") or raw.get("start") or 0)
         end = _parse_ms(raw.get("end_ms") or raw.get("endTime") or raw.get("end") or 0)
+    elif isinstance(raw, str):
+        code = raw.strip()
+        begin = 0
+        end = 0
     else:
         code = str(getattr(raw, "code", "") or getattr(raw, "name", "") or "").strip()
         begin = _parse_ms(getattr(raw, "begin_ms", 0) or 0)
@@ -458,7 +475,12 @@ def _resolve_rel(root: Path, rel: str) -> Optional[Path]:
 
 
 def _report_unchanged(root: Path, old: Dict[str, Any], fingerprint: str, formats: Sequence[str]) -> bool:
-    if not old or old.get("kind") != "report" or old.get("fingerprint") != fingerprint:
+    if (
+        not old
+        or old.get("kind") != "report"
+        or old.get("fingerprint") != fingerprint
+        or old.get("pipeline") != PIPELINE_VERSION
+    ):
         return False
     outputs = old.get("outputs")
     if not isinstance(outputs, list) or not outputs:
@@ -477,7 +499,12 @@ def _report_unchanged(root: Path, old: Dict[str, Any], fingerprint: str, formats
 def _errorbook_unchanged(
     root: Path, old: Dict[str, Any], fingerprint: str, formats: Sequence[str]
 ) -> bool:
-    if not old or old.get("kind") != "errorbook" or old.get("fingerprint") != fingerprint:
+    if (
+        not old
+        or old.get("kind") != "errorbook"
+        or old.get("fingerprint") != fingerprint
+        or old.get("pipeline") != PIPELINE_VERSION
+    ):
         return False
     status = old.get("status")
     if status == "empty":
@@ -557,6 +584,210 @@ def _make_subject_plan(
     return plan
 
 
+class _PlanCache:
+    """列表扫描结果缓存：即时重复同步 / 重新确认范围时避免重复拉列表。"""
+
+    def __init__(
+        self,
+        root: Path,
+        values: Optional[Dict[str, Any]],
+        ttl: float,
+        log: Callable[[str], None],
+    ) -> None:
+        self.path = root / PLAN_CACHE_NAME
+        self.values: Dict[str, Any] = dict(values or {})
+        self.ttl = float(ttl)
+        self.log = log
+        self.dirty = False
+
+    @classmethod
+    def load(
+        cls, root: Path, ttl: float, log: Callable[[str], None]
+    ) -> Optional["_PlanCache"]:
+        path = root / PLAN_CACHE_NAME
+        if not path.is_file():
+            return None
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict) or raw.get("version") != PLAN_CACHE_VERSION:
+            return None
+        values = raw.get("values")
+        if not isinstance(values, dict):
+            return None
+        try:
+            saved_at = float(raw.get("savedAt") or 0)
+        except (TypeError, ValueError):
+            return None
+        age = max(0.0, time.time() - saved_at)
+        if ttl is not None and ttl >= 0 and age > ttl:
+            return None
+        log(
+            f"使用列表缓存（{int(age)} 秒前拉取，有效期 {int(ttl)} 秒）；"
+            "如需最新列表请刷新列表"
+        )
+        return cls(root, values, ttl, log)
+
+    @classmethod
+    def fresh(cls, root: Path, ttl: float, log: Callable[[str], None]) -> "_PlanCache":
+        return cls(root, None, ttl, log)
+
+    @staticmethod
+    def _key(key: Any) -> str:
+        return json.dumps(key, ensure_ascii=False, sort_keys=True, default=str)
+
+    def call(self, key: Any, fn: Callable[[], Any]) -> Any:
+        encoded = self._key(key)
+        entry = self.values.get(encoded)
+        if isinstance(entry, dict) and entry.get("ok"):
+            return entry.get("value")
+        try:
+            value = fn()
+        except (AuthError, RiskStop):
+            raise
+        except Exception:
+            # 失败结果不写入缓存：一次网络抖动不能污染整个 TTL。
+            raise
+        self.values[encoded] = {"ok": True, "value": value}
+        self.dirty = True
+        return value
+
+    def save(self) -> None:
+        if not self.dirty:
+            return
+        payload = {
+            "version": PLAN_CACHE_VERSION,
+            "savedAt": time.time(),
+            "savedAtText": now_iso(),
+            "values": self.values,
+        }
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8"
+            )
+            os.replace(tmp, self.path)
+            self.dirty = False
+        except OSError as exc:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            self.log(f"⚠ 写入列表缓存失败：{exc}")
+
+
+class _CachedReportClient:
+    """只代理范围扫描会用到的读取接口，并把结果 / 异常记入计划缓存。"""
+
+    def __init__(self, inner: Any, cache: _PlanCache) -> None:
+        self.inner = inner
+        self.cache = cache
+
+    def subjects(self) -> Any:
+        return self.cache.call(("subjects",), self.inner.subjects)
+
+    def list_reports(
+        self,
+        report_type: str = "exam",
+        years: int = 3,
+        keyword: str = "",
+        subject: str = "",
+        limit: int = 0,
+        year_bounds: Any = None,
+        progress: Any = None,
+        subject_code: str = "",
+    ) -> Any:
+        windows = tuple(
+            (int(item[0]), int(item[1])) for item in (year_bounds or [])
+        )
+        key = (
+            "list_reports",
+            report_type,
+            keyword,
+            subject,
+            int(limit or 0),
+            windows,
+            _normalize_code(subject_code),
+        )
+        return self.cache.call(
+            key,
+            lambda: self.inner.list_reports(
+                report_type,
+                years=years,
+                keyword=keyword,
+                subject=subject,
+                limit=limit,
+                year_bounds=year_bounds,
+                progress=progress,
+                subject_code=subject_code,
+            ),
+        )
+
+    def homework_list(
+        self,
+        years: int = 1,
+        year_bounds: Any = None,
+        progress: Any = None,
+    ) -> Any:
+        windows = tuple(
+            (int(item[0]), int(item[1])) for item in (year_bounds or [])
+        )
+        key = ("homework_list", windows)
+        return self.cache.call(
+            key,
+            lambda: self.inner.homework_list(
+                years=years, year_bounds=year_bounds, progress=progress
+            ),
+        )
+
+
+class _CachedZhixueClient:
+    def __init__(self, inner: Any, cache: _PlanCache) -> None:
+        self.inner = inner
+        self.cache = cache
+
+    def academic_years(self) -> Any:
+        def fetch() -> List[Dict[str, Any]]:
+            raw = self.inner.academic_years() or []
+            items: List[Dict[str, Any]] = []
+            for entry in raw:
+                if isinstance(entry, dict):
+                    code = str(entry.get("code") or entry.get("name") or "")
+                    begin = int(entry.get("begin_ms") or 0)
+                    end = int(entry.get("end_ms") or 0)
+                    name = str(entry.get("name") or code)
+                else:
+                    code = str(getattr(entry, "code", "") or getattr(entry, "name", "") or "")
+                    begin = int(getattr(entry, "begin_ms", 0) or 0)
+                    end = int(getattr(entry, "end_ms", 0) or 0)
+                    name = str(getattr(entry, "name", "") or code)
+                items.append(
+                    {"code": code, "name": name, "begin_ms": begin, "end_ms": end}
+                )
+            return items
+
+        return self.cache.call(("academic_years",), fetch)
+
+    def exams(self, years: Any = None) -> Any:
+        chosen = list(years) if years else None
+        year_key = tuple(
+            (
+                str(getattr(item, "code", "")),
+                int(getattr(item, "begin_ms", 0) or 0),
+                int(getattr(item, "end_ms", 0) or 0),
+            )
+            for item in (chosen or [])
+        )
+        key = ("exams", year_key)
+        return self.cache.call(key, lambda: self.inner.exams(years=chosen))
+
+    def papers(self, exam_id: str) -> Any:
+        key = ("papers", str(exam_id))
+        return self.cache.call(key, lambda: self.inner.papers(exam_id))
+
+
 def build_sync_plan(
     client: Any,
     report_client: Any,
@@ -566,6 +797,9 @@ def build_sync_plan(
     log: Callable[[str], None] = lambda *_: None,
     status: Optional[Callable[[str], None]] = None,
     should_stop: Optional[Callable[[], bool]] = None,
+    use_cache: bool = False,
+    refresh: bool = False,
+    cache_ttl: float = PLAN_CACHE_TTL,
 ) -> SyncPlan:
     """实际拉取一次列表，生成「学科 + 学年 + 份数」的同步计划及状态。"""
     fmt_list = normalize_formats(formats)
@@ -578,6 +812,15 @@ def build_sync_plan(
     if note:
         log(note.splitlines()[0])
     root_path = Path(resolved)
+
+    cache: Optional[_PlanCache] = None
+    if use_cache:
+        if not refresh:
+            cache = _PlanCache.load(root_path, cache_ttl, log)
+        if cache is None:
+            cache = _PlanCache.fresh(root_path, cache_ttl, log)
+        report_client = _CachedReportClient(report_client, cache)
+        client = _CachedZhixueClient(client, cache)
 
     years = _resolve_years(client, log)
     windows = [(year.begin_ms, year.end_ms) for year in years]
@@ -804,6 +1047,8 @@ def build_sync_plan(
         sp.status = status
         sp.note = note_text
     plan.subjects = ordered
+    if cache is not None:
+        cache.save()
     return plan
 
 
@@ -870,6 +1115,18 @@ def unknown_subjects(plan: SyncPlan, requested: Iterable[str]) -> List[str]:
 
 def default_selected_subjects(plan: SyncPlan) -> List[str]:
     return select_subjects(plan, None, full=False)
+
+
+def subject_picker_rows(plan: SyncPlan) -> List[Tuple[str, bool, bool]]:
+    """确认框的学科勾选行：(学科名, 是否可选, 默认是否勾选)。
+
+    默认一律不勾选，避免用户只是打开确认框、没勾选某学科却仍被同步；
+    已完成的学科自动跳过、不可勾选。
+    """
+    return [
+        (sp.name, sp.status != "completed", False)
+        for sp in plan.subjects
+    ]
 
 
 def estimate_eta(elapsed: float, done: int, total: int) -> Optional[float]:
@@ -1236,6 +1493,7 @@ class _Syncer:
             "year": task.year,
             "fingerprint": task.fingerprint,
             "formats": list(self.formats),
+            "pipeline": PIPELINE_VERSION,
             "outputs": outputs,
             "updatedAt": now_iso(),
         }
@@ -1284,6 +1542,7 @@ class _Syncer:
                 "kind": "errorbook",
                 "fingerprint": task.fingerprint,
                 "status": "empty",
+                "pipeline": PIPELINE_VERSION,
                 "folder": "",
                 "formats": [],
                 "subject": subject,
@@ -1323,6 +1582,7 @@ class _Syncer:
             "kind": "errorbook",
             "fingerprint": task.fingerprint,
             "status": "ok",
+            "pipeline": PIPELINE_VERSION,
             "folder": folder_rel,
             "formats": list(self.formats if complete else actual),
             "subject": subject,

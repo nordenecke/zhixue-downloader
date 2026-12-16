@@ -48,19 +48,26 @@ BLANK_LINES = re.compile(r"\n{3,}")
 # （旧实现用「长度 > 120 就当纯文本」，于是 \begin{cases} 这类长公式直接丢了 $…$ 包裹，
 #  Typora/VSCode 里就原样显示 \frac、\overrightarrow。）
 _MATH_SIGNALS = re.compile(r"\\[A-Za-z]+|\\begin\{|\^\{|_\{|\\frac|\\sqrt")
+_CJK = re.compile(r"[\u3400-\u9fff]")
+_MATH_SYMBOL = re.compile(r"[A-Za-z0-9=+\-*/<>≤≥≠±×÷()\[\]{}^_.]")
 
 
 def _looks_like_math(text: str) -> bool:
-    if not text or len(text) > 800:
+    if not text or len(text) > 4000:
         return False
-    return bool(_MATH_SIGNALS.search(text))
+    if _MATH_SIGNALS.search(text):
+        return True
+    # data-latex 里很多是短公式：{S_1}、F = ma、ε=hν、7.9 —— 没有反斜杠但不是中文 OCR 文字。
+    if _CJK.search(text):
+        return False
+    return bool(_MATH_SYMBOL.search(text))
 
 
 def latex_from_img(attrs: dict) -> str:
     raw = attrs.get("data-latex") or ""
     if not raw:
         return ""
-    text = unquote(raw)
+    text = unescape(unquote(raw))
     if not text:
         return ""
     text = re.sub(r"\s+", " ", text).strip()
@@ -306,24 +313,44 @@ def html_to_markdown(
 
 # 站点把一条公式拆成多个 span，转出来会变成「$a$$b$」「$ a $$ b $」这类畸形，
 # Typora/VSCode 数学解析器会把后半截当普通文本、原样显示 \frac 之类。
-_MATH_SPLIT = re.compile(r"\$([^$\n]{1,400}?)\$\s*\$\s*([^$\n]{1,400}?)\$")
-_MATH_PAD_LEFT = re.compile(r"\$\s+([^$\n]*?)\$")
-_MATH_PAD_RIGHT = re.compile(r"\$([^$\n]*?)\s+\$")
+_DISPLAY_MATH = re.compile(r"\$\$.*?\$\$", re.S)
+# 只合并同一行里紧挨着的行内公式；不能跨行（\s* 会把上下两行独立公式吞成一个）。
+_MATH_SPLIT = re.compile(
+    r"\$([^$\n]{1,4000}?)\$[ \t]*\$([^$\n]{1,4000}?)\$"
+)
+_MATH_PAD_LEFT = re.compile(r"\$[ \t]+([^$\n]*?)\$")
+_MATH_PAD_RIGHT = re.compile(r"\$([^$\n]*?)[ \t]+\$")
 
 
 def normalize_math(text: str) -> str:
     """把被拆开的行内公式合回一个 $…$，并去掉定界符里的多余空格。"""
     if "$" not in text:
         return text
-    for _ in range(6):
-        merged = _MATH_SPLIT.sub(r"$\1\2$", text)
-        if merged == text:
-            break
-        text = merged
-    text = _MATH_PAD_LEFT.sub(r"$\1$", text)
-    text = _MATH_PAD_RIGHT.sub(r"$\1$", text)
-    # 遗留的空公式 $ $ 直接去掉
-    return text.replace("$ $", " ")
+
+    def fix_segment(segment: str) -> str:
+        if "$" not in segment:
+            return segment
+        for _ in range(20):
+            merged = _MATH_SPLIT.sub(r"$\1\2$", segment)
+            if merged == segment:
+                break
+            segment = merged
+        segment = _MATH_PAD_LEFT.sub(r"$\1$", segment)
+        segment = _MATH_PAD_RIGHT.sub(r"$\1$", segment)
+        # 遗留的空公式 $ $ 直接去掉
+        return segment.replace("$ $", " ")
+
+    # 行间公式块 $$…$$ 原样保留，只整理块外的行内公式
+    out: List[str] = []
+    pos = 0
+    for match in _DISPLAY_MATH.finditer(text):
+        if match.start() > pos:
+            out.append(fix_segment(text[pos:match.start()]))
+        out.append(match.group(0))
+        pos = match.end()
+    if pos < len(text):
+        out.append(fix_segment(text[pos:]))
+    return "".join(out)
 
 
 # ---------------------------------------------------------------- 行间公式

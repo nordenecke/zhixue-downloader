@@ -1529,7 +1529,7 @@ def cmd_doctor(cfg: Config, args: argparse.Namespace) -> int:
     # 那样连日志都来不及写，所以这里用 find_spec。
     import importlib.util
 
-    for mod in ("requests", "PIL", "fitz", "tqdm", "websocket"):
+    for mod in ("requests", "fitz", "tqdm", "websocket"):
         spec = None
         try:
             spec = importlib.util.find_spec(mod)
@@ -1538,6 +1538,19 @@ def cmd_doctor(cfg: Config, args: argparse.Namespace) -> int:
         print(f"依赖     {mod:<10} {'✓' if spec else '✗ 找不到'}")
         if not spec:
             ok = False
+    # find_spec 只能证明文件存在；Pillow 的 C 扩展必须与当前 Python 版本匹配，
+    # 否则导入时才会报 ImportError（图片去水印裁剪会静默失效）。
+    try:
+        from PIL import Image as _PilImage  # noqa: F401
+
+        print("依赖     Pillow 可正常导入（图片去水印裁剪可用）")
+    except Exception as exc:  # noqa: BLE001
+        ok = False
+        print(f"依赖     Pillow ✗ 无法导入：{exc!r}")
+        print(
+            f"         当前解释器 {sys.executable} 与 vendor/Pillow 版本不匹配，"
+            "请用 start-gui.bat / start-cli.bat 启动（会自动选择可用解释器）"
+        )
 
     for label, path in (("配置目录", Path(cfg.path).parent if cfg.path else Path.cwd()),
                         ("导出目录", Path(cfg.output_dir)),
@@ -1591,12 +1604,17 @@ def cmd_sync(cfg: Config, args: argparse.Namespace) -> int:
     full = bool(getattr(args, "full", False))
     requested = getattr(args, "subjects", None)
     _log(args, "正在实际拉取列表，生成同步范围…")
+    refresh_list = bool(getattr(args, "refresh", False))
+    if refresh_list:
+        _log(args, "已选择刷新列表：忽略缓存重新拉取范围")
     plan = build_sync_plan(
         client,
         reporter,
         root,
         formats,
         log=lambda msg: _log(args, msg),
+        use_cache=True,
+        refresh=refresh_list,
     )
     _log(args, plan_text(plan))
     if requested:
@@ -1605,10 +1623,18 @@ def cmd_sync(cfg: Config, args: argparse.Namespace) -> int:
             _log(args, f"✗ 未知学科：{'、'.join(unknown)}")
             return 2
     selected = select_subjects(plan, requested, full=full)
+    selected_set = set(selected)
+    not_selected = [
+        sp.name
+        for sp in plan.subjects
+        if sp.status != "completed" and sp.name not in selected_set
+    ]
     _log(
         args,
         f"本次同步学科（{len(selected)} 个）：{'、'.join(selected) if selected else '（无，已完成的学科会自动跳过）'}",
     )
+    if not_selected:
+        _log(args, f"未选学科（不会同步）：{'、'.join(not_selected)}")
     if not getattr(args, "yes", False):
         if sys.stdin is not None and sys.stdin.isatty():
             try:
@@ -1804,6 +1830,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="只同步指定学科（名称或编码，可多个；默认同步所有未完成学科）",
     )
     p_sync.add_argument("-y", "--yes", action="store_true", help="跳过同步前的范围确认提示")
+    p_sync.add_argument(
+        "--refresh",
+        action="store_true",
+        help="忽略列表缓存，重新拉取学科与学年范围",
+    )
     p_sync.add_argument("--threads", type=int, help="图片并发数（默认 6）")
     p_sync.add_argument("--json", action="store_true", help="只输出 JSON 统计（日志走 stderr）")
 

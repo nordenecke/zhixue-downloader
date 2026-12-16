@@ -305,6 +305,7 @@ class App(tk.Tk):
         self.sync_md_var = tk.BooleanVar(value="md" in self.config_data.sync_formats)
         self.sync_docx_var = tk.BooleanVar(value="docx" in self.config_data.sync_formats)
         self.sync_pdf_var = tk.BooleanVar(value="pdf" in self.config_data.sync_formats)
+        self.sync_refresh_var = tk.BooleanVar(value=False)
         self.sync_info_var = tk.StringVar(value="尚未同步。点「立即同步」开始。")
         self._sync_plan = None
         self._sync_rows: Dict[str, Dict[str, Any]] = {}
@@ -1279,6 +1280,11 @@ class App(tk.Tk):
         line3.pack(fill="x")
         self.btn_sync = ttk.Button(line3, text="立即同步", command=self.on_sync)
         self.btn_sync.pack(side="left")
+        ttk.Checkbutton(
+            line3,
+            text="刷新列表（忽略缓存重新拉取）",
+            variable=self.sync_refresh_var,
+        ).pack(side="left", padx=(10, 0))
         ttk.Button(line3, text="打开同步目录", command=self.open_sync_dir).pack(
             side="left", padx=(8, 0)
         )
@@ -2494,6 +2500,7 @@ class App(tk.Tk):
 
         formats = normalize_formats(self.config_data.sync_formats)
         root = self.config_data.sync_dir
+        refresh_list = bool(self.sync_refresh_var.get())
         self._clear_sync_rows("正在实际拉取列表，生成学科与学年范围，请稍候…")
         self.sync_info_var.set("正在拉取列表，生成同步范围（完成后请勾选学科）…")
         self.set_progress(0, 1)
@@ -2502,6 +2509,8 @@ class App(tk.Tk):
             from zx.sync import SyncCancelled, build_sync_plan
 
             self.set_status("扫描同步范围…")
+            if refresh_list:
+                self.log("已选择刷新列表：忽略缓存重新拉取范围")
             client, reporter = self._make_sync_clients()
             try:
                 plan = build_sync_plan(
@@ -2512,6 +2521,8 @@ class App(tk.Tk):
                     log=self.log,
                     status=self.set_status,
                     should_stop=self._cancel.is_set,
+                    use_cache=True,
+                    refresh=refresh_list,
                 )
             except SyncCancelled:
                 self.log("已取消同步范围扫描")
@@ -2571,6 +2582,19 @@ class App(tk.Tk):
             messagebox.showinfo(APP_TITLE, message, parent=self)
             return
         self._pending_sync = (plan, selected)
+        selected_set = set(selected)
+        skipped_done = [sp.name for sp in plan.subjects if sp.status == "completed"]
+        not_selected = [
+            sp.name
+            for sp in plan.subjects
+            if sp.status != "completed" and sp.name not in selected_set
+        ]
+        summary = f"本次已选学科：{'、'.join(selected) if selected else '无'}"
+        if not_selected:
+            summary += f"；未选学科（不会同步）：{'、'.join(not_selected)}"
+        if skipped_done:
+            summary += f"；已完成自动跳过：{'、'.join(skipped_done)}"
+        self.log(summary)
         if not self._busy:
             self.after(10, self._start_pending_sync)
 
@@ -2617,12 +2641,15 @@ class App(tk.Tk):
         inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
 
+        from zx.sync import subject_picker_rows
+
+        picker = {name: (enabled, default) for name, enabled, default in subject_picker_rows(plan)}
         vars_by_subject: Dict[str, tk.BooleanVar] = {}
         for sp in plan.subjects:
             row = ttk.Frame(inner, padding=(2, 4))
             row.pack(fill="x")
-            enabled = sp.status != "completed"
-            var = tk.BooleanVar(value=enabled)
+            enabled, default = picker.get(sp.name, (sp.status != "completed", False))
+            var = tk.BooleanVar(value=default)
             vars_by_subject[sp.name] = var
             state = "normal" if enabled else "disabled"
             ttk.Checkbutton(

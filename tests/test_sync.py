@@ -1582,5 +1582,214 @@ class SubjectPlanFlowTestCase(unittest.TestCase):
             self.skipTest(str(exc))
 
 
+class SyncFixesTestCase(unittest.TestCase):
+    """缓存、失败重试、占位无主数据、管线版本与勾选默认值回归。"""
+
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "sync"
+        self.client, self.report_client, self.years = build_fixture()
+        self.logs = []
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_plan_cache_hit_refresh_and_json_roundtrip(self):
+        original_fresh = build_sync_plan
+
+        plan1 = original_fresh(
+            self.client,
+            self.report_client,
+            self.root,
+            ("json", "md"),
+            log=self.logs.append,
+            use_cache=True,
+        )
+        counts = (
+            self.report_client.subjects_calls,
+            len(self.report_client.list_calls),
+            len(self.report_client.homework_list_calls),
+            self.client.academic_years_calls,
+            len(self.client.exams_calls),
+            len(self.client.papers_calls),
+        )
+        plan2 = original_fresh(
+            self.client,
+            self.report_client,
+            self.root,
+            ("json", "md"),
+            log=self.logs.append,
+            use_cache=True,
+        )
+        self.assertEqual(
+            [year.code for year in plan2.years],
+            ["2026-2027", "2025-2026", "2024-2025"],
+        )
+        self.assertEqual(
+            [task.key for sp in plan2.subjects for task in sp.tasks],
+            [task.key for sp in plan1.subjects for task in sp.tasks],
+        )
+        self.assertEqual(
+            (
+                self.report_client.subjects_calls,
+                len(self.report_client.list_calls),
+                len(self.report_client.homework_list_calls),
+                self.client.academic_years_calls,
+                len(self.client.exams_calls),
+                len(self.client.papers_calls),
+            ),
+            counts,
+        )
+        self.assertTrue((self.root / ".sync_plan_cache.json").is_file())
+
+        original_fresh(
+            self.client,
+            self.report_client,
+            self.root,
+            ("json", "md"),
+            log=self.logs.append,
+            use_cache=True,
+            refresh=True,
+        )
+        self.assertEqual(self.report_client.subjects_calls, counts[0] + 1)
+        self.assertEqual(len(self.report_client.list_calls), counts[1] + 4)
+        self.assertEqual(len(self.report_client.homework_list_calls), counts[2] + 1)
+        self.assertEqual(self.client.academic_years_calls, counts[3] + 1)
+        self.assertEqual(len(self.client.exams_calls), counts[4] + 1)
+        self.assertEqual(len(self.client.papers_calls), counts[5] + 3)
+
+    def test_failed_plan_cache_call_is_not_cached(self):
+        from zx.sync import _PlanCache
+
+        cache = _PlanCache.fresh(self.root, 600, lambda *_: None)
+        attempts = []
+
+        def flaky():
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise RuntimeError("临时网络错误")
+            return ["ok"]
+
+        with self.assertRaises(RuntimeError):
+            cache.call(("subjects",), flaky)
+        self.assertEqual(cache.call(("subjects",), flaky), ["ok"])
+        self.assertEqual(len(attempts), 2)
+        cache.save()
+        loaded = _PlanCache.load(self.root, 600, lambda *_: None)
+        self.assertEqual(loaded.call(("subjects",), flaky), ["ok"])
+        self.assertEqual(len(attempts), 2)
+
+    def test_no_main_data_report_uses_task_subject_and_succeeds(self):
+        from zx.api import ZhixueError
+        from zx.sync import sync_user_data
+
+        exam = self.client.exam_list[0]  # 高二上期中考试：数学 + 物理
+        self.report_client.fail_papers_for[exam["examId"]] = ZhixueError(
+            -1, "未知错误"
+        )
+        plan = build_sync_plan(
+            self.client,
+            self.report_client,
+            self.root,
+            ("json", "md"),
+            log=self.logs.append,
+        )
+        stats = sync_user_data(
+            self.client,
+            self.report_client,
+            self.root,
+            formats=("json", "md"),
+            plan=plan,
+            selected_subjects=["数学"],
+            log=self.logs.append,
+        )
+        self.assertFalse(stats.errors, stats.errors)
+        self.assertEqual(stats.subjects["数学"]["status"], "completed")
+        self.assertEqual(stats.subjects["数学"]["failed"] if "failed" in stats.subjects["数学"] else 0, 0)
+        reports = sorted(
+            self.root.glob("学情报告/数学/**/考试报告/**/report.json"),
+            key=lambda p: p.stat().st_mtime,
+        )
+        self.assertTrue(reports)
+        payload = json.loads(reports[-1].read_text(encoding="utf-8"))
+        self.assertEqual(payload.get("syncSubject"), "数学")
+        self.assertEqual(len(payload["papers"]), 1)
+        self.assertEqual(payload["papers"][0].get("subjectName"), "数学")
+
+    def test_pipeline_version_change_forces_reexport(self):
+        from zx.sync import PIPELINE_VERSION, sync_user_data
+
+        first = sync_user_data(
+            self.client,
+            self.report_client,
+            self.root,
+            formats=("json", "md"),
+            selected_subjects=["英语"],
+            log=self.logs.append,
+        )
+        self.assertFalse(first.errors, first.errors)
+        self.assertEqual(first.subjects["英语"]["status"], "completed")
+        self.assertEqual(first.reports_new, 1)
+        self.assertEqual(first.errorbooks_new, 1)
+
+        state_path = self.root / ".sync_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        for rec in state["items"].values():
+            rec["pipeline"] = 0
+        state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+        plan = build_sync_plan(
+            self.client,
+            self.report_client,
+            self.root,
+            ("json", "md"),
+            log=self.logs.append,
+        )
+        by_name = {sp.name: sp for sp in plan.subjects}
+        self.assertEqual(by_name["英语"].status, "pending")
+        self.assertIn("本地文件不完整", by_name["英语"].note)
+
+        second = sync_user_data(
+            self.client,
+            self.report_client,
+            self.root,
+            formats=("json", "md"),
+            plan=plan,
+            selected_subjects=["英语"],
+            log=self.logs.append,
+        )
+        self.assertFalse(second.errors, second.errors)
+        self.assertEqual(second.reports_updated, 1)
+        self.assertEqual(second.errorbooks_updated, 1)
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertTrue(
+            all(rec.get("pipeline") == PIPELINE_VERSION for rec in saved["items"].values())
+        )
+
+    def test_subject_picker_rows_default_unchecked_and_disable_completed(self):
+        from zx.sync import subject_picker_rows
+
+        plan = SyncPlan(
+            root=self.root,
+            formats=("json", "md"),
+            years=[],
+            subjects=[
+                SubjectPlan(name="数学", code="02", status="completed"),
+                SubjectPlan(name="物理", code="05", status="pending", note="有新数据"),
+            ],
+        )
+        self.assertEqual(
+            subject_picker_rows(plan),
+            [("数学", False, False), ("物理", True, False)],
+        )
+
+    def test_cli_parser_sync_refresh_flag(self):
+        import zhixue_downloader as zd
+
+        args = zd.build_parser().parse_args(["sync", "--refresh"])
+        self.assertTrue(args.refresh)
+        self.assertFalse(zd.build_parser().parse_args(["sync"]).refresh)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,19 @@ _WM_HIGH = 205
 _WM_ALPHA_MAX = 120
 
 
+def pillow_available() -> tuple[bool, str]:
+    """真实尝试加载 Pillow，返回 (是否可用, 错误信息)。
+
+    ``find_spec`` 只能确认目录存在；cp312 解释器加载 cp314 的 ``_imaging.pyd``
+    时会在这里抛 ImportError，必须实际 import 才能发现。
+    """
+    try:
+        from PIL import Image  # noqa: F401
+    except Exception as exc:  # noqa: BLE001 - 任何加载失败都只是「不可用」
+        return False, f"{exc.__class__.__name__}: {exc}"
+    return True, ""
+
+
 def _strip_watermark(im, *, neutral: int = _WM_NEUTRAL) -> Tuple[object, int]:
     """把半透明中性灰的水印像素置为全透明，返回 (新图, 去掉的像素数)。"""
     from PIL import Image, ImageChops
@@ -101,7 +114,11 @@ def clean_transparent(
         params = {}
         if "dpi" in info:
             params["dpi"] = info["dpi"]
-        im.save(path, format="PNG", **params)
+        suffix = path.suffix.lower()
+        out_format = "PNG" if suffix == ".png" else (
+            "WEBP" if suffix == ".webp" else "PNG"
+        )
+        im.save(path, format=out_format, **params)
         return {
             "removed": removed,
             "before": (width, height),

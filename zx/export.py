@@ -218,6 +218,32 @@ class ImageDownloader:
         self._cache: Dict[str, Optional[Path]] = {}
         self.failed: List[str] = []
         self.count = 0
+        self._cleaned: set = set()
+        self._clean_warned = False
+
+    def _clean_file(self, path: Path) -> None:
+        """对下载/复用到的图片做去水印+裁剪；Pillow 不可用时只提示一次。"""
+        if path in self._cleaned:
+            return
+        self._cleaned.add(path)
+        if path.suffix.lower() not in (".png", ".gif", ".webp", ".bmp"):
+            return
+        from .images import clean_transparent, pillow_available
+
+        ok, err = pillow_available()
+        if not ok:
+            if not self._clean_warned:
+                self._clean_warned = True
+                self.log(
+                    f"  [!] 图片去水印/裁剪不可用（Pillow 加载失败：{err}），"
+                    "图片将保持原样；请检查启动用的 Python 版本与 vendor/Pillow 是否匹配"
+                )
+            return
+        info = clean_transparent(path)
+        if info:
+            (bw, bh), (aw, ah) = info["before"], info["after"]
+            extra = f"，去水印 {info['removed']} px" if info["removed"] else ""
+            self.log(f"  裁图：{path.name} {bw}x{bh} → {aw}x{ah}{extra}")
 
     def _fetch(self, url: str, target_dir: Path, index: int) -> Optional[Path]:
         def once() -> requests.Response:
@@ -258,18 +284,13 @@ class ImageDownloader:
         # 同一张图被多个字段引用时只存一份
         reuse = next(target_dir.glob(f"img_*_{digest}{ext}"), None)
         if reuse is not None:
+            # 复用的旧文件也必须补做去水印/裁剪（旧版本可能没清理过）
+            self._clean_file(reuse)
             return reuse
         path = target_dir / f"img_{index:03d}_{digest}{ext}"
         path.write_bytes(body)
         # 题图/图标常见「大画布 + 水印底纹 + 小内容」：先去掉半透明水印，再裁透明边
-        if ext in (".png", ".gif", ".webp", ".bmp"):
-            from .images import clean_transparent
-
-            info = clean_transparent(path)
-            if info:
-                (bw, bh), (aw, ah) = info["before"], info["after"]
-                extra = f"，去水印 {info['removed']} px" if info["removed"] else ""
-                self.log(f"  裁图：{path.name} {bw}x{bh} → {aw}x{ah}{extra}")
+        self._clean_file(path)
         return path
 
     def download(self, urls: Iterable[str], target_dir: Path) -> Dict[str, Path]:
@@ -443,8 +464,8 @@ def export_paper(
     downloader: ImageDownloader,
     options: ExportOptions,
     log: Callable[[str], None],
-) -> Tuple[Dict[str, Any], int, int]:
-    """导出一份试卷，返回 (纸面数据, 错题数, 图片数)。"""
+) -> Tuple[Dict[str, Any], int, int, str]:
+    """导出一份试卷，返回 (纸面数据, 错题数, 图片数, Markdown 正文)。"""
     exam_id = str(exam.get("examId") or "")
     paper_id = str(paper.get("paperId") or "")
     subject = subject_of(paper)
@@ -478,6 +499,7 @@ def export_paper(
 
     image_total = 0
     assets: List[Dict[str, Any]] = []
+    collected_urls: List[str] = []
     assets_dir = paper_dir / (doc_stem + ".assets") if options.images else paper_dir
     pdf_images: List[Path] = []
 
@@ -494,6 +516,7 @@ def export_paper(
             urls = _as_url_list(sheet.get("sheetImagesList"))
             land_open = False
             if urls and options.images:
+                collected_urls.extend(urls)
                 sheet_dir = assets_dir
                 mapping = downloader.download(urls, sheet_dir)
                 if mapping:
@@ -552,6 +575,7 @@ def export_paper(
             text, urls = render_topic(topic, index)
             rendered.append((text, urls))
             collected.extend(urls)
+        collected_urls.extend(collected)
         mapping = downloader.download(collected, topic_dir) if (options.images and collected) else {}
         for text, urls in rendered:
             for url in urls:
@@ -595,6 +619,25 @@ def export_paper(
 
     payload["assets"] = assets
     payload["doc"] = {"stem": doc_stem, "assetsDir": assets_dir.name}
+    # JSON 与 Markdown 做同样的后处理：本地图片路径、失败列表、markdown 正文
+    md_text = "\n".join(md_parts)
+    all_urls = list(dict.fromkeys(collected_urls))
+    local_map = {url: asset["local"] for asset in assets for url in [asset["url"]]}
+    failed = fmt.parse_download_failures(downloader.failed)
+    all_url_set = set(all_urls)
+    failed = {url: reason for url, reason in failed.items() if url in all_url_set}
+    for url in all_urls:
+        if options.images and url not in local_map and url not in failed:
+            failed[url] = "图片下载失败"
+    if failed:
+        md_text = fmt.replace_failed_images(md_text, failed)
+        payload["imageFailures"] = [
+            {"url": url, "reason": reason} for url, reason in failed.items()
+        ]
+    payload = fmt.localize_urls(payload, local_map) if local_map else payload
+    if isinstance(payload, dict):
+        # JSON 里保存与 paper.md 一致的正文（去掉仅供 PDF 分页的内部标记）
+        payload["markdown"] = fmt.strip_internal(md_text)
     cover_rows = [
         ("学科", subject),
         ("得分", f"{num(paper.get('userScore'))} / {num(paper.get('standardScore'))}"),
@@ -608,7 +651,7 @@ def export_paper(
         formats=options.formats,
         title=f"{subject} {paper_name}",
         rows=cover_rows,
-        md_text="\n".join(md_parts),
+        md_text=md_text,
         payload=payload,
         images=pdf_images,
         log=log,
@@ -626,7 +669,7 @@ def export_paper(
         "topics": len(topics),
         "images": image_total,
     }
-    return meta, len(topics), image_total, "\n".join(md_parts)
+    return meta, len(topics), image_total, md_text
 
 
 # ---------------------------------------------------------------- 整场考试
