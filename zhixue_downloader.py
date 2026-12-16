@@ -1566,7 +1566,14 @@ def cmd_gui(cfg: Config, args: argparse.Namespace) -> int:
 def cmd_sync(cfg: Config, args: argparse.Namespace) -> int:
     """单向同步当前用户的学情报告 / 错题本到本地（增量，不包含全国试卷）。"""
     from zx.report import ReportClient
-    from zx.sync import normalize_formats, sync_scope_text, sync_user_data
+    from zx.sync import (
+        build_sync_plan,
+        normalize_formats,
+        plan_text,
+        select_subjects,
+        sync_user_data,
+        unknown_subjects,
+    )
 
     client = ensure_client(cfg)
     reporter = ReportClient(
@@ -1581,37 +1588,58 @@ def cmd_sync(cfg: Config, args: argparse.Namespace) -> int:
     formats = normalize_formats(
         getattr(args, "formats", None) or cfg.sync_formats
     )
+    full = bool(getattr(args, "full", False))
+    requested = getattr(args, "subjects", None)
+    _log(args, "正在实际拉取列表，生成同步范围…")
+    plan = build_sync_plan(
+        client,
+        reporter,
+        root,
+        formats,
+        log=lambda msg: _log(args, msg),
+    )
+    _log(args, plan_text(plan))
+    if requested:
+        unknown = unknown_subjects(plan, requested)
+        if unknown:
+            _log(args, f"✗ 未知学科：{'、'.join(unknown)}")
+            return 2
+    selected = select_subjects(plan, requested, full=full)
+    _log(
+        args,
+        f"本次同步学科（{len(selected)} 个）：{'、'.join(selected) if selected else '（无，已完成的学科会自动跳过）'}",
+    )
     if not getattr(args, "yes", False):
-        _log(args, "即将单向同步当前账号的以下数据到本地（不包含全国试卷）：")
-        _log(args, sync_scope_text())
-        _log(args, "内容：学情报告、错题本（仅同步新增或变化的部分）")
-        _log(args, f"同步目录：{root}")
-        _log(args, f"输出格式：{' / '.join(formats)}")
         if sys.stdin is not None and sys.stdin.isatty():
             try:
-                answer = input("确认开始同步？[y/N] ").strip().lower()
+                answer = input("按以上范围开始同步？[y/N] ").strip().lower()
             except EOFError:
                 answer = ""
             if answer not in ("y", "yes"):
                 _log(args, "已取消同步")
                 return 0
         else:
-            _log(args, "非交互环境：跳过确认（脚本可加 --yes 明确确认）")
+            _log(args, "非交互环境：未确认，已取消同步（确认请加 --yes）")
+            return 0
     _log(
         args,
         f"开始同步到 {root}（格式：{' / '.join(formats)}，"
-        f"{'全量重导' if getattr(args, 'full', False) else '增量'}）…",
+        f"{'全量重导' if full else '增量'}）…",
     )
+    if not selected:
+        _log(args, "没有需要同步的学科（已完成的学科已跳过）")
     stats = sync_user_data(
         client,
         reporter,
         root,
         formats=formats,
-        full=bool(getattr(args, "full", False)),
+        full=full,
         log=lambda msg: _log(args, msg),
         threads=int(
             getattr(args, "threads", None) or cfg.get("image_threads") or 6
         ),
+        plan=plan,
+        selected_subjects=selected,
     )
     if getattr(args, "json", False):
         print(_json_text(stats.as_dict(), args))
@@ -1770,6 +1798,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="同步输出格式（默认取配置 sync_formats，初始 json md）",
     )
     p_sync.add_argument("--full", action="store_true", help="忽略增量状态，全部重新导出")
+    p_sync.add_argument(
+        "--subjects",
+        nargs="+",
+        help="只同步指定学科（名称或编码，可多个；默认同步所有未完成学科）",
+    )
     p_sync.add_argument("-y", "--yes", action="store_true", help="跳过同步前的范围确认提示")
     p_sync.add_argument("--threads", type=int, help="图片并发数（默认 6）")
     p_sync.add_argument("--json", action="store_true", help="只输出 JSON 统计（日志走 stderr）")

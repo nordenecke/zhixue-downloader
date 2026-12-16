@@ -19,8 +19,15 @@ from zx.api import AcademicYear, AuthError, NoTopicData
 from zx.config import Config
 from zx.schoolyear import CST, bounds
 from zx.sync import (
+    SyncPlan,
+    SubjectPlan,
     academic_year_of_ms,
+    build_sync_plan,
+    estimate_eta,
+    format_eta,
     normalize_formats,
+    plan_text,
+    select_subjects,
     sync_user_data,
 )
 
@@ -41,7 +48,8 @@ def make_topic(number: int = 1) -> dict:
 
 class FakeReportClient:
     """报告接口假实现。list_reports / homework_list 不按学年过滤，
-    测试只关注同步层是否把「全部学年窗口」传进来。"""
+    测试只关注同步层是否把「全部学年窗口」传进来；list_reports 支持
+    按 subject_code 过滤（模拟服务端 subjectCode 参数）。"""
 
     def __init__(self):
         self.exam_items = []
@@ -54,6 +62,17 @@ class FakeReportClient:
         self.homework_list_calls = []
         self.papers_calls = []
         self.fail_papers_for = {}
+        self.subjects_value = [
+            {"code": "01", "name": "语文"},
+            {"code": "02", "name": "数学"},
+            {"code": "03", "name": "英语"},
+            {"code": "05", "name": "物理"},
+        ]
+        self.subjects_calls = 0
+
+    def subjects(self):
+        self.subjects_calls += 1
+        return [dict(item) for item in self.subjects_value]
 
     def list_reports(
         self,
@@ -64,6 +83,7 @@ class FakeReportClient:
         limit=0,
         year_bounds=None,
         progress=None,
+        subject_code="",
     ):
         self.list_calls.append(
             {
@@ -73,6 +93,7 @@ class FakeReportClient:
                 "subject": subject,
                 "limit": limit,
                 "year_bounds": list(year_bounds or []),
+                "subject_code": subject_code,
             }
         )
         if progress:
@@ -80,8 +101,14 @@ class FakeReportClient:
         items = []
         for item in self.exam_items:
             item_type = item.get("_reportType") or "exam"
-            if report_type in ("all", item_type):
-                items.append(dict(item))
+            if report_type not in ("all", item_type):
+                continue
+            if subject_code:
+                code = str(subject_code).strip()
+                papers = self.papers_map.get(item.get("examId"), [])
+                if not any(str(p.get("subjectCode") or "") == code for p in papers):
+                    continue
+            items.append(dict(item))
         return items
 
     def homework_list(self, years=1, year_bounds=None, progress=None):
@@ -331,9 +358,9 @@ class SyncTestCase(unittest.TestCase):
         stats = self.sync()
         self.assertFalse(stats.errors, stats.errors)
         self.assertFalse(stats.stopped)
-        # 3 场考试 + 1 份作业
-        self.assertEqual(stats.reports_total, 4)
-        self.assertEqual(stats.reports_new, 4)
+        # 3 场考试共 4 科 + 1 份作业，按学科拆分后为 5 份报告
+        self.assertEqual(stats.reports_total, 5)
+        self.assertEqual(stats.reports_new, 5)
         self.assertEqual(stats.reports_failed, 0)
         # 4 份试卷：数学错题、物理无错题、英语错题、语文错题（空）
         self.assertEqual(stats.errorbooks_total, 4)
@@ -394,16 +421,25 @@ class SyncTestCase(unittest.TestCase):
         # 顶层只有两大块 + 状态文件
         top = {p.split("/")[0] for p in paths}
         self.assertEqual(top, {"学情报告", "错题本", ".sync_state.json"})
+        self.assertEqual(
+            list(stats.subjects.keys()), ["语文", "数学", "英语", "物理"]
+        )
+        self.assertIn("数学", stats.summary())
+        self.assertEqual(stats.subjects["数学"]["percent"], 100.0)
 
     def test_queries_all_years_without_filters(self):
         self.sync()
-        list_call = self.report_client.list_calls[-1]
-        self.assertEqual(list_call["report_type"], "exam")
-        self.assertEqual(list_call["keyword"], "")
-        self.assertEqual(list_call["subject"], "")
-        self.assertEqual(len(list_call["year_bounds"]), 3)
-        expect_windows = [(y.begin_ms, y.end_ms) for y in self.years]
-        self.assertEqual(sorted(list_call["year_bounds"]), sorted(expect_windows))
+        self.assertGreaterEqual(len(self.report_client.list_calls), 4)
+        expect_windows = sorted((y.begin_ms, y.end_ms) for y in self.years)
+        for call in self.report_client.list_calls:
+            self.assertEqual(call["report_type"], "exam")
+            self.assertEqual(call["keyword"], "")
+            self.assertEqual(call["subject"], "")
+            self.assertEqual(sorted(call["year_bounds"]), expect_windows)
+        self.assertEqual(
+            {call["subject_code"] for call in self.report_client.list_calls},
+            {"01", "02", "03", "05"},
+        )
         self.assertEqual(
             sorted(self.report_client.homework_list_calls[-1]["year_bounds"]),
             sorted(expect_windows),
@@ -413,7 +449,7 @@ class SyncTestCase(unittest.TestCase):
     # ------------------------------------------------------------ 增量
     def test_second_run_is_noop(self):
         first = self.sync()
-        self.assertEqual(first.reports_new, 4)
+        self.assertEqual(first.reports_new, 5)
         # 记录首次之后各接口调用次数
         report_paper_calls = len(self.report_client.papers_calls)
         error_calls = len(self.client.error_book_calls)
@@ -422,16 +458,24 @@ class SyncTestCase(unittest.TestCase):
         snapshot = {p: (self.root / p).stat().st_mtime_ns for p in self.files()}
 
         second = self.sync()
-        self.assertEqual(second.reports_total, 4)
+        # 已完成的学科整体跳过，不重新抓取或计数
+        self.assertEqual(second.reports_total, 0)
         self.assertEqual(second.reports_new, 0)
         self.assertEqual(second.reports_updated, 0)
-        self.assertEqual(second.reports_unchanged, 4)
-        self.assertEqual(second.errorbooks_total, 4)
+        self.assertEqual(second.reports_unchanged, 0)
+        self.assertEqual(second.errorbooks_total, 0)
         self.assertEqual(second.errorbooks_new, 0)
         self.assertEqual(second.errorbooks_updated, 0)
-        self.assertEqual(second.errorbooks_unchanged, 4)
+        self.assertEqual(second.errorbooks_unchanged, 0)
         self.assertEqual(second.errorbooks_empty, 0)
         self.assertEqual(second.reports_failed + second.errorbooks_failed, 0)
+        self.assertEqual(
+            {rec["status"] for rec in second.subjects.values()}, {"skipped"}
+        )
+        state0 = json.loads(state_text)
+        self.assertEqual(
+            {rec["status"] for rec in state0["subjects"].values()}, {"completed"}
+        )
         # 没有重新抓取报告详情 / 错题本
         self.assertEqual(len(self.report_client.papers_calls), report_paper_calls)
         self.assertEqual(len(self.client.error_book_calls), error_calls)
@@ -454,15 +498,16 @@ class SyncTestCase(unittest.TestCase):
         self.report_client.papers_map["e2a2b3c4d5e6f708"][0]["userScore"] = 96
 
         stats = self.sync()
-        self.assertEqual(stats.reports_total, 4)
+        self.assertEqual(stats.reports_total, 1)
         self.assertEqual(stats.reports_updated, 1)
-        self.assertEqual(stats.reports_unchanged, 3)
+        self.assertEqual(stats.reports_unchanged, 0)
         self.assertEqual(stats.reports_new, 0)
         self.assertEqual(stats.reports_failed, 0)
         new_paper_calls = self.report_client.papers_calls[len(report_papers_before):]
         self.assertEqual(new_paper_calls, ["e2a2b3c4d5e6f708"])
-        # 错题本列表项没变，全部跳过
-        self.assertEqual(stats.errorbooks_unchanged, 4)
+        # 只有英语学科被选中；其错题本列表项没变，跳过
+        self.assertEqual(stats.errorbooks_total, 1)
+        self.assertEqual(stats.errorbooks_unchanged, 1)
         self.assertEqual(stats.errorbooks_updated, 0)
         self.assertEqual(stats.errorbooks_new, 0)
 
@@ -476,21 +521,22 @@ class SyncTestCase(unittest.TestCase):
         # 修改数学试卷的元数据 → 只重跑这份试卷的错题本
         self.client.papers_map["e1a2b3c4d5e6f708"][0]["paperName"] = "数学试卷（修订）"
         stats = self.sync()
-        self.assertEqual(stats.errorbooks_total, 4)
+        self.assertEqual(stats.errorbooks_total, 1)
         self.assertEqual(stats.errorbooks_updated, 1)
-        self.assertEqual(stats.errorbooks_unchanged, 3)
+        self.assertEqual(stats.errorbooks_unchanged, 0)
         self.assertEqual(stats.errorbooks_failed, 0)
         new_calls = self.client.error_book_calls[len(error_calls_before):]
         self.assertEqual(new_calls, [("e1a2b3c4d5e6f708", "p1000000001")])
         # 报告未变化，不重抓详情
         self.assertEqual(stats.reports_new + stats.reports_updated, 0)
-        self.assertEqual(stats.reports_unchanged, 4)
+        self.assertEqual(stats.reports_total, 2)
+        self.assertEqual(stats.reports_unchanged, 2)
 
     def test_format_change_reexports_and_prunes_old_formats(self):
         self.sync(formats=("json", "md"))
         stats = self.sync(formats=("json",))
         # 格式变化触发全部重导
-        self.assertEqual(stats.reports_updated, 4)
+        self.assertEqual(stats.reports_updated, 5)
         self.assertEqual(stats.errorbooks_updated, 2)
         self.assertEqual(stats.errorbooks_empty, 2)
         paths = self.files()
@@ -508,9 +554,11 @@ class SyncTestCase(unittest.TestCase):
 
         stats = self.sync()
         self.assertEqual(stats.reports_updated, 1)
-        self.assertEqual(stats.reports_unchanged, 3)
+        self.assertEqual(stats.reports_unchanged, 1)
+        self.assertEqual(stats.reports_total, 2)
         self.assertEqual(stats.errorbooks_updated, 1)
-        self.assertEqual(stats.errorbooks_unchanged, 3)
+        self.assertEqual(stats.errorbooks_unchanged, 0)
+        self.assertEqual(stats.errorbooks_total, 1)
         self.assertTrue(target.is_file())
         self.assertTrue(error_json.is_file())
 
@@ -524,9 +572,11 @@ class SyncTestCase(unittest.TestCase):
         self.client.exam_list[1]["examName"] = "高三联考（修订）"
 
         stats = self.sync()
-        self.assertEqual(stats.errorbooks_empty, 1)  # 英语本次变为空；语文保持空状态未变化
+        self.assertEqual(stats.errorbooks_total, 1)
+        self.assertEqual(stats.errorbooks_empty, 1)  # 英语本次变为空
         self.assertEqual(stats.errorbooks_updated, 0)
-        self.assertEqual(stats.errorbooks_unchanged, 3)
+        self.assertEqual(stats.errorbooks_unchanged, 0)
+        self.assertEqual(stats.reports_unchanged, 1)
         self.assertFalse(old_folder.exists())
         self.assertFalse(any((self.root / "错题本/英语/2026-2027").iterdir()))
         state = json.loads((self.root / ".sync_state.json").read_text(encoding="utf-8"))
@@ -540,12 +590,13 @@ class SyncTestCase(unittest.TestCase):
         state_file = self.root / ".sync_state.json"
         state_file.write_text("{not valid json", encoding="utf-8")
         stats = self.sync()
-        self.assertEqual(stats.reports_new, 4)
+        self.assertEqual(stats.reports_new, 5)
         self.assertEqual(stats.errorbooks_new, 2)
         self.assertFalse(stats.errors)
         rebuilt = json.loads(state_file.read_text(encoding="utf-8"))
-        self.assertEqual(rebuilt["version"], 1)
-        self.assertIn("report:exam:e1a2b3c4d5e6f708", rebuilt["items"])
+        self.assertEqual(rebuilt["version"], 2)
+        self.assertIn("report:exam:e1a2b3c4d5e6f708:数学", rebuilt["items"])
+        self.assertIn("subjects", rebuilt)
         self.assertTrue(any("损坏" in line for line in self.logs))
 
     def test_failed_item_keeps_old_state_and_output(self):
@@ -580,7 +631,7 @@ class SyncTestCase(unittest.TestCase):
             state["items"]["errorbook:e1a2b3c4d5e6f708:p1000000001"]["fingerprint"],
             old_error_fp,
         )
-        old_fp = state["items"]["report:exam:e2a2b3c4d5e6f708"]["fingerprint"]
+        old_fp = state["items"]["report:exam:e2a2b3c4d5e6f708:英语"]["fingerprint"]
 
         # 恢复接口后再同步：只重试失败的两项
         del self.report_client.fail_papers_for["e2a2b3c4d5e6f708"]
@@ -592,38 +643,48 @@ class SyncTestCase(unittest.TestCase):
         self.assertEqual(stats2.errorbooks_updated, 1)
         new_fp = json.loads((self.root / ".sync_state.json").read_text(encoding="utf-8"))[
             "items"
-        ]["report:exam:e2a2b3c4d5e6f708"]["fingerprint"]
+        ]["report:exam:e2a2b3c4d5e6f708:英语"]["fingerprint"]
         self.assertNotEqual(new_fp, old_fp)
         self.assertEqual(
             json.loads(old_report.read_text(encoding="utf-8"))["score"], 96
         )
 
     def test_auth_error_aborts_and_persists_progress(self):
-        # 第一次正常同步一部分
-        self.client.errorbooks[("e1a2b3c4d5e6f708", "p1000000001")] = [make_topic(1)]
-        self.client.errorbooks[("e2a2b3c4d5e6f708", "p2000000001")] = [make_topic(1)]
-        self.client.exam_list = [self.client.exam_list[0]]
-        self.client.exams_error = AuthError(401, "登录失效")
-        # 报告先同步成功，然后错题本考试列表抛 AuthError
+        # 报告先同步成功，然后错题本接口抛 AuthError，已完成的进度必须写盘
+        self.client.errorbooks[("e1a2b3c4d5e6f708", "p1000000001")] = AuthError(
+            401, "登录失效"
+        )
         with self.assertRaises(AuthError):
             self.sync()
         state = json.loads((self.root / ".sync_state.json").read_text(encoding="utf-8"))
-        self.assertIn("report:exam:e1a2b3c4d5e6f708", state["items"])
+        self.assertIn("report:exam:e1a2b3c4d5e6f708:数学", state["items"])
         self.assertTrue(any(p.startswith("学情报告/") for p in self.files()))
 
     def test_stop_callback_halts_and_saves_state(self):
+        plan = build_sync_plan(
+            self.client,
+            self.report_client,
+            self.root,
+            ("json", "md"),
+            log=self.logs.append,
+        )
         calls = {"n": 0}
 
         def should_stop():
             calls["n"] += 1
-            # 让第一份报告写完，第二份开始前停
-            return calls["n"] > 3
+            # 让第一份报告写完，第二份开始前全局停
+            return calls["n"] > 2
 
-        stats = self.sync(should_stop=should_stop)
+        stats = self.sync(plan=plan, should_stop=should_stop)
         self.assertTrue(stats.stopped)
         state = json.loads((self.root / ".sync_state.json").read_text(encoding="utf-8"))
         self.assertGreaterEqual(len(state["items"]), 1)
-        self.assertLess(stats.reports_total, 4)
+        self.assertTrue(any(p.startswith("学情报告/") for p in self.files()))
+        done = sum(int(rec["done"]) for rec in stats.subjects.values())
+        self.assertLess(done, plan.total_tasks)
+        self.assertTrue(
+            any(rec["status"] == "aborted" for rec in stats.subjects.values())
+        )
 
     def test_unsafe_state_paths_are_not_touched(self):
         self.sync()
@@ -631,7 +692,7 @@ class SyncTestCase(unittest.TestCase):
         outside.write_text("keep", encoding="utf-8")
         state_file = self.root / ".sync_state.json"
         state = json.loads(state_file.read_text(encoding="utf-8"))
-        state["items"]["report:exam:e1a2b3c4d5e6f708"]["outputs"] = [
+        state["items"]["report:exam:e1a2b3c4d5e6f708:数学"]["outputs"] = [
             {"folder": "../不要删我.txt", "formats": ["json", "md"]}
         ]
         state_file.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
@@ -672,11 +733,12 @@ class SyncTestCase(unittest.TestCase):
         self.assertEqual(
             progress[-1][1], stats.reports_total + stats.errorbooks_total
         )
-        self.assertIn("考试报告列表：测试进度", status)
-        self.assertIn("作业报告列表：测试进度", status)
+        self.assertTrue(any(item.startswith("拉取考试报告列表：") for item in status))
+        self.assertIn("拉取作业报告列表…", status)
         self.assertTrue(any("拉取考试报告列表" in line for line in self.logs))
         self.assertTrue(any("拉取作业报告列表" in line for line in self.logs))
-        self.assertTrue(any("读取试卷" in line for line in self.logs))
+        self.assertTrue(any("拉取考试列表（错题本）" in line for line in self.logs))
+        self.assertTrue(any("开始同步学科：" in line for line in self.logs))
         self.assertTrue(any("错题本：" in line for line in self.logs))
 
 
@@ -716,6 +778,7 @@ class SyncConfigAndHelpersTestCase(unittest.TestCase):
 
     def test_cmd_sync_passes_config_and_args(self):
         import zhixue_downloader as zd
+        from zx.sync import SyncPlan
 
         class FakeStats:
             stopped = False
@@ -734,18 +797,34 @@ class SyncConfigAndHelpersTestCase(unittest.TestCase):
                 json=True,
                 json_raw=True,
                 threads=3,
+                subjects=None,
+                yes=True,
+            )
+            fake_plan = SyncPlan(
+                root=Path(args.root),
+                formats=("json", "md"),
+                years=[],
+                subjects=[],
+                errors=[],
             )
             with patch.object(zd, "ensure_client", return_value=fake_client), patch(
                 "zx.report.ReportClient", return_value=object()
-            ), patch("zx.sync.sync_user_data", return_value=FakeStats()) as mocked:
+            ), patch(
+                "zx.sync.build_sync_plan", return_value=fake_plan
+            ) as plan_mocked, patch(
+                "zx.sync.sync_user_data", return_value=FakeStats()
+            ) as mocked:
                 rc = zd.cmd_sync(cfg, args)
             self.assertEqual(rc, 0)
+            self.assertTrue(plan_mocked.called)
             call = mocked.call_args
             self.assertIs(call.args[0], fake_client)
             self.assertEqual(str(call.args[2]), args.root)
             self.assertEqual(call.kwargs["formats"], ("json", "md"))
             self.assertTrue(call.kwargs["full"])
             self.assertEqual(call.kwargs["threads"], 3)
+            self.assertIs(call.kwargs["plan"], fake_plan)
+            self.assertEqual(call.kwargs["selected_subjects"], [])
 
         # 有错误时返回非零
         bad_stats = FakeStats()
@@ -760,26 +839,97 @@ class SyncConfigAndHelpersTestCase(unittest.TestCase):
                 json=False,
                 json_raw=False,
                 threads=None,
+                subjects=["数学"],
+                yes=True,
+            )
+            fake_plan = SyncPlan(
+                root=Path(args.root),
+                formats=("md",),
+                years=[],
+                subjects=[
+                    SubjectPlan(
+                        name="数学",
+                        code="02",
+                        tasks=[
+                            SimpleNamespace(
+                                kind="report",
+                                label="数学报告",
+                                key="report:exam:e:数学",
+                            )
+                        ],
+                    )
+                ],
             )
             with patch.object(zd, "ensure_client", return_value=fake_client), patch(
                 "zx.report.ReportClient", return_value=object()
-            ), patch("zx.sync.sync_user_data", return_value=bad_stats):
+            ), patch(
+                "zx.sync.build_sync_plan", return_value=fake_plan
+            ), patch("zx.sync.sync_user_data", return_value=bad_stats) as mocked2:
                 self.assertEqual(zd.cmd_sync(cfg, args), 1)
+            self.assertEqual(mocked2.call_args.kwargs["selected_subjects"], ["数学"])
 
     def test_cli_parser_sync(self):
         import zhixue_downloader as zd
 
         args = zd.build_parser().parse_args(
-            ["sync", "--root", "D:/tmp/out", "--formats", "json", "md", "--full"]
+            [
+                "sync",
+                "--root",
+                "D:/tmp/out",
+                "--formats",
+                "json",
+                "md",
+                "--full",
+                "--subjects",
+                "数学",
+                "02",
+                "--yes",
+            ]
         )
         self.assertEqual(args.command, "sync")
         self.assertEqual(args.root, "D:/tmp/out")
         self.assertEqual(args.formats, ["json", "md"])
         self.assertTrue(args.full)
+        self.assertEqual(args.subjects, ["数学", "02"])
+        self.assertTrue(args.yes)
+
+    def test_cmd_sync_noninteractive_cancels_without_yes(self):
+        import zhixue_downloader as zd
+        from zx.sync import SyncPlan
+
+        with TemporaryDirectory() as td:
+            cfg = Config({"token": "x"})
+            fake_client = SimpleNamespace(throttle=object())
+            args = SimpleNamespace(
+                root=str(Path(td) / "out"),
+                formats=None,
+                full=False,
+                json=False,
+                json_raw=False,
+                threads=None,
+                subjects=None,
+                yes=False,
+            )
+            fake_plan = SyncPlan(
+                root=Path(args.root),
+                formats=("json", "md"),
+                years=[],
+                subjects=[],
+            )
+            with patch.object(zd, "ensure_client", return_value=fake_client), patch(
+                "zx.report.ReportClient", return_value=object()
+            ), patch("zx.sync.build_sync_plan", return_value=fake_plan), patch.object(
+                zd.sys, "stdin", None
+            ), patch("zx.sync.sync_user_data") as sync_mocked:
+                rc = zd.cmd_sync(cfg, args)
+            self.assertEqual(rc, 0)
+            self.assertFalse(sync_mocked.called)
         args2 = zd.build_parser().parse_args(["sync"])
         self.assertEqual(args2.command, "sync")
         self.assertIsNone(args2.root)
         self.assertFalse(args2.full)
+        self.assertIsNone(args2.subjects)
+        self.assertFalse(args2.yes)
 
 
 class ReportTimeAndGuiRegressionTestCase(unittest.TestCase):
@@ -1132,11 +1282,240 @@ class SyncScopeAndPerformanceTestCase(unittest.TestCase):
         self.assertIsNot(s2, main_session)
         self.assertIsNot(s1, s2)
 
-    def test_gui_sync_confirmation_shows_scope_and_can_cancel(self):
+    def test_gui_sync_plan_ready_can_cancel_and_confirms_selection(self):
         import tkinter as tk
 
         try:
             from zx.gui import App
+
+            with TemporaryDirectory() as td:
+                root = Path(td) / "sync"
+                cfg = Config(
+                    {
+                        "token": "",
+                        "sync_dir": str(root),
+                        "sync_formats": ["json", "md"],
+                    }
+                )
+                try:
+                    app = App(cfg)
+                except tk.TclError as exc:
+                    self.skipTest(f"无图形环境：{exc}")
+                try:
+                    app.withdraw()
+                    client, reporter, _years = build_fixture()
+                    plan = build_sync_plan(
+                        client, reporter, root, ("json", "md")
+                    )
+                    app._ask_subject_selection = lambda _plan: None
+                    app._on_sync_plan_ready(plan)
+                    app._drain_queue()
+                    self.assertEqual(app.sync_info_var.get(), "已取消同步")
+                    self.assertIn("已取消同步", app.log_text.get("1.0", "end"))
+                    app._busy = True
+                    app._ask_subject_selection = lambda _plan: ["数学"]
+                    app._on_sync_plan_ready(plan)
+                    self.assertEqual(app._pending_sync[0], plan)
+                    self.assertEqual(app._pending_sync[1], ["数学"])
+                    app._pending_sync = None
+                finally:
+                    app._stop = True
+                    app.destroy()
+        except ImportError as exc:
+            self.skipTest(str(exc))
+
+
+class SubjectPlanFlowTestCase(unittest.TestCase):
+    """实际列表生成范围、学科多选、分学科进度/中止/续传。"""
+
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "sync"
+        self.client, self.report_client, self.years = build_fixture()
+        self.logs = []
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_plan_lists_exact_subjects_years_and_counts(self):
+        plan = build_sync_plan(
+            self.client,
+            self.report_client,
+            self.root,
+            ("json", "md"),
+            log=self.logs.append,
+        )
+        self.assertEqual(
+            [sp.name for sp in plan.subjects], ["语文", "数学", "英语", "物理"]
+        )
+        counts = {
+            sp.name: (sp.report_count, sp.errorbook_count) for sp in plan.subjects
+        }
+        self.assertEqual(
+            counts,
+            {
+                "语文": (1, 1),
+                "数学": (2, 1),
+                "英语": (1, 1),
+                "物理": (1, 1),
+            },
+        )
+        text = plan_text(plan)
+        for code in ("2024-2025", "2025-2026", "2026-2027"):
+            self.assertIn(code, text)
+        self.assertIn("语文：学情报告 1 份，错题本 1 份", text)
+        self.assertIn("数学：学情报告 2 份，错题本 1 份", text)
+        self.assertIn("英语：学情报告 1 份，错题本 1 份", text)
+        self.assertIn("物理：学情报告 1 份，错题本 1 份", text)
+        self.assertNotIn("全部学科", text)
+        self.assertEqual(plan.total_tasks, 9)
+
+    def test_subject_progress_abort_and_resume_skips_completed(self):
+        plan = build_sync_plan(
+            self.client,
+            self.report_client,
+            self.root,
+            ("json", "md"),
+            log=self.logs.append,
+        )
+        events = []
+        checks = {"数学": 0}
+
+        def stop_subject(name):
+            if name == "数学":
+                checks["数学"] += 1
+                return checks["数学"] >= 2
+            return False
+
+        stats = sync_user_data(
+            self.client,
+            self.report_client,
+            self.root,
+            formats=("json", "md"),
+            plan=plan,
+            selected_subjects=["数学", "英语"],
+            subject_progress=events.append,
+            should_stop_subject=stop_subject,
+            log=self.logs.append,
+        )
+        self.assertFalse(stats.stopped)
+        math_rec = stats.subjects["数学"]
+        english_rec = stats.subjects["英语"]
+        self.assertEqual(math_rec["status"], "aborted")
+        self.assertEqual(math_rec["done"], 1)
+        self.assertEqual(math_rec["total"], 3)
+        self.assertEqual(math_rec["percent"], 33.3)
+        self.assertIn("已中止", math_rec["summary"])
+        self.assertEqual(english_rec["status"], "completed")
+        self.assertEqual(english_rec["done"], 2)
+        self.assertEqual(english_rec["total"], 2)
+        self.assertEqual(english_rec["percent"], 100.0)
+        self.assertEqual(stats.reports_total, 3)
+        self.assertEqual(stats.errorbooks_total, 2)
+        self.assertEqual(stats.reports_new, 2)  # 数学 1 份报告 + 英语 1 份
+        self.assertEqual(stats.errorbooks_new, 1)  # 仅英语执行了错题本
+
+        math_running = [
+            event
+            for event in events
+            if event["subject"] == "数学" and event["status"] == "running"
+        ]
+        self.assertTrue(math_running)
+        self.assertEqual(math_running[0]["percent"], 0.0)
+        self.assertIn("eta_text", math_running[0])
+        self.assertTrue(
+            any(
+                event["status"] == "running"
+                and event["done"] == 1
+                and event["total"] == 3
+                and event["percent"] == 33.3
+                for event in events
+                if event["subject"] == "数学"
+            )
+        )
+        math_final = [
+            event for event in events if event["subject"] == "数学"
+        ][-1]
+        self.assertEqual(math_final["status"], "aborted")
+        self.assertEqual(math_final["eta_seconds"], 0.0)
+        self.assertEqual(math_final["eta_text"], "0 秒")
+        self.assertTrue(
+            any(event["subject"] == "英语" and event["status"] == "completed" for event in events)
+        )
+
+        files = sorted(
+            p.relative_to(self.root).as_posix() for p in self.root.rglob("*") if p.is_file()
+        )
+        # 数学只完成了第一份考试报告；作业报告和错题本尚未写
+        self.assertTrue(any(p.startswith("学情报告/数学/2025-2026/") for p in files))
+        self.assertFalse(any(p.startswith("学情报告/数学/2026-2027/") for p in files))
+        self.assertFalse(any(p.startswith("错题本/数学/") for p in files))
+        # 英语完整完成
+        self.assertTrue(any(p.startswith("学情报告/英语/") for p in files))
+        self.assertTrue(any(p.startswith("错题本/英语/") for p in files))
+
+        # 再次生成计划：已完成的英语跳过，数学标记已中止待继续
+        plan2 = build_sync_plan(
+            self.client,
+            self.report_client,
+            self.root,
+            ("json", "md"),
+            log=self.logs.append,
+        )
+        by_name = {sp.name: sp for sp in plan2.subjects}
+        self.assertEqual(by_name["数学"].status, "aborted")
+        self.assertIn("上次已中止", by_name["数学"].note)
+        self.assertEqual(by_name["英语"].status, "completed")
+        self.assertIn("自动跳过", by_name["英语"].note)
+        self.assertEqual(by_name["语文"].status, "pending")
+        self.assertEqual(select_subjects(plan2), ["语文", "数学", "物理"])
+        self.assertEqual(select_subjects(plan2, ["02"]), ["数学"])
+        self.assertEqual(select_subjects(plan2, ["英语"]), [])
+        self.assertEqual(
+            select_subjects(plan2, ["英语"], full=True), ["英语"]
+        )
+
+        # 只续传数学；英语保持跳过
+        stats2 = sync_user_data(
+            self.client,
+            self.report_client,
+            self.root,
+            formats=("json", "md"),
+            plan=plan2,
+            selected_subjects=["数学"],
+            subject_progress=events.append,
+            log=self.logs.append,
+        )
+        self.assertEqual(stats2.subjects["数学"]["status"], "completed")
+        self.assertEqual(stats2.subjects["数学"]["done"], 3)
+        self.assertEqual(stats2.subjects["英语"]["status"], "skipped")
+        files2 = sorted(
+            p.relative_to(self.root).as_posix() for p in self.root.rglob("*") if p.is_file()
+        )
+        self.assertTrue(any(p.startswith("学情报告/数学/2026-2027/") for p in files2))
+        self.assertTrue(any(p.startswith("错题本/数学/") for p in files2))
+        state = json.loads((self.root / ".sync_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["subjects"]["数学"]["status"], "completed")
+        self.assertEqual(state["subjects"]["英语"]["status"], "completed")
+
+    def test_eta_estimate_and_format(self):
+        self.assertIsNone(estimate_eta(10, 0, 5))
+        self.assertEqual(estimate_eta(10, 2, 5), 15.0)
+        self.assertEqual(estimate_eta(10, 5, 5), 0.0)
+        self.assertEqual(format_eta(None), "计算中…")
+        self.assertEqual(format_eta(0), "0 秒")
+        self.assertEqual(format_eta(0.5), "<1 秒")
+        self.assertEqual(format_eta(65), "1 分 05 秒")
+        self.assertEqual(format_eta(3660), "1 小时 01 分")
+
+    def test_gui_sync_row_progress_and_aborted_status(self):
+        import tkinter as tk
+
+        from zx.sync import SyncPlan
+
+        try:
+            from zx.gui import App
+            from zx.sync import SubjectPlan
 
             with TemporaryDirectory() as td:
                 cfg = Config(
@@ -1152,17 +1531,50 @@ class SyncScopeAndPerformanceTestCase(unittest.TestCase):
                     self.skipTest(f"无图形环境：{exc}")
                 try:
                     app.withdraw()
-                    app.save_settings = lambda: None
-                    with patch("zx.gui.messagebox.askyesno", return_value=False) as asked:
-                        app.on_sync()
-                    self.assertTrue(asked.called)
-                    message = asked.call_args.args[1]
-                    self.assertIn("学年范围", message)
-                    self.assertIn("全部学科", message)
-                    self.assertIn("最近 3 个学年", message)
-                    self.assertEqual(app.sync_info_var.get(), "已取消同步")
-                    app._drain_queue()
-                    self.assertIn("已取消同步", app.log_text.get("1.0", "end"))
+                    plan = SyncPlan(
+                        root=Path(td) / "sync",
+                        formats=("json", "md"),
+                        years=[],
+                        subjects=[
+                            SubjectPlan(
+                                name="数学",
+                                code="02",
+                                tasks=[
+                                    SimpleNamespace(kind="report")
+                                    for _ in range(3)
+                                ],
+                            )
+                        ],
+                    )
+                    app._reset_sync_rows(plan, ["数学"])
+                    app._update_sync_row(
+                        {
+                            "subject": "数学",
+                            "status": "running",
+                            "done": 1,
+                            "total": 3,
+                            "percent": 33.3,
+                            "eta_text": "2 分 00 秒",
+                            "summary": "数学：同步中（1/3，33%）",
+                        }
+                    )
+                    row = app._sync_rows["数学"]
+                    self.assertEqual(row["pct"].cget("text"), "33%")
+                    self.assertEqual(row["count"].cget("text"), "1/3")
+                    self.assertEqual(row["status"].cget("text"), "同步中")
+                    self.assertIn("2 分 00 秒", row["eta"].cget("text"))
+                    app._update_sync_row(
+                        {
+                            "subject": "数学",
+                            "status": "aborted",
+                            "done": 1,
+                            "total": 3,
+                            "percent": 33.3,
+                            "summary": "数学：已中止（1/3，33%）",
+                        }
+                    )
+                    self.assertEqual(row["status"].cget("text"), "已中止")
+                    self.assertEqual(str(row["button"].cget("state")), "disabled")
                 finally:
                     app._stop = True
                     app.destroy()

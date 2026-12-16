@@ -441,6 +441,25 @@ class ReportClient:
             raise ReportError(-1, "作业详情需要登录态（token）：请先刷新登录态。")
 
     # ------------------------------------------------------------ 查询
+    def subjects(self) -> List[Dict[str, str]]:
+        """报告筛选页的学科列表（``getSubject``，接口实际返回 code/name）。"""
+        raw = self.call("/getSubject") or []
+        out: List[Dict[str, str]] = []
+        seen: set = set()
+        for entry in raw if isinstance(raw, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            code = str(entry.get("code") or entry.get("subjectCode") or "").strip()
+            name = str(entry.get("name") or entry.get("subjectName") or "").strip()
+            if not name:
+                continue
+            code = code.zfill(2) if code.isdigit() else code
+            if code in seen:
+                continue
+            seen.add(code)
+            out.append({"code": code, "name": name})
+        return out
+
     def list_reports(
         self,
         report_type: str = "exam",
@@ -450,6 +469,7 @@ class ReportClient:
         limit: int = 0,
         year_bounds: Optional[Sequence[Tuple[int, int]]] = None,
         progress: Optional[Callable[[str], None]] = None,
+        subject_code: str = "",
     ) -> List[Dict[str, Any]]:
         """按学年拉报告列表（``report_type`` 取 exam / homework）。
 
@@ -459,6 +479,8 @@ class ReportClient:
         items: List[Dict[str, Any]] = []
         seen: set = set()
         windows = list(year_bounds) if year_bounds is not None else recent_bounds(years)
+        code_text = str(subject_code or "").strip()
+        code_text = code_text.zfill(2) if code_text.isdigit() else code_text
         say = progress or (lambda *_: None)
         workers = 1 if limit else min(2, _request_workers(self))
         for wi, (start, end) in enumerate(windows, start=1):
@@ -466,15 +488,17 @@ class ReportClient:
                 say(
                     f"考试报告列表：第 {wi}/{len(windows)} 个学年，第 {page} 页…"
                 )
-                return self.call(
-                    "/getPageAllExamList",
-                    pageIndex=page,
-                    pageSize=20,
-                    startSchoolYear=start,
-                    endSchoolYear=end,
-                    reportType=report_type,
-                    actualPosition=0,
-                ) or {}
+                payload: Dict[str, Any] = {
+                    "pageIndex": page,
+                    "pageSize": 20,
+                    "startSchoolYear": start,
+                    "endSchoolYear": end,
+                    "reportType": report_type,
+                    "actualPosition": 0,
+                }
+                if code_text:
+                    payload["subjectCode"] = code_text
+                return self.call("/getPageAllExamList", **payload) or {}
 
             page_iter = _iter_pages(fetch_page, MAX_LIST_PAGES, workers=workers)
             try:

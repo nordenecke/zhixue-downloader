@@ -4,9 +4,12 @@
 
 * 单向：只读取智学网当前账号的数据写到本地，不向平台回写任何内容；
 * 只同步当前用户自己的数据（学情报告 / 错题本），不包含「全国试卷」试卷库；
-* 不做关键词 / 学科过滤：覆盖账号下全部学科、最近 3 个学年（含当前学年）；
+* 覆盖账号下全部学科、最近 3 个学年（含当前学年）；
 * 输出目录第一层按「学科」，第二层按「学年」分类；
-* 增量：``<同步目录>/.sync_state.json`` 记录每条数据的内容指纹与已落盘文件；
+* 同步前先实际拉取列表生成计划，由用户勾选学科并确认；
+* 按学科分别统计进度（份数百分比 + 动态预计剩余时间），支持单独中止某个学科，
+  其他学科继续完成；再次同步时跳过已完成的学科，只处理未完成 / 上次被中止的学科；
+* 增量：``<同步目录>/.sync_state.json`` 记录每条数据与每个学科的状态；
   每次同步先比对状态与本地文件，只重新抓取 / 重写发生变化、缺失或格式变更的部分。
 
 目录结构::
@@ -28,6 +31,7 @@ import json
 import os
 import re
 import shutil
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -35,7 +39,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 
 from . import formats as fmt
 from . import report_types as rt
-from .api import AcademicYear, AuthError, NoTopicData, ZhixueClient, ZhixueError
+from .api import AcademicYear, AuthError, NoTopicData
 from .export import ExportOptions, ImageDownloader, export_paper, safe_name
 from .homework_report import build_homework_report, export_homework
 from .paths import resolve_root
@@ -44,12 +48,21 @@ from .schoolyear import CST, bounds, current_year_start, recent_bounds
 from .throttle import RiskStop
 
 SYNC_STATE_NAME = ".sync_state.json"
-STATE_VERSION = 1
+STATE_VERSION = 2
 REPORT_DIR = "学情报告"
 ERRORBOOK_DIR = "错题本"
 SUPPORTED_FORMATS = ("json", "md", "docx", "pdf")
 DEFAULT_FORMATS = ("json", "md")
 SYNC_YEARS = 3
+
+STATUS_LABELS = {
+    "pending": "待同步",
+    "completed": "已完成",
+    "aborted": "已中止",
+    "partial": "部分完成",
+    "skipped": "已完成（跳过）",
+    "running": "同步中",
+}
 
 # 列表里会随「已读/新消息」变化的字段，不参与内容指纹
 _VOLATILE_KEYS = {
@@ -62,6 +75,10 @@ _VOLATILE_KEYS = {
     "unread",
     "hasNew",
 }
+
+
+class SyncCancelled(RuntimeError):
+    """同步范围扫描被用户中止（例如预览阶段点了全局「中止」）。"""
 
 
 def now_iso() -> str:
@@ -77,6 +94,11 @@ def normalize_formats(formats: Iterable[Any] | str | None) -> Tuple[str, ...]:
         if name in SUPPORTED_FORMATS and name not in out:
             out.append(name)
     return tuple(out) if out else DEFAULT_FORMATS
+
+
+def _normalize_code(value: Any) -> str:
+    text = str(value or "").strip()
+    return text.zfill(2) if text.isdigit() else text
 
 
 def academic_year_of_ms(ms: Any) -> str:
@@ -102,7 +124,7 @@ def recent_year_codes(count: int = SYNC_YEARS, now: datetime | None = None) -> L
 
 
 def sync_scope_text() -> str:
-    """同步前向用户展示的「学科 + 学年」范围说明。"""
+    """兼容旧调用的粗略范围说明；实际同步前用 :func:`plan_text` 展示真实列表。"""
     codes = list(reversed(recent_year_codes()))
     subjects = "、".join(rt.SUBJECT_NAMES.values())
     return (
@@ -215,6 +237,13 @@ def _homework_subject(item: Dict[str, Any], report: Optional[Dict[str, Any]] = N
     return rt.subject_name(item.get("subjectCode"), "未知科目") or "未知科目"
 
 
+def _paper_matches(paper: Dict[str, Any], subject: str, code: str) -> bool:
+    pcode = _normalize_code(paper.get("subjectCode"))
+    if code and pcode and pcode == code:
+        return True
+    return _subject_name(paper) == subject
+
+
 def _numeric(value: Any) -> Optional[float]:
     if isinstance(value, bool) or value in (None, ""):
         return None
@@ -311,33 +340,45 @@ class _SyncState:
         self.path = self.root / SYNC_STATE_NAME
         self.log = log
         self.items: Dict[str, Dict[str, Any]] = {}
+        self.subjects: Dict[str, Dict[str, Any]] = {}
         self.dirty = False
 
     def load(self) -> None:
         if not self.path.exists():
             self.items = {}
+            self.subjects = {}
             return
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             self.log(f"⚠ 同步状态文件损坏，将重新建立：{exc}")
             self.items = {}
+            self.subjects = {}
             return
         raw_items = data.get("items") if isinstance(data, dict) else None
+        raw_subjects = data.get("subjects") if isinstance(data, dict) else None
         if not isinstance(raw_items, dict):
             self.log("⚠ 同步状态文件格式不正确，将重新建立")
             self.items = {}
+            self.subjects = {}
             return
         self.items = {str(key): value for key, value in raw_items.items() if isinstance(value, dict)}
+        self.subjects = (
+            {str(key): value for key, value in raw_subjects.items() if isinstance(value, dict)}
+            if isinstance(raw_subjects, dict)
+            else {}
+        )
 
     def save(self) -> bool:
         payload = {
             "version": STATE_VERSION,
             "updatedAt": now_iso(),
             "items": self.items,
+            "subjects": self.subjects,
         }
         tmp = self.path.with_name(self.path.name + f".{os.getpid()}.tmp")
         try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(tmp, self.path)
             self.dirty = False
@@ -350,6 +391,511 @@ class _SyncState:
             except OSError:
                 pass
             return False
+
+
+@dataclass
+class SyncTask:
+    """一个可独立计数的同步单元：某学科的某份学情报告，或某份错题本试卷。"""
+
+    key: str
+    kind: str  # report | errorbook
+    subject: str
+    subject_code: str
+    year: str
+    source: str  # exam | homework | errorbook
+    item_id: str
+    fingerprint: str
+    label: str
+    item: Dict[str, Any] = field(default_factory=dict)
+    exam: Dict[str, Any] = field(default_factory=dict)
+    paper: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class SubjectPlan:
+    name: str
+    code: str = ""
+    tasks: List[SyncTask] = field(default_factory=list)
+    status: str = "pending"
+    note: str = ""
+    fingerprint: str = ""
+
+    @property
+    def report_count(self) -> int:
+        return sum(1 for task in self.tasks if task.kind == "report")
+
+    @property
+    def errorbook_count(self) -> int:
+        return sum(1 for task in self.tasks if task.kind == "errorbook")
+
+    @property
+    def status_label(self) -> str:
+        return STATUS_LABELS.get(self.status, self.status)
+
+
+@dataclass
+class SyncPlan:
+    root: Path
+    formats: Tuple[str, ...]
+    years: List[AcademicYear]
+    subjects: List[SubjectPlan] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+
+    @property
+    def total_tasks(self) -> int:
+        return sum(len(subject.tasks) for subject in self.subjects)
+
+
+def _resolve_rel(root: Path, rel: str) -> Optional[Path]:
+    if not rel:
+        return None
+    target = (root / rel).resolve()
+    try:
+        target.relative_to(root.resolve())
+    except ValueError:
+        return None
+    return target
+
+
+def _report_unchanged(root: Path, old: Dict[str, Any], fingerprint: str, formats: Sequence[str]) -> bool:
+    if not old or old.get("kind") != "report" or old.get("fingerprint") != fingerprint:
+        return False
+    outputs = old.get("outputs")
+    if not isinstance(outputs, list) or not outputs:
+        return False
+    for output in outputs:
+        if not isinstance(output, dict):
+            return False
+        folder = _resolve_rel(root, str(output.get("folder") or ""))
+        if folder is None or not folder.is_dir():
+            return False
+        if not _files_exist(folder, "report", formats):
+            return False
+    return True
+
+
+def _errorbook_unchanged(
+    root: Path, old: Dict[str, Any], fingerprint: str, formats: Sequence[str]
+) -> bool:
+    if not old or old.get("kind") != "errorbook" or old.get("fingerprint") != fingerprint:
+        return False
+    status = old.get("status")
+    if status == "empty":
+        return True
+    if status != "ok":
+        return False
+    folder = _resolve_rel(root, str(old.get("folder") or ""))
+    if folder is None or not folder.is_dir():
+        return False
+    return _files_exist(folder, "paper", formats)
+
+
+def _task_complete(state: _SyncState, root: Path, task: SyncTask, formats: Sequence[str]) -> bool:
+    old = state.items.get(task.key) or {}
+    if task.kind == "report":
+        return _report_unchanged(root, old, task.fingerprint, formats)
+    return _errorbook_unchanged(root, old, task.fingerprint, formats)
+
+
+def _subject_catalog(report_client: Any, log: Callable[[str], None]) -> List[Tuple[str, str]]:
+    """返回 [(学科编码, 学科名称)]；接口失败时回退内置学科表。"""
+    raw: Any = []
+    if hasattr(report_client, "subjects"):
+        try:
+            raw = report_client.subjects()
+        except (AuthError, RiskStop):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log(f"⚠ 学科列表获取失败（{exc}），使用内置学科表")
+            raw = []
+    out: List[Tuple[str, str]] = []
+    seen: set = set()
+    for entry in raw or []:
+        if isinstance(entry, dict):
+            code = _normalize_code(entry.get("code") or entry.get("subjectCode"))
+            name = str(entry.get("name") or entry.get("subjectName") or "").strip()
+        else:
+            code = _normalize_code(getattr(entry, "code", ""))
+            name = str(getattr(entry, "name", "") or "").strip()
+        if not name:
+            continue
+        if code in seen:
+            continue
+        seen.add(code)
+        out.append((code, name))
+    if not out:
+        out = [(_normalize_code(code), name) for code, name in rt.SUBJECT_NAMES.items()]
+    return out
+
+
+def _build_subject_index(catalog: Sequence[Tuple[str, str]]):
+    by_code: Dict[str, str] = {code: name for code, name in catalog if code}
+    by_name: Dict[str, str] = {name: code for code, name in catalog}
+    return by_code, by_name
+
+
+def _subject_label(code: str, name: str, by_code: Dict[str, str]) -> str:
+    if code and code in by_code:
+        return by_code[code]
+    if name:
+        return name
+    return rt.subject_name(code, "未知科目") or "未知科目"
+
+
+def _make_subject_plan(
+    subjects: Dict[str, SubjectPlan], code: str, name: str, by_code: Dict[str, str]
+) -> SubjectPlan:
+    code = _normalize_code(code)
+    canonical = _subject_label(code, name, by_code)
+    if canonical in subjects:
+        plan = subjects[canonical]
+        if code and not plan.code:
+            plan.code = code
+        return plan
+    plan = SubjectPlan(name=canonical, code=code)
+    subjects[canonical] = plan
+    return plan
+
+
+def build_sync_plan(
+    client: Any,
+    report_client: Any,
+    root: os.PathLike[str] | str,
+    formats: Iterable[Any] | str | None = DEFAULT_FORMATS,
+    *,
+    log: Callable[[str], None] = lambda *_: None,
+    status: Optional[Callable[[str], None]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> SyncPlan:
+    """实际拉取一次列表，生成「学科 + 学年 + 份数」的同步计划及状态。"""
+    fmt_list = normalize_formats(formats)
+    say = status or (lambda *_: None)
+    stop = should_stop or (lambda: False)
+
+    root_path = Path(root).expanduser()
+    root_path.mkdir(parents=True, exist_ok=True)
+    resolved, note = resolve_root(root_path)
+    if note:
+        log(note.splitlines()[0])
+    root_path = Path(resolved)
+
+    years = _resolve_years(client, log)
+    windows = [(year.begin_ms, year.end_ms) for year in years]
+    if years:
+        log(f"学年范围：{years[-1].code} ～ {years[0].code}（共 {len(years)} 个学年）")
+
+    plan = SyncPlan(root=root_path, formats=fmt_list, years=list(years))
+    catalog = _subject_catalog(report_client, log)
+    by_code, by_name = _build_subject_index(catalog)
+    subjects: Dict[str, SubjectPlan] = {}
+
+    def check_stop() -> None:
+        if stop():
+            raise SyncCancelled("已取消同步范围扫描")
+
+    # 1) 考试报告：按学科逐个拉取，服务端按 subjectCode 过滤
+    log(f"拉取考试报告列表（{len(windows)} 个学年，按学科）…")
+    for code, name in catalog:
+        check_stop()
+        canonical = _subject_label(code, name, by_code)
+        say(f"拉取考试报告列表：{canonical}…")
+        try:
+            items = report_client.list_reports(
+                "exam",
+                year_bounds=windows,
+                progress=None,
+                subject_code=code,
+            ) or []
+        except (AuthError, RiskStop):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            message = f"考试报告列表获取失败（{canonical}）：{exc}"
+            plan.errors.append(message)
+            log(f"⚠ {message}")
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            exam_id = str(
+                item.get("examId") or item.get("homeworkId") or item.get("examName") or ""
+            ).strip()
+            if not exam_id:
+                continue
+            item_copy = dict(item)
+            item_copy.setdefault("_source", "exam")
+            ms = item_date_ms(item_copy, "exam")
+            year = academic_year_of_ms(ms) or "未知学年"
+            subject_plan = _make_subject_plan(subjects, code, canonical, by_code)
+            label = str(item_copy.get("examName") or exam_id)
+            task = SyncTask(
+                key=f"report:exam:{exam_id}:{subject_plan.name}",
+                kind="report",
+                subject=subject_plan.name,
+                subject_code=subject_plan.code,
+                year=year,
+                source="exam",
+                item_id=exam_id,
+                fingerprint=content_fingerprint(
+                    {"item": item_copy, "subject": subject_plan.name}, fmt_list
+                ),
+                label=label,
+                item=item_copy,
+            )
+            subject_plan.tasks.append(task)
+
+    # 2) 作业报告：列表接口一次返回全部学科，再按 subjectCode 归类
+    check_stop()
+    log("拉取作业报告列表…")
+    say("拉取作业报告列表…")
+    try:
+        homework_items = report_client.homework_list(year_bounds=windows, progress=None) or []
+    except (AuthError, RiskStop):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        message = f"作业报告列表获取失败：{exc}"
+        plan.errors.append(message)
+        log(f"⚠ {message}")
+        homework_items = []
+    for item in homework_items:
+        if not isinstance(item, dict):
+            continue
+        homework_id = str(
+            item.get("homeworkId") or item.get("homeworkName") or ""
+        ).strip()
+        if not homework_id:
+            continue
+        item_copy = dict(item)
+        item_copy["_source"] = "homework"
+        code = _normalize_code(item_copy.get("subjectCode") or "")
+        name = _homework_subject(item_copy)
+        if code and code in by_code:
+            name = by_code[code]
+        elif not code and name in by_name:
+            code = by_name[name]
+        subject_plan = _make_subject_plan(subjects, code, name, by_code)
+        ms = item_date_ms(item_copy, "homework")
+        year = academic_year_of_ms(ms) or "未知学年"
+        label = str(item_copy.get("homeworkName") or homework_id)
+        task = SyncTask(
+            key=f"report:homework:{homework_id}:{subject_plan.name}",
+            kind="report",
+            subject=subject_plan.name,
+            subject_code=subject_plan.code,
+            year=year,
+            source="homework",
+            item_id=homework_id,
+            fingerprint=content_fingerprint(
+                {"item": item_copy, "subject": subject_plan.name}, fmt_list
+            ),
+            label=label,
+            item=item_copy,
+        )
+        subject_plan.tasks.append(task)
+
+    # 3) 错题本：先枚举考试与试卷，按试卷学科归类
+    check_stop()
+    log("拉取考试列表（错题本）…")
+    say("拉取考试列表（错题本）…")
+    try:
+        exams = client.exams(years=years) or []
+    except (AuthError, RiskStop):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        message = f"考试列表获取失败（错题本）：{exc}"
+        plan.errors.append(message)
+        log(f"⚠ {message}")
+        exams = []
+    exam_total = len(exams)
+    error_total = 0
+    for exam_index, exam in enumerate(exams, start=1):
+        check_stop()
+        if not isinstance(exam, dict):
+            continue
+        exam_id = str(exam.get("examId") or "").strip()
+        if not exam_id:
+            continue
+        exam_name = str(exam.get("examName") or exam_id)
+        say(f"读取错题本试卷列表 {exam_index}/{exam_total}：{exam_name}")
+        try:
+            papers = client.papers(exam_id) or []
+        except (AuthError, RiskStop):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            message = f"错题本试卷列表获取失败：{exam_name}"
+            plan.errors.append(message)
+            log(f"✗ {message}（{exc}）")
+            continue
+        for paper in papers:
+            if not isinstance(paper, dict):
+                continue
+            paper_id = str(paper.get("paperId") or "").strip()
+            if not paper_id:
+                continue
+            code = _normalize_code(paper.get("subjectCode") or "")
+            name = _subject_name(paper)
+            if code and code in by_code:
+                name = by_code[code]
+            subject_plan = _make_subject_plan(subjects, code, name, by_code)
+            ms = item_date_ms(exam, "exam") or item_date_ms(paper, "exam")
+            year = academic_year_of_ms(ms) or "未知学年"
+            paper_name = str(paper.get("paperName") or paper.get("title") or name)
+            error_total += 1
+            task = SyncTask(
+                key=f"errorbook:{exam_id}:{paper_id}",
+                kind="errorbook",
+                subject=subject_plan.name,
+                subject_code=subject_plan.code,
+                year=year,
+                source="errorbook",
+                item_id=paper_id,
+                fingerprint=content_fingerprint(
+                    {"exam": exam, "paper": paper, "subject": subject_plan.name}, fmt_list
+                ),
+                label=f"{exam_name} / {paper_name}",
+                exam=dict(exam),
+                paper=dict(paper),
+            )
+            subject_plan.tasks.append(task)
+    log(f"错题本：{exam_total} 场考试，{error_total} 份试卷")
+
+    # 4) 计算学科计划指纹与上次状态
+    state = _SyncState(root_path, log=log)
+    state.load()
+    year_codes = [year.code for year in years]
+    ordered = list(subjects.values())
+    # 按内置学科顺序展示（语文、数学、英语、物理…），未知学科排最后
+    order = {name: idx for idx, (_, name) in enumerate(catalog)}
+    ordered.sort(key=lambda sp: (order.get(sp.name, 10**6), sp.code, sp.name))
+    for sp in ordered:
+        sp.fingerprint = content_fingerprint(
+            {
+                "subject": sp.name,
+                "years": year_codes,
+                "tasks": [[task.key, task.fingerprint] for task in sp.tasks],
+            },
+            fmt_list,
+        )
+        old = state.subjects.get(sp.name) or {}
+        status = "pending"
+        note_text = ""
+        if old.get("fingerprint") == sp.fingerprint:
+            old_status = str(old.get("status") or "")
+            if old_status == "completed":
+                if all(
+                    _task_complete(state, root_path, task, fmt_list) for task in sp.tasks
+                ):
+                    status = "completed"
+                    note_text = "已完成，将自动跳过"
+                else:
+                    status = "pending"
+                    note_text = "本地文件不完整，需要修复"
+            elif old_status in ("aborted", "partial"):
+                status = old_status
+                note_text = (
+                    "上次已中止，可继续同步"
+                    if old_status == "aborted"
+                    else "上次部分完成，可继续同步"
+                )
+            else:
+                status = "pending"
+        elif old:
+            status = "pending"
+            note_text = "有新数据或同步设置变化"
+        sp.status = status
+        sp.note = note_text
+    plan.subjects = ordered
+    return plan
+
+
+def plan_text(plan: SyncPlan) -> str:
+    """同步前展示的「确切学年 + 真实学科列表 + 份数 + 上次状态」。"""
+    years = sorted(plan.years, key=lambda item: item.code)
+    year_text = "、".join(year.code for year in years) if years else "—"
+    lines = [
+        f"同步目录：{plan.root}",
+        f"输出格式：{' / '.join(plan.formats)}",
+        f"学年范围（最近 {len(years)} 个学年）：{year_text}",
+    ]
+    if not plan.subjects:
+        lines.append("学科范围：没有找到可同步的学情报告 / 错题本")
+    else:
+        lines.append(
+            f"学科范围（共 {len(plan.subjects)} 个学科，"
+            f"合计 {plan.total_tasks} 份数据）："
+        )
+        for sp in plan.subjects:
+            state_text = sp.status_label + (f"（{sp.note}）" if sp.note else "")
+            lines.append(
+                f"  · {sp.name}：学情报告 {sp.report_count} 份，"
+                f"错题本 {sp.errorbook_count} 份 · {state_text}"
+            )
+    if plan.errors:
+        lines.append(f"注意：扫描范围时有 {len(plan.errors)} 条警告，详见日志。")
+    return "\n".join(lines)
+
+
+def select_subjects(
+    plan: SyncPlan, requested: Optional[Iterable[str]] = None, *, full: bool = False
+) -> List[str]:
+    """根据用户选择/默认规则返回要同步的学科名列表。
+
+    默认：跳过状态为 ``completed`` 的学科，只处理待同步 / 已中止 / 部分完成的学科；
+    ``full=True`` 时全部重新处理。显式 ``requested`` 可传学科名称或编码。
+    """
+    if requested is None:
+        return [
+            sp.name for sp in plan.subjects if full or sp.status != "completed"
+        ]
+    wanted = {str(item).strip() for item in requested if str(item).strip()}
+    chosen: List[str] = []
+    for sp in plan.subjects:
+        match = sp.name in wanted or (sp.code and sp.code in wanted)
+        if not match:
+            continue
+        if not full and sp.status == "completed":
+            continue
+        if sp.name not in chosen:
+            chosen.append(sp.name)
+    return chosen
+
+
+def unknown_subjects(plan: SyncPlan, requested: Iterable[str]) -> List[str]:
+    known = set()
+    for sp in plan.subjects:
+        known.add(sp.name)
+        if sp.code:
+            known.add(sp.code)
+    return [str(item) for item in requested if str(item).strip() and str(item).strip() not in known]
+
+
+def default_selected_subjects(plan: SyncPlan) -> List[str]:
+    return select_subjects(plan, None, full=False)
+
+
+def estimate_eta(elapsed: float, done: int, total: int) -> Optional[float]:
+    """按已完成份数估算剩余秒数；还没完成任何一份时返回 None（计算中）。"""
+    remaining = max(0, int(total) - int(done))
+    if remaining <= 0:
+        return 0.0
+    if done <= 0 or elapsed <= 0:
+        return None
+    return float(elapsed) / float(done) * float(remaining)
+
+
+def format_eta(seconds: Optional[float]) -> str:
+    if seconds is None:
+        return "计算中…"
+    if seconds <= 0:
+        return "0 秒"
+    if seconds < 1:
+        return "<1 秒"
+    if seconds < 60:
+        return f"{int(round(seconds))} 秒"
+    minutes, secs = divmod(int(round(seconds)), 60)
+    if minutes < 60:
+        return f"{minutes} 分 {secs:02d} 秒"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} 小时 {minutes:02d} 分"
 
 
 @dataclass
@@ -371,9 +917,27 @@ class SyncStats:
     errorbooks_empty: int = 0
     errorbooks_failed: int = 0
     errors: List[str] = field(default_factory=list)
+    subjects: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     def summary(self) -> str:
-        head = "同步已停止" if self.stopped else "同步完成"
+        aborted = [
+            name
+            for name, rec in self.subjects.items()
+            if str(rec.get("status") or "") == "aborted"
+        ]
+        partial = [
+            name
+            for name, rec in self.subjects.items()
+            if str(rec.get("status") or "") == "partial"
+        ]
+        if self.stopped:
+            head = "同步已中止"
+        elif aborted:
+            head = f"同步完成（{'、'.join(aborted)} 已中止）"
+        elif partial:
+            head = f"同步完成（{'、'.join(partial)} 有失败项）"
+        else:
+            head = "同步完成"
         reports = (
             f"学情报告 新增 {self.reports_new}，更新 {self.reports_updated}，"
             f"未变化 {self.reports_unchanged}，失败 {self.reports_failed}"
@@ -383,7 +947,15 @@ class SyncStats:
             f"未变化 {self.errorbooks_unchanged}，空数据 {self.errorbooks_empty}，"
             f"失败 {self.errorbooks_failed}"
         )
-        return f"{head}（{self.root}）：{reports}；{errorbooks}"
+        line = f"{head}（{self.root}）：{reports}；{errorbooks}"
+        subject_lines = [
+            str(rec.get("summary") or rec.get("name") or "")
+            for rec in self.subjects.values()
+            if rec.get("summary")
+        ]
+        if subject_lines:
+            return line + "\n" + "\n".join(subject_lines)
+        return line
 
     def as_dict(self) -> Dict[str, Any]:
         return {
@@ -407,6 +979,7 @@ class SyncStats:
                 "empty": self.errorbooks_empty,
                 "failed": self.errorbooks_failed,
             },
+            "subjects": {name: dict(rec) for name, rec in self.subjects.items()},
             "errors": list(self.errors),
         }
 
@@ -439,17 +1012,29 @@ class _Syncer:
         threads: int = 6,
         progress: Optional[Callable[[int, int], None]] = None,
         status: Optional[Callable[[str], None]] = None,
+        plan: Optional[SyncPlan] = None,
+        selected_subjects: Optional[Iterable[str]] = None,
+        subject_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+        should_stop_subject: Optional[Callable[[str], bool]] = None,
     ):
         self.client = client
         self.report_client = report_client
-        self.root = Path(root)
-        self.formats = tuple(formats)
+        self.plan = plan
+        if plan is not None:
+            self.root = Path(plan.root)
+            self.formats = tuple(plan.formats)
+        else:
+            self.root = Path(root).expanduser()
+            self.formats = tuple(formats)
         self.full = bool(full)
         self.log = log
         self.should_stop = should_stop or (lambda: False)
         self.threads = max(1, int(threads or 6))
         self._progress_cb = progress or (lambda *_: None)
         self._status_cb = status or (lambda *_: None)
+        self._subject_progress_cb = subject_progress or (lambda *_: None)
+        self.should_stop_subject = should_stop_subject or (lambda _name: False)
+        self.selected_subjects = list(selected_subjects) if selected_subjects is not None else None
         self.stats = SyncStats(
             root=str(self.root), formats=self.formats, startedAt=now_iso()
         )
@@ -474,6 +1059,7 @@ class _Syncer:
             tree=False,
             duplicate="overwrite",
         )
+        self._report_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
     # ------------------------------------------------------------ 界面进度
     def _progress(self, done: int, total: int) -> None:
@@ -488,6 +1074,24 @@ class _Syncer:
         except Exception:  # noqa: BLE001
             pass
 
+    def _emit_subject(self, subject: SubjectPlan, rec: Dict[str, Any], status: str) -> None:
+        try:
+            self._subject_progress_cb(
+                {
+                    "subject": subject.name,
+                    "code": subject.code,
+                    "status": status,
+                    "done": rec["done"],
+                    "total": rec["total"],
+                    "percent": rec["percent"],
+                    "eta_seconds": rec["eta_seconds"],
+                    "eta_text": rec["eta_text"],
+                    "summary": rec["summary"],
+                }
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
     # ------------------------------------------------------------ 路径工具
     def _rel(self, folder: Path) -> str:
         try:
@@ -496,14 +1100,7 @@ class _Syncer:
             return ""
 
     def _resolve_rel(self, rel: str) -> Optional[Path]:
-        if not rel:
-            return None
-        target = (self.root / rel).resolve()
-        try:
-            target.relative_to(self.root.resolve())
-        except ValueError:
-            return None
-        return target
+        return _resolve_rel(self.root, rel)
 
     def _remove_folder(self, rel: str) -> None:
         target = self._resolve_rel(rel)
@@ -520,127 +1117,95 @@ class _Syncer:
         except Exception:  # noqa: BLE001
             return False
 
+    def _subject_stop_requested(self, name: str) -> bool:
+        try:
+            return bool(self.should_stop_subject(name))
+        except Exception:  # noqa: BLE001
+            return False
+
     def _save_state(self) -> None:
         if self.state.dirty:
             self.state.save()
 
     # ------------------------------------------------------------ 增量判断
     def _report_unchanged(self, old: Dict[str, Any], fingerprint: str) -> bool:
-        if not old or old.get("kind") != "report" or old.get("fingerprint") != fingerprint:
-            return False
-        outputs = old.get("outputs")
-        if not isinstance(outputs, list) or not outputs:
-            return False
-        for output in outputs:
-            if not isinstance(output, dict):
-                return False
-            folder = self._resolve_rel(str(output.get("folder") or ""))
-            if folder is None or not folder.is_dir():
-                return False
-            if not _files_exist(folder, "report", self.formats):
-                return False
-        return True
+        return _report_unchanged(self.root, old, fingerprint, self.formats)
 
     def _errorbook_unchanged(self, old: Dict[str, Any], fingerprint: str) -> bool:
-        if not old or old.get("kind") != "errorbook" or old.get("fingerprint") != fingerprint:
-            return False
-        status = old.get("status")
-        if status == "empty":
-            return True
-        if status != "ok":
-            return False
-        folder = self._resolve_rel(str(old.get("folder") or ""))
-        if folder is None or not folder.is_dir():
-            return False
-        return _files_exist(folder, "paper", self.formats)
+        return _errorbook_unchanged(self.root, old, fingerprint, self.formats)
+
+    def _task_unchanged(self, task: SyncTask) -> bool:
+        old = self.state.items.get(task.key) or {}
+        if task.kind == "report":
+            return self._report_unchanged(old, task.fingerprint)
+        return self._errorbook_unchanged(old, task.fingerprint)
 
     # ------------------------------------------------------------ 报告同步
-    def _sync_report_item(self, item: Dict[str, Any], source: str) -> None:
-        if not isinstance(item, dict):
-            return
-        item_id = str(
-            item.get("examId") or item.get("homeworkId") or item.get("homeworkName") or ""
-        ).strip()
-        if not item_id:
-            raise ValueError("列表项缺少 ID")
-        label = str(item.get("examName") or item.get("homeworkName") or item_id)
-        key = f"report:{source}:{item_id}"
-        fingerprint = content_fingerprint(item, self.formats)
-        old = self.state.items.get(key) or {}
-
-        self.stats.reports_total += 1
-        if not self.full and self._report_unchanged(old, fingerprint):
-            self.stats.reports_unchanged += 1
-            return
-
-        ms = item_date_ms(item, source)
-        year = academic_year_of_ms(ms) or "未知学年"
-        self.log(f"→ 学情报告：{label}")
-
-        plans: List[Tuple[str, Dict[str, Any]]] = []
-        if source == "homework":
-            report = build_homework_report(self.report_client, item, log=self.log)
-            subject = _homework_subject(item, report)
-            report = dict(report)
-            report["syncSubject"] = subject
-            report["syncYear"] = year
-            plans.append((subject, report))
+    def _build_full_report(self, task: SyncTask) -> Dict[str, Any]:
+        cache_key = (task.source, task.item_id)
+        if cache_key in self._report_cache:
+            return self._report_cache[cache_key]
+        if task.source == "homework":
+            report = build_homework_report(self.report_client, task.item, log=self.log)
         else:
-            report = build_report(self.report_client, item, log=self.log)
-            groups: Dict[str, List[Dict[str, Any]]] = {}
-            for paper in report.get("papers") or []:
-                if not isinstance(paper, dict):
-                    continue
-                subject = _subject_name(paper)
-                groups.setdefault(subject, []).append(paper)
-            if not groups:
-                groups["未知科目"] = []
-            for subject, papers in groups.items():
-                plans.append((subject, _subject_report(report, subject, papers, year)))
+            report = build_report(self.report_client, task.item, log=self.log)
+        if isinstance(report, dict):
+            self._report_cache[cache_key] = report
+        return report
 
-        outputs: List[Dict[str, Any]] = []
-        all_complete = True
-        for subject, report_payload in plans:
-            subject_dir = fmt.safe_part(subject, 60) or "未知科目"
-            year_dir = fmt.safe_part(year, 40) or "未知学年"
-            base = self.root / REPORT_DIR / subject_dir / year_dir
-            if source == "homework":
-                target, _files = export_homework(
-                    report_payload, base, self.report_options, log=self.log
-                )
-                folder = Path(target)
-                actual = tuple(
-                    name for name in self.formats if (folder / f"report.{name}").is_file()
-                )
-                error = ""
-            else:
-                result = export_report(
-                    report_payload, base, self.report_options, log=self.log
-                )
-                folder = Path(result.folder)
-                actual = tuple(
-                    name for name in self.formats if (folder / f"report.{name}").is_file()
-                )
-                error = result.error or ""
-            folder_rel = self._rel(folder)
-            if not folder_rel:
-                raise RuntimeError(f"报告目录不在同步根目录内：{folder}")
-            _prune_formats(folder, "report", self.formats)
-            complete = len(actual) == len(self.formats)
-            if not complete:
-                all_complete = False
-                missing = [name for name in self.formats if name not in actual]
-                detail = error or f"缺少格式：{','.join(missing)}"
-                self.stats.errors.append(f"{label}（{subject}）导出不完整：{detail}")
-                self.log(f"  ⚠ {label}（{subject}）导出不完整：{detail}")
-            outputs.append(
-                {
-                    "subject": subject,
-                    "year": year,
-                    "folder": folder_rel,
-                    "formats": list(actual),
-                }
+    def _execute_report_task(self, task: SyncTask) -> str:
+        item = task.item
+        source = task.source
+        item_id = task.item_id
+        old = self.state.items.get(task.key) or {}
+        self.log(f"→ 学情报告（{task.subject}）：{task.label}")
+
+        report = self._build_full_report(task)
+        subject_dir = fmt.safe_part(task.subject, 60) or "未知科目"
+        year_dir = fmt.safe_part(task.year, 40) or "未知学年"
+        base = self.root / REPORT_DIR / subject_dir / year_dir
+        if source == "homework":
+            report_payload = dict(report)
+            report_payload["syncSubject"] = task.subject
+            report_payload["syncYear"] = task.year
+            target, _files = export_homework(
+                report_payload, base, self.report_options, log=self.log
             )
+            folder = Path(target)
+            actual = tuple(
+                name for name in self.formats if (folder / f"report.{name}").is_file()
+            )
+            error = ""
+        else:
+            papers = [
+                paper
+                for paper in (report.get("papers") or [])
+                if isinstance(paper, dict)
+                and _paper_matches(paper, task.subject, task.subject_code)
+            ]
+            if not papers:
+                raise RuntimeError(f"报告中没有找到「{task.subject}」学科的试卷")
+            report_payload = _subject_report(report, task.subject, papers, task.year)
+            result = export_report(
+                report_payload, base, self.report_options, log=self.log
+            )
+            folder = Path(result.folder)
+            actual = tuple(
+                name for name in self.formats if (folder / f"report.{name}").is_file()
+            )
+            error = result.error or ""
+
+        folder_rel = self._rel(folder)
+        if not folder_rel:
+            raise RuntimeError(f"报告目录不在同步根目录内：{folder}")
+        _prune_formats(folder, "report", self.formats)
+        complete = len(actual) == len(self.formats)
+        if not complete:
+            missing = [name for name in self.formats if name not in actual]
+            detail = error or f"缺少格式：{','.join(missing)}"
+            message = f"{task.label}（{task.subject}）导出不完整：{detail}"
+            self.stats.errors.append(message)
+            self.log(f"  ⚠ {message}")
 
         old_folders: List[str] = []
         if isinstance(old.get("outputs"), list):
@@ -649,60 +1214,58 @@ class _Syncer:
                 for entry in old["outputs"]
                 if isinstance(entry, dict) and entry.get("folder")
             ]
+        outputs = [
+            {
+                "subject": task.subject,
+                "year": task.year,
+                "folder": folder_rel,
+                "formats": list(actual),
+            }
+        ]
         new_folders = {entry["folder"] for entry in outputs}
         for rel in old_folders:
             if rel not in new_folders:
                 self._remove_folder(rel)
 
-        if not outputs:
-            raise RuntimeError("没有可写出的学情报告")
-        self.state.items[key] = {
+        old_kind = old.get("kind") == "report"
+        self.state.items[task.key] = {
             "kind": "report",
             "source": source,
             "id": item_id,
-            "fingerprint": fingerprint,
+            "subject": task.subject,
+            "year": task.year,
+            "fingerprint": task.fingerprint,
             "formats": list(self.formats),
             "outputs": outputs,
             "updatedAt": now_iso(),
         }
         self.state.dirty = True
-        if all_complete:
-            if old.get("kind") == "report":
-                self.stats.reports_updated += 1
-                self.log("  ✓ 学情报告已更新")
-            else:
-                self.stats.reports_new += 1
-                self.log("  ✓ 学情报告已新增")
-        else:
-            self.stats.reports_failed += 1
+        if not complete:
+            return "failed"
+        if old_kind:
+            self.log("  ✓ 学情报告已更新")
+            return "updated"
+        self.log("  ✓ 学情报告已新增")
+        return "new"
 
     # ------------------------------------------------------------ 错题本同步
-    def _sync_errorbook_paper(self, exam: Dict[str, Any], paper: Dict[str, Any]) -> None:
-        if not isinstance(exam, dict) or not isinstance(paper, dict):
-            return
+    def _execute_errorbook_task(self, task: SyncTask) -> str:
+        exam = task.exam
+        paper = task.paper
         exam_id = str(exam.get("examId") or "").strip()
         paper_id = str(paper.get("paperId") or "").strip()
         if not exam_id or not paper_id:
             raise ValueError("考试或试卷缺少 ID")
-        key = f"errorbook:{exam_id}:{paper_id}"
-        fingerprint = content_fingerprint(
-            {"exam": exam, "paper": paper}, self.formats
-        )
-        old = self.state.items.get(key) or {}
-        self.stats.errorbooks_total += 1
-        if not self.full and self._errorbook_unchanged(old, fingerprint):
-            self.stats.errorbooks_unchanged += 1
-            return
-
+        old = self.state.items.get(task.key) or {}
         ms = item_date_ms(exam, "exam") or item_date_ms(paper, "exam")
         date_text = ms_date(ms) or "未知日期"
-        year = academic_year_of_ms(ms) or "未知学年"
-        subject = _subject_name(paper)
+        subject = task.subject
+        year = task.year
         subject_dir = fmt.safe_part(subject, 60) or "未知科目"
         year_dir = fmt.safe_part(year, 40) or "未知学年"
         exam_name = str(exam.get("examName") or "")
         paper_name = str(paper.get("paperName") or paper.get("title") or subject)
-        self.log(f"→ 错题本：{exam_name} / {paper_name}")
+        self.log(f"→ 错题本（{subject}）：{exam_name} / {paper_name}")
 
         try:
             topics = self.client.error_book(exam_id, paper_id) or []
@@ -717,9 +1280,9 @@ class _Syncer:
         if not topics:
             if old_ok and old_folder_rel:
                 self._remove_folder(old_folder_rel)
-            self.state.items[key] = {
+            self.state.items[task.key] = {
                 "kind": "errorbook",
-                "fingerprint": fingerprint,
+                "fingerprint": task.fingerprint,
                 "status": "empty",
                 "folder": "",
                 "formats": [],
@@ -728,13 +1291,10 @@ class _Syncer:
                 "checkedAt": now_iso(),
             }
             self.state.dirty = True
-            self.stats.errorbooks_empty += 1
-            return
+            return "empty"
 
         base_name = f"{date_text}_{exam_name}_{paper_name}"
-        folder_name = (
-            f"{safe_name(base_name, 90)}_{paper_id[:8]}"
-        )
+        folder_name = f"{safe_name(base_name, 90)}_{paper_id[:8]}"
         folder = self.root / ERRORBOOK_DIR / subject_dir / year_dir / folder_name
         folder_rel = self._rel(folder)
         if not folder_rel:
@@ -759,9 +1319,9 @@ class _Syncer:
         complete = len(actual) == len(self.formats)
         if old_ok and old_folder_rel and old_folder_rel != folder_rel:
             self._remove_folder(old_folder_rel)
-        self.state.items[key] = {
+        self.state.items[task.key] = {
             "kind": "errorbook",
-            "fingerprint": fingerprint,
+            "fingerprint": task.fingerprint,
             "status": "ok",
             "folder": folder_rel,
             "formats": list(self.formats if complete else actual),
@@ -773,174 +1333,295 @@ class _Syncer:
         if not complete:
             missing = [name for name in self.formats if name not in actual]
             detail = f"缺少格式：{','.join(missing)}"
-            self.stats.errors.append(f"{exam_name} / {paper_name} 导出不完整：{detail}")
+            message = f"{task.label} 导出不完整：{detail}"
+            self.stats.errors.append(message)
             self.log(f"  ⚠ 错题本导出不完整：{detail}")
-            self.stats.errorbooks_failed += 1
-        elif old_ok:
-            self.stats.errorbooks_updated += 1
+            return "failed"
+        if old_ok:
             self.log("  ✓ 错题本已更新")
+            return "updated"
+        self.log("  ✓ 错题本已新增")
+        return "new"
+
+    def _execute_task(self, task: SyncTask) -> str:
+        if task.kind == "report":
+            return self._execute_report_task(task)
+        return self._execute_errorbook_task(task)
+
+    # ------------------------------------------------------------ 学科统计
+    @staticmethod
+    def _label(status: str) -> str:
+        return STATUS_LABELS.get(status, status)
+
+    def _subject_summary(self, rec: Dict[str, Any]) -> str:
+        status = str(rec.get("status") or "running")
+        name = rec["name"]
+        done = int(rec["done"])
+        total = int(rec["total"])
+        percent = float(rec.get("percent") or 0.0)
+        text = f"{name}：{self._label(status)}（{done}/{total}，{percent:.0f}%）"
+        parts: List[str] = []
+        if rec["reports_total"]:
+            parts.append(
+                f"学情报告 新增 {rec['reports_new']}、更新 {rec['reports_updated']}、"
+                f"未变 {rec['reports_unchanged']}、失败 {rec['reports_failed']}"
+            )
+        if rec["errorbooks_total"]:
+            parts.append(
+                f"错题本 新增 {rec['errorbooks_new']}、更新 {rec['errorbooks_updated']}、"
+                f"未变 {rec['errorbooks_unchanged']}、空数据 {rec['errorbooks_empty']}、"
+                f"失败 {rec['errorbooks_failed']}"
+            )
+        if parts:
+            text += "；" + "；".join(parts)
+        return text
+
+    def _new_subject_rec(self, subject: SubjectPlan) -> Dict[str, Any]:
+        reports = subject.report_count
+        errorbooks = subject.errorbook_count
+        rec: Dict[str, Any] = {
+            "name": subject.name,
+            "code": subject.code,
+            "status": "running",
+            "total": len(subject.tasks),
+            "done": 0,
+            "percent": 0.0,
+            "eta_seconds": None,
+            "eta_text": "计算中…",
+            "reports_total": reports,
+            "reports_new": 0,
+            "reports_updated": 0,
+            "reports_unchanged": 0,
+            "reports_failed": 0,
+            "errorbooks_total": errorbooks,
+            "errorbooks_new": 0,
+            "errorbooks_updated": 0,
+            "errorbooks_unchanged": 0,
+            "errorbooks_empty": 0,
+            "errorbooks_failed": 0,
+            "summary": f"{subject.name}：等待中（0/{len(subject.tasks)}）",
+        }
+        self.stats.reports_total += reports
+        self.stats.errorbooks_total += errorbooks
+        return rec
+
+    def _skipped_rec(self, subject: SubjectPlan) -> Dict[str, Any]:
+        rec: Dict[str, Any] = {
+            "name": subject.name,
+            "code": subject.code,
+            "status": "skipped",
+            "total": len(subject.tasks),
+            "done": len(subject.tasks),
+            "percent": 100.0,
+            "eta_seconds": 0.0,
+            "eta_text": "0 秒",
+            "reports_total": 0,
+            "reports_new": 0,
+            "reports_updated": 0,
+            "reports_unchanged": 0,
+            "reports_failed": 0,
+            "errorbooks_total": 0,
+            "errorbooks_new": 0,
+            "errorbooks_updated": 0,
+            "errorbooks_unchanged": 0,
+            "errorbooks_empty": 0,
+            "errorbooks_failed": 0,
+        }
+        rec["summary"] = self._subject_summary(rec)
+        return rec
+
+    def _record_outcome(self, rec: Dict[str, Any], task: SyncTask, outcome: str) -> None:
+        if task.kind == "report":
+            if outcome == "new":
+                rec["reports_new"] += 1
+                self.stats.reports_new += 1
+            elif outcome == "updated":
+                rec["reports_updated"] += 1
+                self.stats.reports_updated += 1
+            elif outcome == "unchanged":
+                rec["reports_unchanged"] += 1
+                self.stats.reports_unchanged += 1
+            else:
+                rec["reports_failed"] += 1
+                self.stats.reports_failed += 1
         else:
-            self.stats.errorbooks_new += 1
-            self.log("  ✓ 错题本已新增")
+            if outcome == "new":
+                rec["errorbooks_new"] += 1
+                self.stats.errorbooks_new += 1
+            elif outcome == "updated":
+                rec["errorbooks_updated"] += 1
+                self.stats.errorbooks_updated += 1
+            elif outcome == "empty":
+                rec["errorbooks_empty"] += 1
+                self.stats.errorbooks_empty += 1
+            elif outcome == "unchanged":
+                rec["errorbooks_unchanged"] += 1
+                self.stats.errorbooks_unchanged += 1
+            else:
+                rec["errorbooks_failed"] += 1
+                self.stats.errorbooks_failed += 1
+
+    def _finish_subject(self, subject: SubjectPlan, rec: Dict[str, Any], status: str) -> None:
+        rec["status"] = status
+        rec["percent"] = (
+            round(rec["done"] / rec["total"] * 100.0, 1) if rec["total"] else 100.0
+        )
+        rec["eta_seconds"] = 0.0
+        rec["eta_text"] = "0 秒"
+        rec["summary"] = self._subject_summary(rec)
+        self.stats.subjects[subject.name] = rec
+        state_record = {
+            "fingerprint": subject.fingerprint,
+            "status": status,
+            "total": rec["total"],
+            "done": rec["done"],
+            "updatedAt": now_iso(),
+        }
+        if self.state.subjects.get(subject.name) != state_record:
+            self.state.subjects[subject.name] = state_record
+            self.state.dirty = True
+        self._save_state()
+        self.log(rec["summary"])
+        self._emit_subject(subject, rec, status)
 
     # ------------------------------------------------------------ 主流程
     def run(self) -> SyncStats:
+        if self.plan is None:
+            self.root.mkdir(parents=True, exist_ok=True)
+            plan = build_sync_plan(
+                self.client,
+                self.report_client,
+                self.root,
+                self.formats,
+                log=self.log,
+                status=self._status,
+                should_stop=self.should_stop,
+            )
+            self.plan = plan
+            self.root = Path(plan.root)
+            self.formats = tuple(plan.formats)
+            self.stats.root = str(self.root)
+            self.stats.formats = self.formats
+            self.report_options = ExportOptions(
+                formats=self.formats,
+                images=True,
+                sheets=True,
+                errorbooks=False,
+                threads=self.threads,
+                tree=False,
+                duplicate="overwrite",
+            )
+            self.error_options = ExportOptions(
+                formats=self.formats,
+                images=True,
+                sheets=False,
+                errorbooks=True,
+                threads=self.threads,
+                tree=False,
+                duplicate="overwrite",
+            )
+        plan = self.plan
+        self.root = Path(plan.root)
         self.root.mkdir(parents=True, exist_ok=True)
-        resolved, note = resolve_root(self.root)
-        if note:
-            self.log(note.splitlines()[0])
-        self.root = Path(resolved)
         self.stats.root = str(self.root)
         self.state = _SyncState(self.root, log=self.log)
         self.state.load()
+        for message in plan.errors:
+            if message not in self.stats.errors:
+                self.stats.errors.append(message)
 
-        self._status("获取学年列表…")
-        years = _resolve_years(self.client, self.log)
-        windows = [(year.begin_ms, year.end_ms) for year in years]
-        if years:
+        selected_names = select_subjects(
+            plan, self.selected_subjects, full=self.full
+        )
+        selected_set = set(selected_names)
+        selected = [sp for sp in plan.subjects if sp.name in selected_set]
+        # 已完成且没有被选中的学科记录为跳过；显式排除了待同步学科则保持不动
+        for sp in plan.subjects:
+            if sp.name in selected_set:
+                continue
+            if sp.status == "completed":
+                rec = self._skipped_rec(sp)
+                self.stats.subjects[sp.name] = rec
+                self.log(rec["summary"])
+                self._emit_subject(sp, rec, "skipped")
+
+        total_all = sum(len(sp.tasks) for sp in selected)
+        done_all = 0
+        self._progress(0, total_all)
+        if not selected:
+            self.log("没有需要同步的学科（已完成的学科已跳过）")
+
+        for idx, sp in enumerate(selected):
+            if self._stop_requested():
+                self.stats.stopped = True
+                for remaining in selected[idx:]:
+                    rec = self._new_subject_rec(remaining)
+                    self._finish_subject(remaining, rec, "aborted")
+                break
+            rec = self._new_subject_rec(sp)
+            self.stats.subjects[sp.name] = rec
             self.log(
-                f"学年范围：{years[-1].code} ～ {years[0].code}（共 {len(years)} 个学年）"
+                f"开始同步学科：{sp.name}（学情报告 {sp.report_count} 份，"
+                f"错题本 {sp.errorbook_count} 份）"
             )
-        report_total = 0
-        report_done = 0
-
-        try:
-            exam_items: List[Dict[str, Any]] = []
-            self._status("拉取考试报告列表…")
-            self.log(f"拉取考试报告列表（{len(windows)} 个学年）…")
-            try:
-                exam_items = (
-                    self.report_client.list_reports(
-                        "exam", year_bounds=windows, progress=self._status
-                    )
-                    or []
-                )
-            except (AuthError, RiskStop):
-                raise
-            except Exception as exc:  # noqa: BLE001 - 一类列表失败不阻挡另一类
-                message = f"考试报告列表获取失败：{exc}"
-                self.stats.errors.append(message)
-                self.log(f"⚠ {message}")
-            self.log(f"考试报告：{len(exam_items)} 份")
-            self._status("拉取作业报告列表…")
-            self.log(f"拉取作业报告列表（{len(windows)} 个学年）…")
-            homework_items: List[Dict[str, Any]] = []
-            try:
-                homework_items = (
-                    self.report_client.homework_list(
-                        year_bounds=windows, progress=self._status
-                    )
-                    or []
-                )
-            except (AuthError, RiskStop):
-                raise
-            except Exception as exc:  # noqa: BLE001
-                message = f"作业报告列表获取失败：{exc}"
-                self.stats.errors.append(message)
-                self.log(f"⚠ {message}")
-            self.log(f"作业报告：{len(homework_items)} 份")
-
-            report_total = len(exam_items) + len(homework_items)
-            self._progress(0, report_total)
-            for source, items in (("exam", exam_items), ("homework", homework_items)):
-                for item in items:
+            self._status(f"同步学科：{sp.name}（0/{len(sp.tasks)}）")
+            self._emit_subject(sp, rec, "running")
+            started = time.monotonic()
+            failed = False
+            aborted = False
+            for task in sp.tasks:
+                if self._stop_requested() or self._subject_stop_requested(sp.name):
+                    aborted = True
                     if self._stop_requested():
                         self.stats.stopped = True
-                        break
-                    label = (
-                        (item.get("examName") or item.get("homeworkName") or "")
-                        if isinstance(item, dict)
-                        else ""
-                    )
-                    self._status(
-                        f"同步学情报告 {report_done + 1}/{report_total}："
-                        f"{label or '未命名'}"
-                    )
-                    try:
-                        self._sync_report_item(item, source)
-                    except (AuthError, RiskStop):
-                        raise
-                    except Exception as exc:  # noqa: BLE001
-                        self.stats.reports_failed += 1
-                        message = f"学情报告同步失败：{label or exc}"
-                        self.stats.errors.append(message)
-                        self.log(f"✗ {message}（{exc}）")
-                    finally:
-                        report_done += 1
-                        self._progress(report_done, report_total)
-                if self.stats.stopped:
                     break
-
-            if not self.stats.stopped:
-                self._status("拉取考试列表（错题本）…")
-                self.log("拉取考试列表（错题本）…")
-                exams: List[Dict[str, Any]] = []
-                try:
-                    exams = self.client.exams(years=years) or []
-                except (AuthError, RiskStop):
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    message = f"考试列表获取失败（错题本）：{exc}"
-                    self.stats.errors.append(message)
-                    self.log(f"⚠ {message}")
-                tasks: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
-                exam_total = len(exams)
-                for exam_index, exam in enumerate(exams, start=1):
-                    if self._stop_requested():
-                        self.stats.stopped = True
-                        break
-                    exam_id = str(exam.get("examId") or "").strip()
-                    if not exam_id:
-                        continue
-                    exam_name = str(exam.get("examName") or exam_id)
+                if not self.full and self._task_unchanged(task):
+                    outcome = "unchanged"
+                else:
                     self._status(
-                        f"读取错题本试卷列表 {exam_index}/{exam_total}：{exam_name}"
+                        f"同步 {sp.name} {rec['done'] + 1}/{rec['total']}：{task.label}"
                     )
                     try:
-                        papers = self.client.papers(exam_id) or []
+                        outcome = self._execute_task(task)
                     except (AuthError, RiskStop):
+                        # 保留当前已落盘/已记录的条目与状态，交给外层错误处理
                         raise
                     except Exception as exc:  # noqa: BLE001
-                        self.stats.errorbooks_failed += 1
-                        message = f"错题本试卷列表获取失败：{exam.get('examName') or exam_id}"
-                        self.stats.errors.append(message)
-                        self.log(f"✗ {message}（{exc}）")
-                        continue
-                    for paper in papers:
-                        if isinstance(paper, dict):
-                            tasks.append((exam, paper))
-                error_total = len(tasks)
-                total_all = report_total + error_total
-                self._progress(report_done, total_all)
-                self.log(f"错题本：{exam_total} 场考试，{error_total} 份试卷")
-                error_done = 0
-                for task_index, (exam, paper) in enumerate(tasks, start=1):
-                    if self._stop_requested():
-                        self.stats.stopped = True
-                        break
-                    exam_id = str(exam.get("examId") or "").strip()
-                    exam_name = str(exam.get("examName") or exam_id)
-                    paper_name = str(paper.get("paperName") or paper.get("paperId") or "")
-                    self._status(
-                        f"同步错题本 {task_index}/{error_total}：{exam_name} / {paper_name}"
-                    )
-                    try:
-                        self._sync_errorbook_paper(exam, paper)
-                    except (AuthError, RiskStop):
-                        raise
-                    except Exception as exc:  # noqa: BLE001
-                        self.stats.errorbooks_failed += 1
-                        label = str(paper.get("paperName") or paper.get("paperId") or "")
+                        outcome = "failed"
                         message = (
-                            f"错题本同步失败：{exam.get('examName') or exam_id} / {label}"
+                            f"{'学情报告' if task.kind == 'report' else '错题本'}"
+                            f"同步失败：{task.label}"
                         )
                         self.stats.errors.append(message)
                         self.log(f"✗ {message}（{exc}）")
-                    finally:
-                        error_done += 1
-                        self._progress(report_done + error_done, total_all)
-        finally:
-            self._save_state()
+                self._record_outcome(rec, task, outcome)
+                if outcome == "failed":
+                    failed = True
+                rec["done"] += 1
+                done_all += 1
+                elapsed = max(0.0, time.monotonic() - started)
+                rec["percent"] = round(rec["done"] / rec["total"] * 100.0, 1)
+                eta = estimate_eta(elapsed, rec["done"], rec["total"])
+                rec["eta_seconds"] = eta
+                rec["eta_text"] = format_eta(eta)
+                rec["summary"] = self._subject_summary(rec)
+                self._emit_subject(sp, rec, "running")
+                self._progress(done_all, total_all)
+                self._save_state()
+
+            if aborted:
+                status = "aborted"
+            elif failed:
+                status = "partial"
+            else:
+                status = "completed"
+            self._finish_subject(sp, rec, status)
+            if status == "aborted" and self._stop_requested():
+                for remaining in selected[idx + 1:]:
+                    rec2 = self._new_subject_rec(remaining)
+                    self._finish_subject(remaining, rec2, "aborted")
+                break
+
         self.stats.finishedAt = now_iso()
         self.log(self.stats.summary())
         return self.stats
@@ -958,13 +1639,17 @@ def sync_user_data(
     threads: int = 6,
     progress: Optional[Callable[[int, int], None]] = None,
     status: Optional[Callable[[str], None]] = None,
+    plan: Optional[SyncPlan] = None,
+    selected_subjects: Optional[Iterable[str]] = None,
+    subject_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+    should_stop_subject: Optional[Callable[[str], bool]] = None,
 ) -> SyncStats:
     """同步当前用户的学情报告与错题本到 ``root``。
 
-    ``client`` 需要提供 ``academic_years / exams / papers / error_book``
-    （通常为 :class:`ZhixueClient`）；``report_client`` 需要提供
-    ``list_reports / homework_list`` 及作业 / 考试报告详情所需方法
-    （通常为 :class:`ReportClient`）。
+    ``plan`` 可以传入 :func:`build_sync_plan` 的结果，避免再次拉列表；
+    ``selected_subjects`` 为选中的学科名/编码列表（默认只处理未完成学科）；
+    ``subject_progress`` 接收每个学科的进度事件；``should_stop_subject(name)``
+    返回 True 时仅中止该学科，其他学科继续。
     """
     runner = _Syncer(
         client,
@@ -977,5 +1662,9 @@ def sync_user_data(
         threads=threads,
         progress=progress,
         status=status,
+        plan=plan,
+        selected_subjects=selected_subjects,
+        subject_progress=subject_progress,
+        should_stop_subject=should_stop_subject,
     )
     return runner.run()

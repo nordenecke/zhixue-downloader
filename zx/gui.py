@@ -306,6 +306,11 @@ class App(tk.Tk):
         self.sync_docx_var = tk.BooleanVar(value="docx" in self.config_data.sync_formats)
         self.sync_pdf_var = tk.BooleanVar(value="pdf" in self.config_data.sync_formats)
         self.sync_info_var = tk.StringVar(value="尚未同步。点「立即同步」开始。")
+        self._sync_plan = None
+        self._sync_rows: Dict[str, Dict[str, Any]] = {}
+        self._subject_cancel: Dict[str, threading.Event] = {}
+        self._pending_sync = None
+        self._draining = False
 
         self.scale = enable_dpi_awareness()
         self.title(APP_TITLE)
@@ -1236,8 +1241,9 @@ class App(tk.Tk):
         )
         ttk.Label(
             tab,
-            text="把当前账号自己的全部学情报告与错题本同步到本地：不包含全国试卷，不筛选学年/学科；"
-            "按「学科 / 学年」分类，每次只同步有变化的部分。只读取平台，不会修改账号数据。",
+            text="把当前账号自己的学情报告与错题本同步到本地：不包含全国试卷；覆盖最近 3 个学年，"
+            "同步前会实际拉取列表并显示可多选的学科范围，确认后才开始。按「学科 / 学年」分类，"
+            "每次只同步有变化的部分；可单独中止某个学科，其余学科继续完成。",
             style="Hint.TLabel",
             wraplength=int(980 * self.scale),
             justify="left",
@@ -1278,7 +1284,7 @@ class App(tk.Tk):
         )
         ttk.Label(
             line3,
-            text="点「立即同步」会先保存当前目录与格式设置；过程与结果看底部日志，可随时点「中止」。",
+            text="点「立即同步」会先保存设置并拉取列表，再弹出学科勾选确认框；过程中可按学科中止或全局中止。",
             style="Hint.TLabel",
         ).pack(side="left", padx=(10, 0))
         ttk.Label(
@@ -1288,6 +1294,19 @@ class App(tk.Tk):
             wraplength=int(980 * self.scale),
             justify="left",
         ).pack(anchor="w", pady=(4, 0))
+
+        box4 = ttk.LabelFrame(tab, text="学科同步进度", style="Card.TLabelframe")
+        box4.pack(fill="both", expand=True, pady=(8, 0))
+        self.sync_rows_frame = ttk.Frame(box4, padding=(2, 2))
+        self.sync_rows_frame.pack(fill="both", expand=True)
+        ttk.Label(
+            self.sync_rows_frame,
+            text="确认学科后，这里会按学科显示进度条、百分比、预计剩余时间与汇总；"
+            "每个学科可单独中止，其他学科不受影响。",
+            style="Hint.TLabel",
+            wraplength=int(960 * self.scale),
+            justify="left",
+        ).pack(anchor="w")
 
     def _scrollable(self, parent) -> ttk.Frame:
         """把内容放进可滚动区域（设置项多，小窗口也要能看全）。"""
@@ -1534,6 +1553,11 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------- 消息循环
     def _drain_queue(self) -> None:
+        # 确认框（wait_window）会进入 Tk 嵌套事件循环，期间定时器可能再次触发这里；
+        # 加保护避免同一队列被两个循环同时消费 / 重复排定刷新。
+        if getattr(self, "_draining", False):
+            return
+        self._draining = True
         try:
             for _ in range(200):
                 try:
@@ -1557,13 +1581,20 @@ class App(tk.Tk):
                         self._append_log(f"✗ {payload}")
                         if (
                             hasattr(self, "sync_info_var")
-                            and self.sync_info_var.get() == "同步中…"
+                            and (
+                                self.sync_info_var.get() == "同步中…"
+                                or "正在" in self.sync_info_var.get()
+                            )
                         ):
                             self.sync_info_var.set("同步失败，详见底部日志")
                         messagebox.showerror(APP_TITLE, str(payload))
                     elif kind == "sync_info":
                         if hasattr(self, "sync_info_var"):
                             self.sync_info_var.set(str(payload))
+                    elif kind == "sync_plan":
+                        self._on_sync_plan_ready(payload)
+                    elif kind == "subject_progress":
+                        self._update_sync_row(payload)
                 except Exception as exc:  # noqa: BLE001 - 单条界面消息失败不能卡死日志刷新
                     try:
                         self._append_log(
@@ -1572,6 +1603,7 @@ class App(tk.Tk):
                     except Exception:  # noqa: BLE001
                         pass
         finally:
+            self._draining = False
             if not self._stop:
                 self.after(120, self._drain_queue)
 
@@ -1655,7 +1687,10 @@ class App(tk.Tk):
     def _end_task(self) -> None:
         self._busy = False
         self._busy_buttons(False)
+        self._finish_sync_rows()
         self.set_status("就绪")
+        if getattr(self, "_pending_sync", None):
+            self.after(50, self._start_pending_sync)
 
     def on_stop(self) -> None:
         self._cancel.set()
@@ -2450,67 +2485,379 @@ class App(tk.Tk):
             messagebox.showerror(APP_TITLE, f"打不开目录：{exc}")
 
     def on_sync(self) -> None:
-        """把当前账号的学情报告 / 错题本增量同步到本地。"""
+        """先实际拉取列表生成学科范围，弹出多选确认框后再开始同步。"""
         if self._busy:
             messagebox.showinfo(APP_TITLE, "还有任务在跑，请等它结束或点『中止』")
             return
         self.save_settings()
-        from zx.sync import normalize_formats, sync_scope_text
+        from zx.sync import normalize_formats
 
         formats = normalize_formats(self.config_data.sync_formats)
         root = self.config_data.sync_dir
-        message = (
-            "即将单向同步当前账号的以下数据到本地（不包含全国试卷）：\n\n"
-            f"{sync_scope_text()}\n\n"
-            "内容：学情报告、错题本（仅同步新增或变化的部分）\n"
-            f"同步目录：{root}\n"
-            f"输出格式：{' / '.join(formats)}\n\n"
-            "确认开始同步？"
-        )
-        if not messagebox.askyesno(APP_TITLE, message, parent=self, default=messagebox.YES):
-            self.sync_info_var.set("已取消同步")
-            self.log("已取消同步")
-            return
-        self.sync_info_var.set("同步中…（过程见底部日志）")
+        self._clear_sync_rows("正在实际拉取列表，生成学科与学年范围，请稍候…")
+        self.sync_info_var.set("正在拉取列表，生成同步范围（完成后请勾选学科）…")
         self.set_progress(0, 1)
 
         def work() -> None:
-            from zx.report import ReportClient
-            from zx.sync import normalize_formats, sync_user_data
+            from zx.sync import SyncCancelled, build_sync_plan
 
-            client = self._client()
-            reporter = ReportClient(
-                self.config_data.token,
-                throttle=self._throttle(),
-                student_id=str(self.config_data.get("student_id") or ""),
-                school_id=str(self.config_data.get("school_id") or ""),
-                clazz_id=str(self.config_data.get("clazz_id") or ""),
-                app_token=str(self.config_data.get("app_token") or ""),
+            self.set_status("扫描同步范围…")
+            client, reporter = self._make_sync_clients()
+            try:
+                plan = build_sync_plan(
+                    client,
+                    reporter,
+                    root,
+                    formats,
+                    log=self.log,
+                    status=self.set_status,
+                    should_stop=self._cancel.is_set,
+                )
+            except SyncCancelled:
+                self.log("已取消同步范围扫描")
+                self._queue.put(("sync_info", "已取消同步范围扫描"))
+                return
+            self._queue.put(("sync_plan", plan))
+
+        self.run_task(work, "扫描同步范围")
+
+    def _make_sync_clients(self):
+        from zx.report import ReportClient
+
+        client = self._client()
+        reporter = ReportClient(
+            self.config_data.token,
+            throttle=self._throttle(),
+            student_id=str(self.config_data.get("student_id") or ""),
+            school_id=str(self.config_data.get("school_id") or ""),
+            clazz_id=str(self.config_data.get("clazz_id") or ""),
+            app_token=str(self.config_data.get("app_token") or ""),
+        )
+        return client, reporter
+
+    def _clear_sync_rows(self, text: str) -> None:
+        frame = getattr(self, "sync_rows_frame", None)
+        if frame is None:
+            return
+        for child in frame.winfo_children():
+            child.destroy()
+        self._sync_rows = {}
+        self._subject_cancel = {}
+        ttk.Label(
+            frame,
+            text=text,
+            style="Hint.TLabel",
+            wraplength=int(960 * self.scale),
+            justify="left",
+        ).pack(anchor="w")
+
+    def _on_sync_plan_ready(self, plan) -> None:
+        """后台扫描完成：在主线程显示完整范围并让用户勾选学科。"""
+        from zx.sync import plan_text
+
+        self._sync_plan = plan
+        text = plan_text(plan)
+        self.log(text)
+        self.sync_info_var.set("请确认同步范围（在弹窗中勾选学科）…")
+        selected = self._ask_subject_selection(plan)
+        if selected is None:
+            self.sync_info_var.set("已取消同步")
+            self.log("已取消同步")
+            return
+        if not selected:
+            message = "没有勾选任何可同步的学科（已完成的学科会自动跳过）。"
+            self.sync_info_var.set("未开始同步：没有勾选可同步学科")
+            self.log(message)
+            messagebox.showinfo(APP_TITLE, message, parent=self)
+            return
+        self._pending_sync = (plan, selected)
+        if not self._busy:
+            self.after(10, self._start_pending_sync)
+
+    def _ask_subject_selection(self, plan) -> Optional[List[str]]:
+        """多选学科确认框；取消/关闭返回 None，未勾选返回 []。"""
+        if not getattr(self, "sync_rows_frame", None):
+            return []
+        if not plan.subjects:
+            messagebox.showinfo(APP_TITLE, "没有找到可同步的学情报告或错题本。", parent=self)
+            return None
+        win = tk.Toplevel(self)
+        win.title("确认同步范围")
+        win.transient(self)
+        win.resizable(True, True)
+        win.geometry(f"{int(680 * self.scale)}x{int(560 * self.scale)}")
+        header = ttk.Frame(win, padding=10)
+        header.pack(fill="x")
+        years = sorted(plan.years, key=lambda year: year.code)
+        year_text = "、".join(year.code for year in years) if years else "—"
+        ttk.Label(
+            header,
+            text=(
+                f"同步目录：{plan.root}\n"
+                f"输出格式：{' / '.join(plan.formats)}\n"
+                f"学年范围（最近 {len(years)} 个学年）：{year_text}"
+            ),
+            justify="left",
+        ).pack(anchor="w")
+        ttk.Label(
+            header,
+            text="请勾选本次要同步的学科（可多选；已完成学科自动跳过，不可勾选）：",
+            style="Hint.TLabel",
+        ).pack(anchor="w", pady=(8, 0))
+
+        mid = ttk.Frame(win, padding=(10, 0, 10, 0))
+        mid.pack(fill="both", expand=True)
+        canvas = tk.Canvas(mid, highlightthickness=0, borderwidth=0)
+        bar = ttk.Scrollbar(mid, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        inner = ttk.Frame(canvas)
+        window = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
+
+        vars_by_subject: Dict[str, tk.BooleanVar] = {}
+        for sp in plan.subjects:
+            row = ttk.Frame(inner, padding=(2, 4))
+            row.pack(fill="x")
+            enabled = sp.status != "completed"
+            var = tk.BooleanVar(value=enabled)
+            vars_by_subject[sp.name] = var
+            state = "normal" if enabled else "disabled"
+            ttk.Checkbutton(
+                row,
+                text=sp.name,
+                variable=var,
+                state=state,
+                width=12,
+            ).pack(side="left")
+            status_text = "已完成，自动跳过" if not enabled else sp.status_label
+            if enabled and sp.note:
+                status_text = f"{status_text}（{sp.note}）"
+            ttk.Label(
+                row,
+                text=(
+                    f"学情报告 {sp.report_count} 份，错题本 {sp.errorbook_count} 份 · "
+                    f"{status_text}"
+                ),
+                style="Hint.TLabel",
+            ).pack(side="left", padx=(8, 0))
+
+        bottom = ttk.Frame(win, padding=10)
+        bottom.pack(fill="x")
+
+        def set_all(value: bool) -> None:
+            for sp in plan.subjects:
+                if sp.status != "completed":
+                    vars_by_subject[sp.name].set(value)
+
+        ttk.Button(bottom, text="全选可同步学科", command=lambda: set_all(True)).pack(
+            side="left"
+        )
+        ttk.Button(bottom, text="全不选", command=lambda: set_all(False)).pack(
+            side="left", padx=(6, 0)
+        )
+        result: Dict[str, Optional[List[str]]] = {"value": None}
+
+        def on_ok() -> None:
+            result["value"] = [
+                sp.name
+                for sp in plan.subjects
+                if sp.status != "completed" and vars_by_subject[sp.name].get()
+            ]
+            win.destroy()
+
+        def on_cancel() -> None:
+            result["value"] = None
+            win.destroy()
+
+        ttk.Button(bottom, text="开始同步", command=on_ok).pack(side="right")
+        ttk.Button(bottom, text="取消", command=on_cancel).pack(side="right", padx=(0, 8))
+        win.protocol("WM_DELETE_WINDOW", on_cancel)
+        win.grab_set()
+        win.wait_window()
+        return result["value"]
+
+    def _reset_sync_rows(self, plan, selected: List[str]) -> None:
+        frame = getattr(self, "sync_rows_frame", None)
+        if frame is None:
+            return
+        for child in frame.winfo_children():
+            child.destroy()
+        self._sync_rows = {}
+        self._subject_cancel = {name: threading.Event() for name in selected}
+        for sp in plan.subjects:
+            if sp.name not in self._subject_cancel:
+                continue
+            total = len(sp.tasks)
+            row = ttk.Frame(frame, padding=(2, 3))
+            row.pack(fill="x")
+            line = ttk.Frame(row)
+            line.pack(fill="x")
+            ttk.Label(line, text=sp.name, width=10).pack(side="left")
+            bar = ttk.Progressbar(
+                line,
+                orient="horizontal",
+                length=int(190 * self.scale),
+                mode="determinate",
+                maximum=max(total, 1),
+                value=0,
             )
-            formats = normalize_formats(self.config_data.sync_formats)
-            root = self.config_data.sync_dir
+            bar.pack(side="left", padx=(4, 8))
+            pct = ttk.Label(line, text="0%", width=6)
+            pct.pack(side="left")
+            count = ttk.Label(line, text=f"0/{total}", width=8)
+            count.pack(side="left")
+            eta = ttk.Label(line, text="预计剩余：计算中…", width=19)
+            eta.pack(side="left")
+            status = ttk.Label(line, text="等待中", width=10)
+            status.pack(side="left")
+            button = ttk.Button(
+                line,
+                text="中止本学科",
+                width=11,
+                command=lambda name=sp.name: self.on_cancel_subject(name),
+            )
+            button.pack(side="left", padx=(4, 0))
+            summary = ttk.Label(
+                row,
+                text=f"{sp.name}：等待开始（0/{total}）",
+                style="Hint.TLabel",
+                wraplength=int(940 * self.scale),
+                justify="left",
+            )
+            summary.pack(anchor="w")
+            self._sync_rows[sp.name] = {
+                "bar": bar,
+                "pct": pct,
+                "count": count,
+                "eta": eta,
+                "status": status,
+                "button": button,
+                "summary": summary,
+                "total": total,
+            }
+
+    def _update_sync_row(self, event: Dict[str, Any]) -> None:
+        from zx.sync import STATUS_LABELS
+
+        name = str(event.get("subject") or "")
+        row = self._sync_rows.get(name)
+        if row is None:
+            return
+        total = int(event.get("total") or row["total"] or 0)
+        done = int(event.get("done") or 0)
+        status = str(event.get("status") or "running")
+        percent = float(event.get("percent") or 0.0)
+        row["bar"].configure(maximum=max(total, 1), value=done)
+        row["count"].configure(text=f"{done}/{total}")
+        row["pct"].configure(text=f"{percent:.0f}%")
+        row["status"].configure(text=STATUS_LABELS.get(status, status))
+        if status == "running":
+            row["eta"].configure(
+                text=f"预计剩余：{event.get('eta_text') or '计算中…'}"
+            )
+        else:
+            row["eta"].configure(text="已结束")
+        row["summary"].configure(text=str(event.get("summary") or ""))
+        if status in ("completed", "aborted", "partial", "skipped"):
+            row["button"].configure(state="disabled")
+            if status == "completed":
+                row["bar"].configure(value=total)
+        if status == "running":
+            self.sync_info_var.set(f"同步中：{name} {done}/{total}（{percent:.0f}%）")
+
+    def _finish_sync_rows(self) -> None:
+        for row in getattr(self, "_sync_rows", {}).values():
+            try:
+                row["button"].configure(state="disabled")
+            except tk.TclError:
+                pass
+
+    def on_cancel_subject(self, name: str) -> None:
+        """只中止指定学科，不影响其他待同步学科。"""
+        if not self._busy:
+            return
+        event = self._subject_cancel.get(name)
+        if event is None or event.is_set():
+            return
+        event.set()
+        row = self._sync_rows.get(name)
+        if row is not None:
+            row["status"].configure(text="正在中止…")
+            row["button"].configure(state="disabled")
+        self.log(f"已请求中止学科：{name}（其他学科继续）")
+        self.sync_info_var.set(f"正在中止学科：{name}…")
+
+    def _start_pending_sync(self) -> None:
+        pending = getattr(self, "_pending_sync", None)
+        if not pending or self._busy:
+            return
+        self._pending_sync = None
+        self._start_sync_with_plan(*pending)
+
+    def _start_sync_with_plan(self, plan, selected: List[str]) -> None:
+        if self._busy:
+            return
+        self._reset_sync_rows(plan, selected)
+        total_tasks = sum(
+            len(sp.tasks) for sp in plan.subjects if sp.name in set(selected)
+        )
+        self.set_progress(0, total_tasks)
+        self.sync_info_var.set("同步中…（过程见底部日志，可按学科单独中止）")
+
+        def work() -> None:
+            from zx.sync import sync_user_data
+
+            client, reporter = self._make_sync_clients()
             self.set_status("同步用户数据…")
             self.log(
-                f"同步到：{root}（格式：{' / '.join(formats)}；不包含全国试卷）"
+                f"同步到：{plan.root}（格式：{' / '.join(plan.formats)}；不包含全国试卷）"
             )
             stats = sync_user_data(
                 client,
                 reporter,
-                root,
-                formats=formats,
+                plan.root,
+                formats=plan.formats,
                 log=self.log,
                 should_stop=self._cancel.is_set,
                 threads=int(self.config_data.get("image_threads") or 6),
                 progress=self.set_progress,
                 status=self.set_status,
+                plan=plan,
+                selected_subjects=selected,
+                subject_progress=lambda event: self._queue.put(
+                    ("subject_progress", event)
+                ),
+                should_stop_subject=lambda name: bool(
+                    self._subject_cancel.get(name)
+                    and self._subject_cancel[name].is_set()
+                ),
             )
-            self._last_sync_root = root
+            self._last_sync_root = str(plan.root)
+            aborted = [
+                name
+                for name, rec in stats.subjects.items()
+                if str(rec.get("status") or "") == "aborted"
+            ]
             if stats.errors:
-                self.log(f"同步完成，但有 {len(stats.errors)} 条失败/警告，详见上方日志")
+                self.log(f"同步结束，有 {len(stats.errors)} 条失败/警告，详见上方日志")
+            elif aborted:
+                self.log(
+                    f"同步结束：已中止学科 {'、'.join(aborted)}；"
+                    "其余已选学科处理完成（各学科汇总见上方日志）"
+                )
             else:
-                self.log("同步完成，所有数据均为最新")
-            self._queue.put(("sync_info", stats.summary()))
-            self.set_status("同步完成")
+                self.log("同步结束，所有已选学科处理完成")
+            first_line = stats.summary().splitlines()[0]
+            self._queue.put(("sync_info", first_line))
+            if stats.stopped:
+                self.set_status("同步已中止")
+            elif aborted:
+                self.set_status("同步完成（个别学科已中止）")
+            else:
+                self.set_status("同步完成")
 
         self.run_task(work, "同步用户数据")
 
