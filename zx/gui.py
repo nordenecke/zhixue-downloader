@@ -30,7 +30,7 @@ from . import chrome as chrome_mod
 from . import formats as fmt
 from .htmlmd import set_math_display
 from .api import AuthError, ZhixueClient, ZhixueError, jwt_expiry
-from .throttle import RiskStop, Throttle
+from .throttle import RiskStop, Throttle, make_sync_throttle, sync_fast_enabled
 from .config import Config
 from .labels import (
     EXAM_TYPE_LABELS,
@@ -306,6 +306,29 @@ class App(tk.Tk):
         self.sync_docx_var = tk.BooleanVar(value="docx" in self.config_data.sync_formats)
         self.sync_pdf_var = tk.BooleanVar(value="pdf" in self.config_data.sync_formats)
         self.sync_refresh_var = tk.BooleanVar(value=False)
+        self.sync_fast_var = tk.BooleanVar(
+            value=sync_fast_enabled(self.config_data)
+        )
+        self.sync_fast_concurrency_var = tk.IntVar(
+            value=int(self.config_data.get("sync_fast_concurrency") or 6)
+        )
+        self.sync_fast_image_threads_var = tk.IntVar(
+            value=int(self.config_data.get("sync_fast_image_threads") or 12)
+        )
+        self.sync_fast_min_var = tk.DoubleVar(
+            value=(
+                0.0
+                if self.config_data.get("sync_fast_min_delay") is None
+                else float(self.config_data.get("sync_fast_min_delay"))
+            )
+        )
+        self.sync_fast_max_var = tk.DoubleVar(
+            value=(
+                0.02
+                if self.config_data.get("sync_fast_max_delay") is None
+                else float(self.config_data.get("sync_fast_max_delay"))
+            )
+        )
         self.sync_info_var = tk.StringVar(value="尚未同步。点「立即同步」开始。")
         self._sync_plan = None
         self._sync_rows: Dict[str, Dict[str, Any]] = {}
@@ -1285,6 +1308,11 @@ class App(tk.Tk):
             text="刷新列表（忽略缓存重新拉取）",
             variable=self.sync_refresh_var,
         ).pack(side="left", padx=(10, 0))
+        ttk.Checkbutton(
+            line3,
+            text="高效模式（默认开）",
+            variable=self.sync_fast_var,
+        ).pack(side="left", padx=(10, 0))
         ttk.Button(line3, text="打开同步目录", command=self.open_sync_dir).pack(
             side="left", padx=(8, 0)
         )
@@ -1537,6 +1565,34 @@ class App(tk.Tk):
             text="点「立即同步」会先保存当前设置；同步过程与结果看底部日志，可随时点「中止」。",
             style="Hint.TLabel",
         ).pack(side="left", padx=(10, 0))
+        line4 = row(box)
+        ttk.Checkbutton(
+            line4,
+            text="同步高效模式（默认开启：降低请求间隔、提高并发；遇到 429/风控仍会自动停止）",
+            variable=self.sync_fast_var,
+        ).pack(side="left")
+        line5 = row(box)
+        ttk.Label(line5, text="高效模式接口并发").pack(side="left")
+        ttk.Spinbox(
+            line5, from_=1, to=16, width=4,
+            textvariable=self.sync_fast_concurrency_var,
+        ).pack(side="left", padx=(6, 12))
+        ttk.Label(line5, text="图片线程").pack(side="left")
+        ttk.Spinbox(
+            line5, from_=1, to=32, width=4,
+            textvariable=self.sync_fast_image_threads_var,
+        ).pack(side="left", padx=(6, 12))
+        ttk.Label(line5, text="请求间隔").pack(side="left")
+        ttk.Spinbox(
+            line5, from_=0, to=10, increment=0.01, width=5,
+            textvariable=self.sync_fast_min_var,
+        ).pack(side="left", padx=(6, 2))
+        ttk.Label(line5, text="~").pack(side="left")
+        ttk.Spinbox(
+            line5, from_=0, to=30, increment=0.01, width=5,
+            textvariable=self.sync_fast_max_var,
+        ).pack(side="left", padx=(2, 4))
+        ttk.Label(line5, text="秒", style="Hint.TLabel").pack(side="left")
 
 
     def _build_status(self) -> None:
@@ -2535,10 +2591,18 @@ class App(tk.Tk):
     def _make_sync_clients(self):
         from zx.report import ReportClient
 
-        client = self._client()
+        fast_mode = sync_fast_enabled(self.config_data)
+        throttle = make_sync_throttle(self.config_data, fast=fast_mode)
+        client = ZhixueClient(
+            self.config_data.token,
+            self.config_data.uid,
+            log=self.log,
+            session_id=str(self.config_data.get("tlsysSessionId") or ""),
+            throttle=throttle,
+        )
         reporter = ReportClient(
             self.config_data.token,
-            throttle=self._throttle(),
+            throttle=throttle,
             student_id=str(self.config_data.get("student_id") or ""),
             school_id=str(self.config_data.get("school_id") or ""),
             clazz_id=str(self.config_data.get("clazz_id") or ""),
@@ -2835,13 +2899,25 @@ class App(tk.Tk):
         self.sync_info_var.set("同步中…（过程见底部日志，可按学科单独中止）")
 
         def work() -> None:
-            from zx.sync import sync_user_data
+            from zx.sync import sync_image_settings, sync_user_data
 
             client, reporter = self._make_sync_clients()
+            fast_mode = sync_fast_enabled(self.config_data)
+            threads, image_throttle = sync_image_settings(
+                self.config_data, fast_mode=fast_mode
+            )
             self.set_status("同步用户数据…")
             self.log(
                 f"同步到：{plan.root}（格式：{' / '.join(plan.formats)}；不包含全国试卷）"
             )
+            if fast_mode:
+                self.log(
+                    f"同步高效模式：接口并发 {client.throttle.concurrency}，"
+                    f"请求间隔 {client.throttle.min_delay:g}~{client.throttle.max_delay:g} 秒，"
+                    f"图片线程 {threads}（遇到 429/风控/登录失效会自动停止）"
+                )
+            else:
+                self.log("同步高效模式已关闭：按普通限速执行")
             stats = sync_user_data(
                 client,
                 reporter,
@@ -2849,7 +2925,7 @@ class App(tk.Tk):
                 formats=plan.formats,
                 log=self.log,
                 should_stop=self._cancel.is_set,
-                threads=int(self.config_data.get("image_threads") or 6),
+                threads=threads,
                 progress=self.set_progress,
                 status=self.set_status,
                 plan=plan,
@@ -2861,6 +2937,7 @@ class App(tk.Tk):
                     self._subject_cancel.get(name)
                     and self._subject_cancel[name].is_set()
                 ),
+                image_throttle=image_throttle,
             )
             self._last_sync_root = str(plan.root)
             aborted = [
@@ -2947,6 +3024,24 @@ class App(tk.Tk):
             self.sync_md_var.set("md" in sync_formats)
             self.sync_docx_var.set("docx" in sync_formats)
             self.sync_pdf_var.set("pdf" in sync_formats)
+        if hasattr(self, "sync_fast_var"):
+            self.sync_fast_var.set(sync_fast_enabled(cfg))
+            self.sync_fast_concurrency_var.set(
+                int(cfg.get("sync_fast_concurrency") or 6)
+            )
+            self.sync_fast_image_threads_var.set(
+                int(cfg.get("sync_fast_image_threads") or 12)
+            )
+            self.sync_fast_min_var.set(
+                0.0
+                if cfg.get("sync_fast_min_delay") is None
+                else float(cfg.get("sync_fast_min_delay"))
+            )
+            self.sync_fast_max_var.set(
+                0.02
+                if cfg.get("sync_fast_max_delay") is None
+                else float(cfg.get("sync_fast_max_delay"))
+            )
 
     def on_reset_defaults(self) -> None:
         """把「导出/限速/浏览器」这些设置恢复默认（保留账号 token 与导出目录）。"""
@@ -3023,6 +3118,18 @@ class App(tk.Tk):
             if self.sync_pdf_var.get():
                 sync_formats.append("pdf")
             self.config_data["sync_formats"] = sync_formats or ["json", "md"]
+        if hasattr(self, "sync_fast_var"):
+            self.config_data["sync_fast_mode"] = bool(self.sync_fast_var.get())
+            self.config_data["sync_fast_concurrency"] = max(
+                1, int(self.sync_fast_concurrency_var.get() or 6)
+            )
+            self.config_data["sync_fast_image_threads"] = max(
+                1, int(self.sync_fast_image_threads_var.get() or 12)
+            )
+            fast_lo = max(0.0, float(self.sync_fast_min_var.get() or 0.0))
+            fast_hi = max(fast_lo, float(self.sync_fast_max_var.get() or 0.02))
+            self.config_data["sync_fast_min_delay"] = round(fast_lo, 3)
+            self.config_data["sync_fast_max_delay"] = round(fast_hi, 3)
         from datetime import datetime
 
         try:

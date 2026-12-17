@@ -272,16 +272,23 @@ def describe_login(cfg: Config) -> str:
     return f"有效（剩余约 {left / 3600:.0f} 小时，{when} 到期）"
 
 
-def build_client(cfg: Config) -> ZhixueClient:
+def build_client(
+    cfg: Config, throttle: Optional[Any] = None
+) -> ZhixueClient:
     return ZhixueClient(
         cfg.token, cfg.uid, log=lambda msg: print(f"  · {msg}"),
         session_id=str(cfg.get("tlsysSessionId") or ""),
+        throttle=throttle,
     )
 
 
-def ensure_client(cfg: Config, auto_chrome: bool = True) -> ZhixueClient:
+def ensure_client(
+    cfg: Config,
+    auto_chrome: bool = True,
+    throttle: Optional[Any] = None,
+) -> ZhixueClient:
     """确保拿到可用登录态，拿不到就引导用户处理。"""
-    client = build_client(cfg)
+    client = build_client(cfg, throttle=throttle)
     if client.check_token():
         return client
 
@@ -297,7 +304,7 @@ def ensure_client(cfg: Config, auto_chrome: bool = True) -> ZhixueClient:
                 cfg["token"], cfg["uid"] = token, uid
                 cfg.save()
                 print("已从 Chrome 获取登录态并写入配置。")
-                return build_client(cfg)
+                return build_client(cfg, throttle=throttle)
         except Exception as exc:  # noqa: BLE001
             print(f"  未读到：{exc}")
 
@@ -1584,19 +1591,45 @@ def cmd_sync(cfg: Config, args: argparse.Namespace) -> int:
         normalize_formats,
         plan_text,
         select_subjects,
+        sync_image_settings,
         sync_user_data,
         unknown_subjects,
     )
+    from zx.throttle import make_sync_throttle, sync_fast_enabled
 
-    client = ensure_client(cfg)
+    fast_mode = sync_fast_enabled(cfg, getattr(args, "fast", None))
+    throttle = make_sync_throttle(
+        cfg,
+        fast=fast_mode,
+        concurrency_override=getattr(args, "fast_concurrency", None),
+    )
+    client = ensure_client(cfg, throttle=throttle)
     reporter = ReportClient(
         cfg.token,
-        throttle=client.throttle,
+        throttle=throttle,
         student_id=str(cfg.get("student_id") or ""),
         school_id=str(cfg.get("school_id") or ""),
         clazz_id=str(cfg.get("clazz_id") or ""),
         app_token=str(cfg.get("app_token") or ""),
     )
+    threads, image_throttle = sync_image_settings(
+        cfg,
+        fast_mode=fast_mode,
+        threads_override=getattr(args, "threads", None),
+    )
+    if fast_mode:
+        _log(
+            args,
+            f"同步高效模式已开启：接口并发 {throttle.concurrency}，"
+            f"请求间隔 {throttle.min_delay:g}~{throttle.max_delay:g} 秒，"
+            f"图片线程 {threads}；遇到 429/风控/登录失效仍会自动停止",
+        )
+    else:
+        _log(
+            args,
+            f"同步普通模式（高效模式已关闭）：接口并发 {throttle.concurrency}，"
+            f"请求间隔 {throttle.min_delay:g}~{throttle.max_delay:g} 秒，图片线程 {threads}",
+        )
     root = Path(args.root).expanduser() if getattr(args, "root", None) else cfg.sync_dir
     formats = normalize_formats(
         getattr(args, "formats", None) or cfg.sync_formats
@@ -1661,11 +1694,10 @@ def cmd_sync(cfg: Config, args: argparse.Namespace) -> int:
         formats=formats,
         full=full,
         log=lambda msg: _log(args, msg),
-        threads=int(
-            getattr(args, "threads", None) or cfg.get("image_threads") or 6
-        ),
+        threads=threads,
         plan=plan,
         selected_subjects=selected,
+        image_throttle=image_throttle,
     )
     if getattr(args, "json", False):
         print(_json_text(stats.as_dict(), args))
@@ -1835,7 +1867,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="忽略列表缓存，重新拉取学科与学年范围",
     )
-    p_sync.add_argument("--threads", type=int, help="图片并发数（默认 6）")
+    p_sync.add_argument(
+        "--threads",
+        type=int,
+        help="图片并发数（普通模式默认 6；高效模式默认 12）",
+    )
+    p_sync.add_argument(
+        "--fast",
+        dest="fast",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="同步是否启用高效模式（默认跟随配置 sync_fast_mode，初始开启；--no-fast 关闭）",
+    )
+    p_sync.add_argument(
+        "--fast-concurrency",
+        dest="fast_concurrency",
+        type=int,
+        help="高效模式接口并发数（默认取配置 sync_fast_concurrency=6）",
+    )
     p_sync.add_argument("--json", action="store_true", help="只输出 JSON 统计（日志走 stderr）")
 
     p_lib = sub.add_parser("library", help="下载 App 试卷库（真题/模拟卷 PDF）")

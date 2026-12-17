@@ -75,6 +75,58 @@ class Throttle:
             retries=int(num("throttle_retries", 4)),
         )
 
+    @classmethod
+    def for_sync(
+        cls,
+        cfg: Any,
+        *,
+        fast: Optional[bool] = None,
+        concurrency_override: Optional[int] = None,
+    ) -> "Throttle":
+        """同步专用限速器：高效模式（默认）几乎不等待、并发更高。
+
+        仅改变客户端请求节奏，不改动熔断与重试：遇到 429 / 风控文案 / token
+        失效仍会立刻触发 ``RiskStop``，临时网络错误仍会退避重试。
+        """
+        from .config import DEFAULTS
+
+        def value(key: str, default: Any) -> Any:
+            raw = cfg.get(key) if hasattr(cfg, "get") else None
+            return DEFAULTS.get(key, default) if raw is None else raw
+
+        def num(key: str, default: float) -> float:
+            try:
+                return float(value(key, default))
+            except (TypeError, ValueError):
+                return float(default)
+
+        if fast is None:
+            raw_fast = value("sync_fast_mode", True)
+            if isinstance(raw_fast, str):
+                fast = raw_fast.strip().lower() not in ("0", "false", "no", "off", "")
+            else:
+                fast = bool(raw_fast)
+        else:
+            fast = bool(fast)
+
+        retries = max(0, int(num("throttle_retries", 4)))
+        if fast:
+            min_delay = max(0.0, num("sync_fast_min_delay", 0.0))
+            max_delay = max(min_delay, num("sync_fast_max_delay", 0.02))
+            concurrency = int(num("sync_fast_concurrency", 6))
+        else:
+            min_delay = max(0.0, num("throttle_min_delay", 0.35))
+            max_delay = max(min_delay, num("throttle_max_delay", 1.1))
+            concurrency = int(num("throttle_concurrency", 2))
+        if concurrency_override is not None:
+            concurrency = int(concurrency_override)
+        return cls(
+            min_delay=min_delay,
+            max_delay=max_delay,
+            concurrency=max(1, concurrency),
+            retries=retries,
+        )
+
     # ---------------------------------------------------------------- 熔断
     @property
     def is_stopped(self) -> bool:
@@ -143,7 +195,10 @@ class Throttle:
             try:
                 with self.slot():
                     return fn()
-            except RiskStop:
+            except RiskStop as exc:
+                # 任何线程命中 429 / 风控 / token 失效，都立刻熔断整个限速器，
+                # 让其他并发线程在进入请求前直接停下（而不是继续发请求）。
+                self.trip(str(exc), kind=getattr(exc, "kind", "risk"))
                 raise
             except retry_on as exc:  # noqa: PERF203 - 每个异常都要重试
                 last = exc
@@ -163,3 +218,27 @@ def looks_like_rate_limit(text: str) -> bool:
     needles = ("访问过于频繁", "访问频繁", "请求过快", "操作频繁", "稍后再试", "触发风控", "too many requests")
     low = text.lower()
     return any(n in text or n in low for n in needles)
+
+
+def sync_fast_enabled(cfg: Any, override: Optional[bool] = None) -> bool:
+    """解析同步高效模式开关：显式参数优先，其次配置项 sync_fast_mode（默认开）。"""
+    if override is not None:
+        return bool(override)
+    raw = cfg.get("sync_fast_mode") if hasattr(cfg, "get") else None
+    if raw is None:
+        return True
+    if isinstance(raw, str):
+        return raw.strip().lower() not in ("0", "false", "no", "off", "")
+    return bool(raw)
+
+
+def make_sync_throttle(
+    cfg: Any,
+    *,
+    fast: Optional[bool] = None,
+    concurrency_override: Optional[int] = None,
+) -> "Throttle":
+    """按同步高效模式/普通模式构造接口限速器。"""
+    return Throttle.for_sync(
+        cfg, fast=fast, concurrency_override=concurrency_override
+    )

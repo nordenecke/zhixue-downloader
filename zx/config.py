@@ -33,6 +33,14 @@ DEFAULTS: Dict[str, Any] = {
     # 用户数据单向同步（学情报告 / 错题本）：同步目录为空时用 <程序目录>/sync
     "sync_dir": "",
     "sync_formats": ["json", "md"],
+    # 同步高效模式（默认开启）：同步期间临时降低请求间隔、提高并发；
+    # 仍保留 HTTP 429 / 风控文案 / token 失效的自动熔断与失败重试。
+    "sync_fast_mode": True,
+    "sync_fast_min_delay": 0.0,
+    "sync_fast_max_delay": 0.02,
+    "sync_fast_concurrency": 6,
+    "sync_fast_image_threads": 12,
+    "sync_fast_image_concurrency": 8,
     "download_images": True,
     "math_display": True,          # 复杂行内公式是否转成行间 $$…$$（默认开）
     "image_threads": 6,

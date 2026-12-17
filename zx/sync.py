@@ -45,7 +45,7 @@ from .homework_report import build_homework_report, export_homework
 from .paths import resolve_root
 from .report import ReportClient, build_report, export_report, ms_date
 from .schoolyear import CST, bounds, current_year_start, recent_bounds
-from .throttle import RiskStop
+from .throttle import RiskStop, Throttle, sync_fast_enabled
 
 SYNC_STATE_NAME = ".sync_state.json"
 STATE_VERSION = 2
@@ -1255,6 +1255,47 @@ class _ErrorBookProxy:
         return getattr(self._client, name)
 
 
+def sync_image_settings(
+    cfg: Any,
+    *,
+    fast_mode: Optional[bool] = None,
+    threads_override: Optional[int] = None,
+) -> Tuple[int, Optional[Throttle]]:
+    """解析同步图片线程数及高效模式下的图片限速器。
+
+    普通模式返回 ``(image_threads, None)``，由 ImageDownloader 使用默认限速；
+    高效模式提高图片线程数并去掉等待，但仍保留并发上限与失败重试。
+    """
+    fast = sync_fast_enabled(cfg, fast_mode)
+
+    def num(key: str, default: float) -> float:
+        try:
+            raw = cfg.get(key) if hasattr(cfg, "get") else None
+            return float(default if raw is None else raw)
+        except (TypeError, ValueError):
+            return float(default)
+
+    if threads_override:
+        threads = int(threads_override)
+    elif fast:
+        threads = int(num("sync_fast_image_threads", 12))
+    else:
+        threads = int(num("image_threads", 6))
+    threads = max(1, threads)
+    if not fast:
+        return threads, None
+    min_delay = max(0.0, num("sync_fast_min_delay", 0.0))
+    max_delay = max(min_delay, num("sync_fast_max_delay", 0.02))
+    image_concurrency = max(1, int(num("sync_fast_image_concurrency", 8)))
+    image_throttle = Throttle(
+        min_delay=min_delay,
+        max_delay=max_delay,
+        concurrency=min(threads, image_concurrency),
+        retries=2,
+    )
+    return threads, image_throttle
+
+
 class _Syncer:
     def __init__(
         self,
@@ -1273,6 +1314,7 @@ class _Syncer:
         selected_subjects: Optional[Iterable[str]] = None,
         subject_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
         should_stop_subject: Optional[Callable[[str], bool]] = None,
+        image_throttle: Optional[Throttle] = None,
     ):
         self.client = client
         self.report_client = report_client
@@ -1319,7 +1361,9 @@ class _Syncer:
         self._report_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
         # 整个同步运行共用一个图片下载器：同一 URL 只下载/清理一次，
         # 后续报告直接复制已处理好的本地文件，避免重复网络请求与去水印裁剪。
-        self.image_downloader = ImageDownloader(log=self.log, threads=self.threads)
+        self.image_downloader = ImageDownloader(
+            log=self.log, threads=self.threads, throttle=image_throttle
+        )
 
     # ------------------------------------------------------------ 界面进度
     def _progress(self, done: int, total: int) -> None:
@@ -1913,6 +1957,7 @@ def sync_user_data(
     selected_subjects: Optional[Iterable[str]] = None,
     subject_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
     should_stop_subject: Optional[Callable[[str], bool]] = None,
+    image_throttle: Optional[Throttle] = None,
 ) -> SyncStats:
     """同步当前用户的学情报告与错题本到 ``root``。
 
@@ -1936,5 +1981,6 @@ def sync_user_data(
         selected_subjects=selected_subjects,
         subject_progress=subject_progress,
         should_stop_subject=should_stop_subject,
+        image_throttle=image_throttle,
     )
     return runner.run()
