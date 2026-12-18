@@ -219,6 +219,20 @@ python zhixue_downloader.py reports --years 1 --json |
 内容包括 成绩概览（班级/年级排名）、逐题作答表（题型/难度/得分/年级均分/我的答案/正确答案/知识点）、
 错题明细（题干/答案/解析/配图）、知识点掌握表、作答原卷逐页图。
 
+> **作业报告 `report.json` 的结构化正文**（`schema_version: 1`，不依赖 Markdown 文本，可直接供程序读取）：
+>
+> - `questions[]`：按页面题号顺序，每个原始小问一条自包含记录。`number` 题号、`question_type` 题型、
+>   `status` 英文状态枚举（`correct` / `wrong` / `partial` / `unsubmitted` / `ungraded` / `unknown`）及
+>   `status_label` 平台中文状态、`score.student` / `score.standard` 数值分、`knowledge_points` 知识点列表；
+>   `group_index` / `group_size` 标出同题组（共用材料或图片的小问，共同题面/答案按小问保留，便于逐题消费）。
+> - 每条 `questions[]` 都有 `question`（题目）、`my_answer`（学生作答）、`reference_answer`（参考答案）、
+>   `analysis`（解析）四个固定对象，各为 `{"text": "纯文本", "markdown": "公式/排版文本", "images": ["paper.assets/…或 URL"]}`；
+>   没有内容时仍保留三个字段（空字符串/空列表）。`text` 可直接全文检索/统计，`markdown` 可交给公式渲染器。
+> - `original_papers`：`answer_sheets` 答题卡原卷页、`student_answer_pages` 智批作业的整页作答原卷、
+>   `marked_answer_pages` 平台标注答案页，均为图片路径/URL 列表。非整页的题目裁图/作答裁图保留在对应小问的
+>   `question.images` / `my_answer.images` 中；同页多小问的整页图只在 `original_papers` 去重列出，同时仍挂回各小题。
+> - 重新导出旧版保存的报告时，也会从原始响应补齐这些字段，并把其中的图片一并本地化。
+
 **解析缺失时的处理**（作业报告常见）：老师没发布解析的卷子**不会被跳过**——
 1. 报告顶部一条醒目提示，写明哪些科目、共几题缺解析；
 2. 「题目作答」表**照常输出**，多一列「解析」：有解析写 `✓`，没有写 `解析暂缺`；

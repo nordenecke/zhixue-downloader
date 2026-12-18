@@ -21,6 +21,16 @@ from .htmlmd import html_to_markdown
 from .report import ReportClient, ReportError, ms_date
 
 SCORE_MODE_LABEL = {1: "我的得分率", 2: "我的正确率"}
+HOMEWORK_REPORT_SCHEMA_VERSION = 1
+# 结构化 JSON 使用稳定英文枚举；中文展示仍由 Markdown/页面负责。
+STRUCTURED_STATUS = {
+    "正确": "correct",
+    "错误": "wrong",
+    "半对": "partial",
+    "未交": "unsubmitted",
+    "未批": "ungraded",
+    "": "unknown",
+}
 
 # 答题情况五态（手机图例：正确/半对/错误/未交/未批）
 def _placeholder(x):  # noqa: D103
@@ -178,6 +188,7 @@ def build_homework_report(
         if state in counts:
             counts[state] += 1
     report["states"] = counts
+    report.update(build_homework_structured(report))
     return report
 
 
@@ -392,6 +403,9 @@ def export_homework(
     payload = fmt.localize_urls(report, local_map) if local_map else report
     if isinstance(payload, dict):
         payload = dict(payload)
+        # 始终按最终（已本地化）的原始数据重建结构化字段：既兼容修复前保存的旧报告，
+        # 也保证 questions / original_papers 里的图片路径与 report.json 其余字段一致。
+        payload.update(build_homework_structured(payload))
         payload["markdown"] = md_text
         if failed:
             payload["imageFailures"] = [{"url": u, "reason": r} for u, r in failed.items()]
@@ -920,7 +934,10 @@ def _attachment_urls(topic: Dict[str, Any]) -> List[str]:
     out: List[str] = []
     for entry in _ref_entries(topic.get("attachments")):
         if isinstance(entry, dict):
+            # 真实响应里的 extensionName 可能是 "jpg?x-oss-process=image/crop,..."。
+            # 只看问号/井号前的扩展名，否则会把所有扫描裁图误当非图片丢掉。
             ext = str(entry.get("extensionName") or "").strip().lower().lstrip(".")
+            ext = ext.split("?", 1)[0].split("#", 1)[0]
             if ext and ext not in _IMAGE_EXTS:
                 continue
         url = _entry_url(entry)
@@ -955,6 +972,174 @@ def _topic_number(topic: Dict[str, Any]) -> str:
     return str(topic.get("topicNo") or topic.get("topicNumber") or "").strip()
 
 
+def _collect_group_urls(members: List[Dict[str, Any]], getter: Any) -> List[str]:
+    return _unique_urls([u for member in members for u in getter(member)])
+
+
+def _detect_page_groups(groups: List[List[Dict[str, Any]]]) -> List[int]:
+    """识别「很多小问共用同一页扫描图」的整页卷题组（返回组下标）。
+
+    物理一道大题 3–4 个小问共用一张裁图很常见，不能误当整页；因此要求题组
+    至少有 6 个小问，且学生作答页或平台标注页确实发生跨小问复用。
+    """
+    page_groups: List[int] = []
+    for index, members in enumerate(groups):
+        if len(members) < 6:
+            continue
+        original_refs = [u for member in members for u in _attachment_urls(member)]
+        template_refs = [u for member in members for u in _template_urls(member)]
+        if (original_refs and len(original_refs) > len(set(original_refs))) or (
+            template_refs and len(template_refs) > len(set(template_refs))
+        ):
+            page_groups.append(index)
+    return page_groups
+
+
+def _markdown_to_text(markdown: str) -> str:
+    """把渲染用 Markdown 转成便于检索/统计的纯文本（保留公式记号）。"""
+    text = str(markdown or "")
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    text = _HTML_TAG.sub("", text)
+    text = re.sub(r"(?m)^\s{0,3}#{1,6}\s+", "", text)
+    text = re.sub(r"(?m)^\s{0,3}\s*>\s?", "", text)
+    text = re.sub(r"(?m)^\s*[-*+]\s+", "", text)
+    text = re.sub(r"\*\*(.*?)\*\*", r"\1", text, flags=re.S)
+    text = re.sub(r"__(.*?)__", r"\1", text, flags=re.S)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _structured_content(
+    markdown: str, images: Optional[List[str]] = None, text: Optional[str] = None
+) -> Dict[str, Any]:
+    md = str(markdown or "").strip()
+    return {
+        "text": _markdown_to_text(md) if text is None else str(text),
+        "markdown": md,
+        "images": _unique_urls(list(images or [])),
+    }
+
+
+def _as_number(value: Any) -> Optional[float]:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("true", "1", "yes", "y")
+
+
+def _structured_question(
+    topic: Dict[str, Any], index: int, group_index: int, group_size: int
+) -> Dict[str, Any]:
+    dto = topic.get("topicDTO") or {}
+    knowledge = [str(k).strip() for k in (dto.get("knowledgeNameList") or []) if str(k).strip()]
+    knowledge = list(dict.fromkeys(knowledge))
+
+    question_images: List[str] = []
+    question_md = _rich_markdown(dto.get("topicContent"), question_images)
+    _add_image_refs(question_images, _template_urls(topic))
+    is_rich = bool(question_md)
+
+    answer_images: List[str] = []
+    topic_answer = dto.get("topicAnswer")
+    if is_rich and isinstance(topic_answer, str) and topic_answer.strip():
+        answer_md = _rich_markdown(topic_answer, answer_images)
+    else:
+        answer_md = _answer_to_markdown(dto.get("answer"), answer_images)
+
+    analysis_images: List[str] = []
+    analysis_md = _rich_markdown(dto.get("topicAnalysis"), analysis_images)
+
+    raw_mine = topic.get("myAnswer")
+    mine = str(raw_mine if raw_mine is not None else "").strip()
+    if mine.lower() in ("null", "none"):
+        mine = ""
+
+    raw_id = topic.get("questionId")
+    status_label = state_of(topic)
+    return {
+        "index": index,
+        "number": _topic_number(topic),
+        "question_id": str(raw_id) if raw_id not in (None, "") else "",
+        "topic_id": str(dto.get("topicId") or "").strip(),
+        "group_index": group_index,
+        "group_size": group_size,
+        "question_type": str(dto.get("categoryName") or "").strip(),
+        "is_objective": _as_bool(topic.get("isObjective")),
+        "status": STRUCTURED_STATUS.get(status_label, "unknown"),
+        "status_label": status_label,
+        "score": {
+            "student": _as_number(topic.get("studentScore")),
+            "standard": _as_number(topic.get("standardScore")),
+        },
+        "knowledge_points": knowledge,
+        "question": _structured_content(question_md, question_images),
+        "my_answer": _structured_content(mine, _attachment_urls(topic), text=mine),
+        "reference_answer": _structured_content(answer_md, answer_images),
+        "analysis": _structured_content(analysis_md, analysis_images),
+    }
+
+
+def _field_urls(value: Any) -> List[str]:
+    return _unique_urls([u for u in (_entry_url(entry) for entry in _ref_entries(value)) if u])
+
+
+def build_homework_structured(report: Dict[str, Any]) -> Dict[str, Any]:
+    """生成可机读的作业正文（``report.json`` 顶层 ``questions`` / ``original_papers``）。
+
+    与 ``markdown`` 的展示规则同源，但不依赖 Markdown 文本：
+
+    - ``questions``：每个原始 topic 一条自包含记录（同一阅读材料/物理大题的小问各保留
+      自己的题号、作答、状态、得分和图片；共同题面/参考答案按小问重复，方便下游逐题读取）。
+      每条含 ``question``（题目）、``my_answer``（学生作答）、``reference_answer``
+      （参考答案）、``analysis``（解析）四个内容对象，各含 ``text``（纯文本）、
+      ``markdown``（保留公式/排版的渲染文本）和 ``images``（图片路径/URL 列表）；
+      另含题号、题型、知识点、状态与分值。``status`` 为英文枚举（correct/wrong/partial/
+      unsubmitted/ungraded/unknown），``status_label`` 为平台中文文案。空字段仍保留统一结构。
+    - ``original_papers``：``answer_sheets`` 为答题卡原卷（detail.answerSheetImageList）；
+      ``student_answer_pages`` 为从智批作答附件识别出的整页作答原卷；
+      ``marked_answer_pages`` 为平台标注答案的整页原卷。非整页的裁切题目图/作答图保留在
+      对应小题的 ``question.images`` / ``my_answer.images`` 中。
+    - ``schema_version``：本结构版本，当前为 1。
+
+    纯函数，不修改传入的 report；在 build 时写入，export 时按本地化后的数据重建。
+    """
+    topics = list(report.get("topics") or [])
+    groups = _group_topics_for_render(topics)
+    questions: List[Dict[str, Any]] = []
+    index = 0
+    for group_index, members in enumerate(groups, start=1):
+        for topic in members:
+            index += 1
+            questions.append(_structured_question(topic, index, group_index, len(members)))
+
+    page_groups = _detect_page_groups(groups)
+    student_pages = _unique_urls(
+        [u for i in page_groups for u in _collect_group_urls(groups[i], _attachment_urls)]
+    )
+    marked_pages = _unique_urls(
+        [u for i in page_groups for u in _collect_group_urls(groups[i], _template_urls)]
+    )
+    detail = report.get("detail") or {}
+    return {
+        "schema_version": HOMEWORK_REPORT_SCHEMA_VERSION,
+        "questions": questions,
+        "original_papers": {
+            "answer_sheets": _field_urls(detail.get("answerSheetImageList")),
+            "student_answer_pages": student_pages,
+            "marked_answer_pages": marked_pages,
+        },
+    }
+
+
 def _render_topic_sections(
     topics: List[Dict[str, Any]], images: List[str], has_answer_sheets: bool = False
 ) -> List[str]:
@@ -972,23 +1157,12 @@ def _render_topic_sections(
         return []
 
     groups = _group_topics_for_render(topics)
-
-    def _group_refs(members: List[Dict[str, Any]], getter: Any) -> List[str]:
-        return _unique_urls([u for member in members for u in getter(member)])
+    _group_refs = _collect_group_urls
 
     # 只有「很多小问共用同一张扫描图」才像整页卷（如英语反馈卷一页 50+ 个空）。
     # 物理一道大题 3–4 个小问共用一张裁图很常见，不能误当成整页。这样的整页图
     # 才放到顶部图册；其余图片一律跟随所在题目组展示并去重。
-    page_groups: List[int] = []
-    for index, members in enumerate(groups):
-        if len(members) < 6:
-            continue
-        original_refs = [u for member in members for u in _attachment_urls(member)]
-        template_refs = [u for member in members for u in _template_urls(member)]
-        if (original_refs and len(original_refs) > len(set(original_refs))) or (
-            template_refs and len(template_refs) > len(set(template_refs))
-        ):
-            page_groups.append(index)
+    page_groups = _detect_page_groups(groups)
 
     original_pages = _unique_urls(
         [u for i in page_groups for u in _group_refs(groups[i], _attachment_urls)]

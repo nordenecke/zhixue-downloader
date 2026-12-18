@@ -297,5 +297,259 @@ class TopicSectionTestCase(unittest.TestCase):
         self.assertEqual(md.count("$(1)\\frac{mgR}{B^{2}e^{2}}$"), 1)
 
 
+class StructuredReportTestCase(unittest.TestCase):
+    """report.json 里除 Markdown 外还须有可直接读取的题目/作答/答案/解析/原卷字段。"""
+
+    def test_rich_report_has_structured_question_answer_analysis_and_sheet(self):
+        from zx.homework_report import build_homework_structured
+
+        topic = {
+            "topicNo": "1-2",
+            "questionId": "q-102",
+            "myAnswer": "C",
+            "scoreStatus": "2",
+            "studentScore": "3.0",
+            "standardScore": 4,
+            "isObjective": "False",
+            "topicDTO": {
+                "topicId": "reading-1#1++",
+                "categoryName": "现代文阅读",
+                "topicContent": "<p>阅读下面材料并回答。</p>",
+                "topicAnswer": (
+                    '<p><strong>答案</strong>：由 <img class="Wirisformula" '
+                    'data-latex="%5Cfrac%7B1%7D%7B2%7D" src="https://example/formula?x" /> 可得。</p>'
+                ),
+                "topicAnalysis": "<p>结合上下文<span>分析</span>。</p>",
+                "knowledgeNameList": ["情节", "人物", "情节"],
+                "answer": "[]",
+            },
+        }
+        report = _report([topic], kind="paper")
+        report["detail"]["answerSheetImageList"] = ["https://img.example/sheet.jpg?x-sig=abc"]
+
+        structured = build_homework_structured(report)
+        self.assertNotIn("questions", report)  # 纯函数，不修改入参
+        self.assertEqual(structured["schema_version"], 1)
+        self.assertEqual(len(structured["questions"]), 1)
+        q = structured["questions"][0]
+        self.assertEqual(q["index"], 1)
+        self.assertEqual(q["number"], "1-2")
+        self.assertEqual(q["question_id"], "q-102")
+        self.assertEqual(q["topic_id"], "reading-1#1++")
+        self.assertEqual(q["question_type"], "现代文阅读")
+        self.assertFalse(q["is_objective"])
+        self.assertEqual(q["status"], "correct")
+        self.assertEqual(q["status_label"], "正确")
+        self.assertEqual(q["score"], {"student": 3.0, "standard": 4.0})
+        self.assertEqual(q["knowledge_points"], ["情节", "人物"])
+        self.assertEqual((q["group_index"], q["group_size"]), (1, 1))
+
+        self.assertEqual(q["question"]["text"], "阅读下面材料并回答。")
+        self.assertIn("阅读下面材料并回答。", q["question"]["markdown"])
+        self.assertEqual(q["my_answer"], {"text": "C", "markdown": "C", "images": []})
+        # Markdown 可交给公式渲染器；纯文本可直接检索且不夹带 HTML / Waris 占位图。
+        self.assertIn("$\\frac{1}{2}$", q["reference_answer"]["markdown"])
+        self.assertIn("$\\frac{1}{2}$", q["reference_answer"]["text"])
+        self.assertIn("答案：由", q["reference_answer"]["text"])
+        self.assertNotIn("<img", q["reference_answer"]["text"])
+        self.assertNotIn("<strong>", q["reference_answer"]["text"])
+        self.assertEqual(q["analysis"]["text"], "结合上下文分析。")
+        self.assertEqual(
+            structured["original_papers"],
+            {
+                "answer_sheets": ["https://img.example/sheet.jpg?x-sig=abc"],
+                "student_answer_pages": [],
+                "marked_answer_pages": [],
+            },
+        )
+
+    def test_physics_subquestions_keep_fields_images_and_plain_formula_answers(self):
+        from zx.homework_report import build_homework_structured
+
+        reference = (
+            "(1)\\frac{mgR}{B^{2}e^{2}}\n(2)\\frac{qR}{BL}\n"
+            "(3)\\frac{mR}{B^{2}L^{2}}+\\frac{qBL}{mg}"
+        )
+        topics = []
+        for i in range(1, 4):
+            topics.append({
+                "topicNo": f"13-{i}",
+                "myAnswer": "-",
+                "scoreStatus": "2" if i != 2 else "1",
+                "studentScore": 0,
+                "standardScore": 1,
+                "attachments": [{
+                    "path": "https://img.example/scan/answer-crop.jpg?x-oss-process=image/crop,i=1",
+                    "extensionName": "jpg?x-oss-process=image/crop,i=1",
+                }],
+                "topicDTO": {
+                    "topicId": "physics-13#1++",
+                    "categoryName": "简答题",
+                    "answer": json.dumps([{"value": reference}], ensure_ascii=False),
+                    "topicImageList": ["https://img.example/template/question-crop.jpg?x=1"],
+                },
+            })
+        structured = build_homework_structured(_report(topics))
+        questions = structured["questions"]
+        self.assertEqual(len(questions), 3)
+        self.assertEqual([q["number"] for q in questions], ["13-1", "13-2", "13-3"])
+        self.assertEqual([q["status"] for q in questions], ["correct", "wrong", "correct"])
+        self.assertEqual([q["status_label"] for q in questions], ["正确", "错误", "正确"])
+        self.assertEqual([q["score"] for q in questions], [
+            {"student": 0.0, "standard": 1.0},
+            {"student": 0.0, "standard": 1.0},
+            {"student": 0.0, "standard": 1.0},
+        ])
+        for q in questions:
+            self.assertEqual((q["group_index"], q["group_size"]), (1, 3))
+            self.assertEqual(q["my_answer"]["text"], "-")
+            self.assertEqual(q["my_answer"]["images"], [
+                "https://img.example/scan/answer-crop.jpg?x-oss-process=image/crop,i=1"
+            ])
+            self.assertEqual(q["question"]["images"], [
+                "https://img.example/template/question-crop.jpg?x=1"
+            ])
+            self.assertIn("$(1)\\frac{mgR}{B^{2}e^{2}}$", q["reference_answer"]["markdown"])
+            self.assertIn("\\frac{qR}{BL}", q["reference_answer"]["text"])
+            self.assertEqual(q["analysis"], {"text": "", "markdown": "", "images": []})
+        # 3 个小问共用裁图不是整页原卷，不应误收进 original_papers。
+        self.assertEqual(structured["original_papers"]["student_answer_pages"], [])
+        self.assertEqual(structured["original_papers"]["marked_answer_pages"], [])
+
+    def test_english_auto_page_group_keeps_structs_and_localized_legacy_export(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+
+        from zx.export import ExportOptions
+        from zx.homework_report import (
+            build_homework_structured,
+            export_homework,
+            render_homework_markdown,
+        )
+
+        original = "https://img.example/scan/original.jpg?x-oss-process=image/crop,i=1"
+        marked = "https://img.example/scan/template.jpg?x-oss-process=image/crop,i=1"
+        topics = []
+        for i in range(1, 7):
+            topics.append({
+                "topicNo": f"1-{i}",
+                "myAnswer": f"我的作答{i}",
+                "scoreStatus": "2",
+                "studentScore": 1,
+                "standardScore": 1,
+                "attachments": [{
+                    "path": original,
+                    # 真实 gece 响应：扩展名后面还拼着 OSS 处理参数。
+                    "extensionName": "jpg?x-oss-process=image/crop,i=1",
+                }],
+                "topicDTO": {
+                    "topicId": "feedback-page#1++",
+                    "categoryName": "单词语法填空",
+                    "answer": json.dumps([{"value": f"答案{i}"}], ensure_ascii=False),
+                    "topicImageList": [marked],
+                },
+            })
+        report = _report(topics, kind="auto")
+        report["homework"].update({
+            "homeworkName": "英语同步作业",
+            "subjectName": "英语",
+            "generateTime": 1797293000000,
+        })
+        report["detail"]["subjectName"] = "英语"
+
+        md, images = render_homework_markdown(report)
+        self.assertEqual(images, [original, marked])
+        self.assertIn("![作答原卷第1页]", md)
+        self.assertIn("![答案原卷第1页]", md)
+
+        structured = build_homework_structured(report)
+        self.assertEqual(len(structured["questions"]), 6)
+        for i, q in enumerate(structured["questions"], start=1):
+            self.assertEqual(q["number"], f"1-{i}")
+            self.assertEqual((q["group_index"], q["group_size"]), (1, 6))
+            self.assertEqual(q["my_answer"]["text"], f"我的作答{i}")
+            self.assertEqual(q["my_answer"]["images"], [original])
+            self.assertEqual(q["question"]["images"], [marked])
+            self.assertEqual(q["reference_answer"]["text"], f"答案{i}")
+            self.assertEqual(q["analysis"]["text"], "")
+            self.assertEqual(q["knowledge_points"], [])
+        self.assertEqual(structured["original_papers"]["student_answer_pages"], [original])
+        self.assertEqual(structured["original_papers"]["marked_answer_pages"], [marked])
+        self.assertEqual(structured["original_papers"]["answer_sheets"], [])
+
+        # 模拟修复前已保存到磁盘的旧报告：没有 questions/original_papers。
+        # 重新导出时应从原始题目字段补全，并把结构化字段里的图片也本地化。
+        class StubDownloader:
+            failed = []
+
+            def download(self, urls, assets):
+                mapping = {}
+                for index, url in enumerate(urls, start=1):
+                    path = assets / f"img_{index:03d}.jpg"
+                    path.write_bytes(b"stub")
+                    mapping[url] = path
+                return mapping
+
+        with TemporaryDirectory() as tmp:
+            target, _ = export_homework(
+                report,
+                tmp,
+                ExportOptions(tree=False, formats=("json", "md"), images=True),
+                downloader=StubDownloader(),
+            )
+            saved = json.loads((target / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["schema_version"], 1)
+            self.assertEqual(len(saved["questions"]), 6)
+            first = saved["questions"][0]
+            self.assertEqual(first["number"], "1-1")
+            self.assertEqual(first["my_answer"]["text"], "我的作答1")
+            self.assertTrue(first["my_answer"]["images"][0].startswith("paper.assets/"))
+            self.assertTrue(first["question"]["images"][0].startswith("paper.assets/"))
+            self.assertEqual(first["reference_answer"]["text"], "答案1")
+            papers = saved["original_papers"]
+            self.assertEqual(len(papers["student_answer_pages"]), 1)
+            self.assertEqual(len(papers["marked_answer_pages"]), 1)
+            self.assertNotEqual(
+                papers["student_answer_pages"], papers["marked_answer_pages"]
+            )
+            for path in papers["student_answer_pages"] + papers["marked_answer_pages"]:
+                self.assertTrue(path.startswith("paper.assets/"))
+            self.assertIn("![作答原卷第1页](paper.assets/", saved["markdown"])
+            self.assertIn("![答案原卷第1页](paper.assets/", saved["markdown"])
+
+    def test_missing_dto_fields_keep_uniform_empty_structures_and_statuses(self):
+        from zx.homework_report import build_homework_structured
+
+        topics = [
+            {"topicNo": "9", "myAnswer": "null", "scoreStatus": "0", "topicDTO": {}},
+            {"topicNo": "10", "myAnswer": "", "scoreStatus": "5", "topicDTO": {"answer": "null"}},
+            {"topicNo": "11", "myAnswer": "B", "scoreStatus": "3", "topicDTO": {}},
+        ]
+        structured = build_homework_structured(_report(topics))
+        self.assertEqual(structured["schema_version"], 1)
+        self.assertEqual(
+            [q["status"] for q in structured["questions"]],
+            ["unsubmitted", "ungraded", "partial"],
+        )
+        self.assertEqual(
+            [q["status_label"] for q in structured["questions"]],
+            ["未交", "未批", "半对"],
+        )
+        for index, q in enumerate(structured["questions"]):
+            for key in ("question", "my_answer", "reference_answer", "analysis"):
+                if key != "my_answer":
+                    self.assertEqual(q[key], {"text": "", "markdown": "", "images": []})
+            expected_mine = "" if index == 0 else ("B" if index == 2 else "")
+            self.assertEqual(q["my_answer"], {"text": expected_mine, "markdown": expected_mine, "images": []})
+            self.assertEqual(q["score"], {"student": None, "standard": None})
+            self.assertEqual(q["knowledge_points"], [])
+            self.assertEqual(q["question_id"], "")
+        self.assertEqual(structured["original_papers"], {
+            "answer_sheets": [],
+            "student_answer_pages": [],
+            "marked_answer_pages": [],
+        })
+
+
 if __name__ == "__main__":
     unittest.main()
