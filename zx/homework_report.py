@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import report_types as rt
 from .config import Config
+from .htmlmd import html_to_markdown
 from .report import ReportClient, ReportError, ms_date
 
 SCORE_MODE_LABEL = {1: "我的得分率", 2: "我的正确率"}
@@ -154,8 +155,9 @@ def build_homework_report(
                 try:
                     report["composition_analysis"] = client.composition_report(hw_id, topic_id)
                     if (report["composition_analysis"].get("writingAnalysisStu") or {}):
+                        viewer_cls = str((report.get("info") or {}).get("clazzId") or "")
                         report["composition_tabs"] = build_composition_tabs(
-                            report["composition_analysis"])
+                            report["composition_analysis"], viewer_cls)
                 except ReportError as exc:
                     report["notes"].append(f"作文点评不可用：{exc}")
                 # 英语写作走 gece getPpytReport；语文作文（评批一体）走 ali-bg findStuReport
@@ -296,6 +298,10 @@ def render_homework_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
             lines.append("")
             images.append(url)
 
+    # 逐题题目、作答（图片/文字）、参考答案与解析。旧版只渲染上面的答题统计表，
+    # 导致智批作业的逐题扫描图、手阅作业的富文本题面/答案全部丢失。
+    lines += _render_topic_sections(topics, images, has_answer_sheets=bool(sheets))
+
     md = "\n".join(lines).strip() + "\n"
     failures = report.get("imageFailures") or []
     if failures:
@@ -428,13 +434,54 @@ def _split_urls(value: Any) -> List[str]:
     return list(dict.fromkeys(urls))
 
 
-def build_composition_tabs(analysis: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def _grade_excellent_essay(
+    analysis: Optional[Dict[str, Any]], viewer_class_id: str = ""
+) -> Dict[str, Any]:
+    """取「年级优秀作文」展板展示的那一篇（优先年级范文，其次优秀学生作文）。
+
+    H5 的 ``excellentEssaySource`` 只取两个列表各自第一条；这里做同样的优先选择，
+    但跳过 OCR 为空的占位项。返回空字典表示平台没有可展示的范文。
+    """
+    pool = (analysis or {}).get("reportExcellentStudentIds") or {}
+    if isinstance(pool, str):
+        try:
+            pool = json.loads(pool)
+        except ValueError:
+            return {}
+    if not isinstance(pool, dict):
+        return {}
+    for key in ("studentExcellentInfoList", "studentScoreInfoList"):
+        for cand in pool.get(key) or []:
+            if not isinstance(cand, dict):
+                continue
+            content = str(cand.get("ocr") or "").strip()
+            if not content:
+                continue
+            class_id = str(cand.get("classId") or "").strip()
+            viewer = str(viewer_class_id or "").strip()
+            return {
+                "label": "年级优秀作文",
+                "content": content,
+                "student_name": str(cand.get("studentName") or "").strip(),
+                "class_name": str(cand.get("className") or "").strip(),
+                "class_id": class_id,
+                "is_current_class": bool(class_id and viewer and class_id == viewer),
+                "score": cand.get("score"),
+                "images": _split_urls(cand.get("answerImageUrl")),
+            }
+    return {}
+
+
+def build_composition_tabs(
+    analysis: Optional[Dict[str, Any]], viewer_class_id: str = ""
+) -> Dict[str, Any]:
     """把 ``getPpytReport`` 的响应按手机「报告详情」的四个页签拆成结构化字典。
 
     字段 → 页签（英语写作，真实样本验证）：
 
     - 个性点评 ← ``writingAnalysisStu.contentAnalysisDTO``（内容 / 词汇语法 / 篇章结构 / 卷面）
-    - 作文原文 ← ``imageAnswerToOCR`` + ``imageAnswer`` + ``wordsSentences``（好词 / 好句）
+    - 作文原文 ← ``imageAnswerToOCR`` + ``imageAnswer`` + ``wordsSentences``（好词 / 好句）；
+      「年级优秀作文」来自 ``reportExcellentStudentIds``（与作文原文是同一响应里的两块数据）
     - 逐句批改 ← ``sentenceCorrectDiagnoseList``（原句 / 改句 / 原子批改 / 点评）
     - 单句润色 ← ``sentenceCorrectDiagnoseInfo``（写作阶段阶梯 + 结构润色 + 语言润色）
     - 全文润色 ← ``chapterRetouchDiagnose.chapterRetouch``
@@ -494,6 +541,7 @@ def build_composition_tabs(analysis: Optional[Dict[str, Any]]) -> Dict[str, Any]
         "images": _split_urls(data.get("imageAnswer")),
         "good_words": _good_words(ws.get("goodWords") or {}),
         "good_sentences": _good_sentences(ws.get("goodSentences") or {}),
+        "grade_excellent_essay": _grade_excellent_essay(analysis, viewer_class_id),
     }
 
     sentences: List[Dict[str, Any]] = []
@@ -730,6 +778,352 @@ def _md_paragraphs(text: Any) -> List[str]:
     return out
 
 
+_IMAGE_EXTS = {"jpg", "jpeg", "png", "gif", "webp", "bmp", "jfif"}
+_HTML_TAG = re.compile(r"</?[A-Za-z][^>]*>")
+# 纯文本答案里的公式特征：LaTeX 命令、下标/上标（CH_{3}Cl、v_0）等。
+# 已包在 $…$ 里的内容不再重复包裹；普通英文下划线（如 ____ 填空）不会命中。
+_MATH_SIGNAL = re.compile(
+    r"\\[A-Za-z]+|\\[,;!%{}$#&_]|(?<!\\)[_^](?:\{|[A-Za-z0-9+\-])"
+)
+
+
+def _unique_urls(urls: List[str]) -> List[str]:
+    return list(dict.fromkeys(u for u in urls if u))
+
+
+def _add_image_refs(images: List[str], urls: List[str]) -> None:
+    for url in _unique_urls(urls):
+        if url not in images:
+            images.append(url)
+
+
+def _clean_markdown(text: Any) -> str:
+    """清掉 HTML 转换结果里的 NBSP、行尾空白与连续空行，保留段落/公式分隔。"""
+    raw = str(text or "").replace("\xa0", " ").replace("\r\n", "\n").replace("\r", "\n")
+    lines: List[str] = []
+    blank = False
+    for line in raw.split("\n"):
+        if not line.strip():
+            if lines and not blank:
+                lines.append("")
+                blank = True
+            continue
+        lines.append(line.strip())
+        blank = False
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
+
+
+def _rich_markdown(value: Any, images: List[str]) -> str:
+    """题面/答案/解析的富文本（含 Wiris 公式图）→ Markdown，并收集其中普通图片。"""
+    if value in (None, "", [], {}):
+        return ""
+    found: List[str] = []
+    text = html_to_markdown(str(value), collect_images=found)
+    _add_image_refs(images, found)
+    return _clean_markdown(text)
+
+
+def _plain_answer_markdown(text: str) -> str:
+    text = html_lib.unescape(text or "").replace("\xa0", " ").strip()
+    if not text:
+        return ""
+    if "$" not in text and _MATH_SIGNAL.search(text):
+        packed: List[str] = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            packed.append(line if "$" in line else f"${line}$")
+        return "\n\n".join(packed)
+    return _clean_markdown(text)
+
+
+def _format_answer_value(value: Any, images: List[str]) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        return _format_answer_value(value.get("value"), images) if "value" in value else ""
+    if isinstance(value, list):
+        parts = [_format_answer_value(v, images) for v in value]
+        return "\n\n".join(p for p in parts if p)
+    text = str(value).strip()
+    if not text or text.lower() in ("null", "none"):
+        return ""
+    if _HTML_TAG.search(text) or text.startswith("<"):
+        return _rich_markdown(text, images)
+    return _plain_answer_markdown(text)
+
+
+def _answer_to_markdown(raw: Any, images: List[str]) -> str:
+    """逐题答案统一成 Markdown。
+
+    平台同时存在三种真实形态：JSON 字符串/列表（智批，value 可以是纯文本、原始 LaTeX
+    或含 ``<img data-latex>`` / ``<br/>`` 的 HTML 片段），以及手阅富文本的 HTML 字符串。
+    """
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return ""
+        if text[0] in "[{":
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, (list, dict)):
+                return _answer_to_markdown(parsed, images)
+        return _format_answer_value(text, images)
+    if isinstance(raw, list):
+        parts = [_format_answer_value(v, images) for v in raw]
+        return "\n\n".join(p for p in parts if p)
+    if isinstance(raw, dict):
+        if "value" in raw:
+            return _format_answer_value(raw.get("value"), images)
+        return ""
+    return _format_answer_value(raw, images)
+
+
+def _ref_entries(value: Any) -> List[Any]:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, list):
+                return parsed
+        return [text]
+    return []
+
+
+def _entry_url(entry: Any) -> str:
+    if isinstance(entry, str):
+        return entry.strip()
+    if isinstance(entry, dict):
+        for key in ("path", "url", "imgUrl", "imageUrl"):
+            value = str(entry.get(key) or "").strip()
+            if value:
+                return value
+    return ""
+
+
+def _attachment_urls(topic: Dict[str, Any]) -> List[str]:
+    """``attachments``：学生手写作答的扫描裁图（远端为 scanPicture）。"""
+    out: List[str] = []
+    for entry in _ref_entries(topic.get("attachments")):
+        if isinstance(entry, dict):
+            ext = str(entry.get("extensionName") or "").strip().lower().lstrip(".")
+            if ext and ext not in _IMAGE_EXTS:
+                continue
+        url = _entry_url(entry)
+        if url:
+            out.append(url)
+    return _unique_urls(out)
+
+
+def _template_urls(topic: Dict[str, Any]) -> List[str]:
+    """``topicDTO.topicImageList``：平台标注过的原题/答案整图或裁图。"""
+    dto = topic.get("topicDTO") or {}
+    return _unique_urls([u for u in (_entry_url(e) for e in _ref_entries(dto.get("topicImageList"))) if u])
+
+
+def _group_topics_for_render(topics: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+    """富文本作业按 topicDTO.topicId 合并小问；智批一项一题（topicId 各不相同）。"""
+    groups: List[List[Dict[str, Any]]] = []
+    positions: Dict[str, int] = {}
+    for topic in topics:
+        dto = topic.get("topicDTO") or {}
+        key = str(dto.get("topicId") or "").strip()
+        if key and key in positions:
+            groups[positions[key]].append(topic)
+        else:
+            if key:
+                positions[key] = len(groups)
+            groups.append([topic])
+    return groups
+
+
+def _topic_number(topic: Dict[str, Any]) -> str:
+    return str(topic.get("topicNo") or topic.get("topicNumber") or "").strip()
+
+
+def _render_topic_sections(
+    topics: List[Dict[str, Any]], images: List[str], has_answer_sheets: bool = False
+) -> List[str]:
+    """逐题渲染「题目 + 我的作答（含扫描图） + 参考答案 + 解析 + 知识点」。
+
+    智批作业的逐题数据是图片+JSON答案：``attachments`` 是学生作答扫描，
+    ``topicDTO.topicImageList`` 是平台标注图。英语反馈卷等整页上传的作业，多个小问
+    共用同一页扫描图，同页只展示一次；同一道大题下的小问各有自己的作答与参考答案，
+    也必须逐条保留。物理/化学的多小问裁图虽然也可能共用 URL，但并不是整页原卷，
+    不能因此把其它题目的逐题裁图全部收进顶部图册。
+
+    手阅作业是富文本，按 topicId 合并同题材料后渲染一次。
+    """
+    if not topics:
+        return []
+
+    groups = _group_topics_for_render(topics)
+
+    def _group_refs(members: List[Dict[str, Any]], getter: Any) -> List[str]:
+        return _unique_urls([u for member in members for u in getter(member)])
+
+    # 只有「很多小问共用同一张扫描图」才像整页卷（如英语反馈卷一页 50+ 个空）。
+    # 物理一道大题 3–4 个小问共用一张裁图很常见，不能误当成整页。这样的整页图
+    # 才放到顶部图册；其余图片一律跟随所在题目组展示并去重。
+    page_groups: List[int] = []
+    for index, members in enumerate(groups):
+        if len(members) < 6:
+            continue
+        original_refs = [u for member in members for u in _attachment_urls(member)]
+        template_refs = [u for member in members for u in _template_urls(member)]
+        if (original_refs and len(original_refs) > len(set(original_refs))) or (
+            template_refs and len(template_refs) > len(set(template_refs))
+        ):
+            page_groups.append(index)
+
+    original_pages = _unique_urls(
+        [u for i in page_groups for u in _group_refs(groups[i], _attachment_urls)]
+    )
+    template_pages = _unique_urls(
+        [u for i in page_groups for u in _group_refs(groups[i], _template_urls)]
+    )
+
+    out: List[str] = []
+    shown_refs: set = set()
+    # 整页扫描：作答原卷（若顶层 answerSheetImageList 已提供则不重复）与平台标注原卷。
+    if original_pages and not has_answer_sheets:
+        out += ["## 作答原卷", "",
+                "> 英语反馈卷等整页上传的作业：以下为作答原页，按页去重。", ""]
+        for index, url in enumerate(original_pages, start=1):
+            out += [f"![作答原卷第{index}页]({url})", ""]
+        _add_image_refs(images, original_pages)
+        shown_refs.update(original_pages)
+    if template_pages:
+        out += ["## 答案原卷（平台标注图）", "",
+                "> 以下为平台标注答案的整页扫描图；同一页被多个小问共用，已按页去重。", ""]
+        for index, url in enumerate(template_pages, start=1):
+            out += [f"![答案原卷第{index}页]({url})", ""]
+        _add_image_refs(images, template_pages)
+        shown_refs.update(template_pages)
+
+    out += ["## 题目与答案解析", ""]
+
+    for group_index, members in enumerate(groups, start=1):
+        first = members[0]
+        dto = first.get("topicDTO") or {}
+        numbers = [_topic_number(t) for t in members]
+        numbers = [n for n in numbers if n]
+        category = str(dto.get("categoryName") or "").strip()
+        if len(members) > 1:
+            heading = f"### 第 {group_index} 组"
+            if numbers:
+                heading += f" · 题号 {numbers[0]}–{numbers[-1]}（{len(members)} 小题）"
+        else:
+            heading = f"### 第 {group_index} 题"
+            if numbers:
+                heading += f" · 题号 {numbers[0]}"
+        if category:
+            heading += f" · {category}"
+        out += [heading, ""]
+
+        content_md = _rich_markdown(dto.get("topicContent"), images)
+        is_rich = bool(content_md)
+        if is_rich:
+            out += ["**题目**", "", content_md, ""]
+            topic_answer = dto.get("topicAnswer")
+            if isinstance(topic_answer, str) and topic_answer.strip():
+                answer_md = _rich_markdown(topic_answer, images)
+            else:
+                answer_md = _answer_to_markdown(dto.get("answer"), images)
+            if answer_md:
+                out += ["**参考答案**", "", answer_md, ""]
+            analysis_md = _rich_markdown(dto.get("topicAnalysis"), images)
+            if analysis_md:
+                out += ["**题目解析**", "", analysis_md, ""]
+            knowledge = [str(k).strip() for k in (dto.get("knowledgeNameList") or []) if str(k).strip()]
+            knowledge = list(dict.fromkeys(knowledge))
+            if knowledge:
+                out += [f"**知识点**：{'、'.join(knowledge)}", ""]
+            continue
+
+        # 智批作业：图片只是题目/作答的一部分，答案文字仍来自 topicDTO.answer。
+        # 同一组的小问共用扫描图，组内按 URL 去重；已在顶部图册展示的页不重复。
+        template_refs = [u for u in _group_refs(members, _template_urls) if u not in shown_refs]
+        if template_refs:
+            out += ["**题目原图（平台标注）**", ""]
+            for index, url in enumerate(template_refs, start=1):
+                alt = f"第{numbers[0] if numbers else group_index}题题目原图"
+                if len(template_refs) > 1:
+                    alt += f"（{index}）"
+                out += [f"![{alt}]({url})", ""]
+            _add_image_refs(images, template_refs)
+        original_refs = [u for u in _group_refs(members, _attachment_urls) if u not in shown_refs]
+        # 已有顶层作答原卷时，不把同一批扫描件再按题贴一遍。
+        if has_answer_sheets and group_index - 1 in page_groups:
+            original_refs = []
+        if original_refs:
+            out += ["**我的作答原图**", ""]
+            for index, url in enumerate(original_refs, start=1):
+                alt = f"第{numbers[0] if numbers else group_index}题作答原图"
+                if len(original_refs) > 1:
+                    alt += f"（{index}）"
+                out += [f"![{alt}]({url})", ""]
+            _add_image_refs(images, original_refs)
+
+        def _mine(topic: Dict[str, Any]) -> str:
+            raw = topic.get("myAnswer")
+            text = str(raw if raw is not None else "").strip()
+            if text.lower() in ("null", "none"):
+                return ""
+            return text
+
+        if len(members) == 1:
+            my_answer = _mine(first)
+            out += [f"**我的答案**：{my_answer or '未作答'}", ""]
+            state = state_of(first)
+            if state:
+                out += [f"**状态**：{state}", ""]
+            reference_md = _answer_to_markdown(dto.get("answer"), images)
+            if reference_md:
+                out += ["**参考答案**", "", reference_md, ""]
+            continue
+
+        # 多个小问共用一组图：每个小问的作答和状态都不能丢。英语一卷几十个空，
+        # 每个空的正确答案各不相同，必须全部列出；物理同一道大题的参考答案在
+        # 每个小问记录里是重复的一份，只展示一次即可。
+        references = [
+            _answer_to_markdown((member.get("topicDTO") or {}).get("answer"), images)
+            for member in members
+        ]
+        same_reference = all(ref == references[0] for ref in references)
+        out += ["**各小题作答**" if same_reference else "**各小题作答与参考答案**", ""]
+        for member, reference in zip(members, references):
+            number = _topic_number(member) or "—"
+            mine = re.sub(r"\s+", " ", _mine(member)).strip() or "未作答"
+            line = f"- **{number}**　我的答案：{mine}"
+            state = state_of(member)
+            if state:
+                line += f"　｜　状态：{state}"
+            if not same_reference and reference:
+                compact_ref = re.sub(r"\s+", " ", reference).strip()
+                line += f"　｜　参考答案：{compact_ref}"
+            out.append(line)
+        out.append("")
+        if same_reference and references[0]:
+            out += ["**参考答案**", "", references[0], ""]
+
+    return out
+
+
 def _render_cn_composition_analysis(report: Dict[str, Any], images: List[str]) -> List[str]:
     """把语文作文 findStuReport 的 AI 点评渲染成 md（四页签：总评 / 全文润色 / 原文点评 / 写作点评）。"""
     analysis = report.get("cn_composition_analysis") or {}
@@ -873,7 +1267,17 @@ def _render_composition_analysis(report: Dict[str, Any], images: List[str]) -> L
     if not data:
         return ["## 作文点评", "",
                 "> ⚠ 点评数据未取到（接口返回为空）。", ""]
-    tabs = report.get("composition_tabs") or build_composition_tabs(analysis)
+    viewer_cls = str((report.get("info") or {}).get("clazzId") or "")
+    tabs = report.get("composition_tabs") or build_composition_tabs(analysis, viewer_cls)
+    original = tabs.get("original") or {}
+    # 兼容修复前保存的报告：composition_tabs 里还没有优秀作文字段，但原始响应仍在。
+    if not original.get("grade_excellent_essay"):
+        excellent = _grade_excellent_essay(analysis, viewer_cls)
+        if excellent:
+            tabs = dict(tabs)
+            original = dict(original)
+            original["grade_excellent_essay"] = excellent
+            tabs["original"] = original
 
     out: List[str] = ["## 作文点评", "", "内容由平台 AI 生成，照原样收录。", ""]
 
@@ -902,7 +1306,6 @@ def _render_composition_analysis(report: Dict[str, Any], images: List[str]) -> L
             out += ["- 未覆盖要点：" + "；".join(dim["notKeypointsCoverage"]), ""]
 
     # 二、作文原文（OCR + 原卷图 + 好词好句）
-    original = tabs.get("original") or {}
     out += ["### 二、作文原文", ""]
     if original.get("ocr"):
         out += ["**原文（OCR）**", "", original["ocr"], ""]
@@ -934,6 +1337,20 @@ def _render_composition_analysis(report: Dict[str, Any], images: List[str]) -> L
             for it in items:
                 out.append(f"  - {it.get('sentence')}")
             out.append("")
+
+    excellent = original.get("grade_excellent_essay") or {}
+    if isinstance(excellent, str):
+        excellent = {"content": excellent}
+    essay_text = str(excellent.get("content") or excellent.get("ocr") or "").strip()
+    if essay_text:
+        out += ["#### 年级优秀作文", ""]
+        out += _md_paragraphs(essay_text)
+        name = str(excellent.get("student_name") or "").strip()
+        class_name = str(excellent.get("class_name") or "").strip()
+        prefix = "" if excellent.get("is_current_class") else class_name
+        author = f"{prefix}{name}".strip()
+        if author:
+            out += [f"——（{author}）", ""]
 
     # 三、逐句批改
     sentences = (tabs.get("sentence_correction") or {}).get("sentences") or []
