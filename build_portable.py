@@ -18,14 +18,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
-SKIP_NAMES = {".git", "__pycache__", "dist", "dist_onedir", "build", "out", "probe",
-              "sign", ".venv", "venv", "tests", "installer", "tools", "docs",
-              # 配置里有 token，导出目录是本机内容 —— 都不随包走（首次运行自动生成）
-              "config", "output", ".tmp", "edge-profile", "chrome-profile",
-              # 运行日志（含本机绝对路径），不能进包
-              "logs"}
-SKIP_FILES = {".gitignore", "zhixue_config.json",
-              "build_exe.py", "build_onedir_release.py", "build_portable.py", "build_release.py"}
+# 采用白名单：仓库根目录同时放本机导出、同步副本、日志和临时资料，这些绝不能
+# 因为“复制整棵目录”被顺手打进公开安装包。新增运行时代码目录时在这里显式登记。
+ROOT_DIRS = ("zx",)
+ROOT_FILES = {
+    "zhixue_downloader.py", "zhixue_gui.py",
+    "requirements.txt", "requirements-pdf.txt", "README.md", "LICENSE",
+    "start-gui.bat", "start-cli.bat", "install-deps.bat", "诊断.bat",
+}
+# docs/ 还存有含账号数据的核对报告、调研截图和未公开计划，只随包发布用户手册。
+PUBLIC_DOCS = ("产品使用手册.md", "产品使用手册.pdf")
+COPY_IGNORE = ("__pycache__", "*.pyc", "*.pyo")
 
 
 def version() -> str:
@@ -35,19 +38,15 @@ def version() -> str:
 
 
 def copy_tree(src: Path, dst: Path) -> None:
-    for item in sorted(src.iterdir()):
-        if item.name in SKIP_NAMES or item.name in SKIP_FILES:
+    for name in ROOT_DIRS:
+        item = src / name
+        if not item.is_dir():
             continue
-        if item.name == "vendor":
-            continue  # 单独处理
-        target = dst / item.name
-        if item.is_dir():
-            shutil.copytree(item, target, ignore=shutil.ignore_patterns(*SKIP_NAMES), dirs_exist_ok=True)
-        elif item.suffix in {".py"} or item.name in {
-            "requirements.txt", "requirements-pdf.txt", "README.md", "LICENSE",
-            "start-gui.bat", "start-cli.bat", "install-deps.bat", "诊断.bat",
-        }:
-            shutil.copy2(item, target)
+        shutil.copytree(item, dst / name, ignore=shutil.ignore_patterns(*COPY_IGNORE), dirs_exist_ok=True)
+    for name in sorted(ROOT_FILES):
+        item = src / name
+        if item.is_file():
+            shutil.copy2(item, dst / name)
 
 
 def main() -> int:
@@ -65,13 +64,14 @@ def main() -> int:
     if not vendor_src.exists():
         print("vendor/ 不存在，先跑：python -m pip install -r requirements.txt -r requirements-pdf.txt --target vendor")
         return 1
-    shutil.copytree(vendor_src, out_dir / "vendor", dirs_exist_ok=True)
+    shutil.copytree(vendor_src, out_dir / "vendor", ignore=shutil.ignore_patterns(*COPY_IGNORE), dirs_exist_ok=True)
 
     docs_src = ROOT / "docs"
     if docs_src.exists():
         (out_dir / "docs").mkdir(exist_ok=True)
-        for item in docs_src.glob("*.*"):
-            if item.suffix in {".md", ".pdf"}:
+        for name in PUBLIC_DOCS:
+            item = docs_src / name
+            if item.is_file():
                 shutil.copy2(item, out_dir / "docs" / item.name)
 
     readme = out_dir / "使用说明.txt"
