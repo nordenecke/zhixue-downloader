@@ -28,6 +28,8 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import report_patches as rp
+from . import report_search as rs
+from . import report_search_ui as rsui
 from . import report_workspace as ws
 
 FONT = ("Microsoft YaHei UI", 9)
@@ -492,6 +494,7 @@ class ReportCompletionFrame(ttk.Frame):
         *,
         workspace: Optional[ws.ReportWorkspace] = None,
         live_provider: Optional[Callable[[], Sequence[Mapping[str, Any]]]] = None,
+        provider_store: Optional[rs.ProviderStore] = None,
     ) -> None:
         super().__init__(parent, padding=8)
         self.config_data = config_data
@@ -502,6 +505,7 @@ class ReportCompletionFrame(ttk.Frame):
             raw_dir = str(config_data.get("output_dir") or "").strip() if hasattr(config_data, "get") else ""
             output_dir = Path(raw_dir).expanduser() if raw_dir else getattr(config_data, "output_dir", Path("output"))
             self.workspace = ws.ReportWorkspace(output_dir)
+        self.provider_store = provider_store or rs.ProviderStore()
         self.live_items: List[Dict[str, Any]] = []
         self._live_keys: set = set()
         self.entries: List[Dict[str, Any]] = []
@@ -567,6 +571,8 @@ class ReportCompletionFrame(ttk.Frame):
         ).pack(side="left", padx=(3, 6))
         self.btn_online = ttk.Button(actions, text="加载在线列表", command=self._load_online)
         self.btn_online.pack(side="left")
+        self.btn_provider_config = ttk.Button(actions, text="OCR / 搜题服务配置…", command=self._open_provider_config)
+        self.btn_provider_config.pack(side="left", padx=(0, 4))
         ttk.Button(actions, text="刷新本地 / 缓存 / 补丁", command=self.refresh).pack(side="left", padx=4)
         self.btn_audit = ttk.Button(actions, text="读取 / 更新平台详情", command=self._audit_selected)
         self.btn_audit.pack(side="left", padx=4)
@@ -643,7 +649,11 @@ class ReportCompletionFrame(ttk.Frame):
         bar.pack(fill="x", pady=(0, 3))
         ttk.Label(bar, text="逐题完整度：平台=原始已提供　默认=平台只有默认值　缺=平台未提供　已补=补丁生效　失败=补丁图片未能落地", style="CompleteHint.TLabel").pack(side="left")
         self.btn_edit_question = ttk.Button(bar, text="人工补录 / 修正所选题目", command=self._edit_question, state="disabled")
-        self.btn_edit_question.pack(side="right")
+        self.btn_edit_question.pack(side="right", padx=(0, 4))
+        self.btn_search_question = ttk.Button(
+            bar, text="OCR / 拍照搜题…", command=self._open_search_dialog, state="disabled",
+        )
+        self.btn_search_question.pack(side="right", padx=(0, 4))
         qcols = ("number", "type", "status") + FIELDS
         qhead = {
             "number": ("题号", 82, "center"), "type": ("题型", 110, "w"), "status": ("作答", 68, "center"),
@@ -923,6 +933,7 @@ class ReportCompletionFrame(ttk.Frame):
         self.current_merged = None
         self.current_raw = None
         self.btn_edit_question.configure(state="disabled")
+        self.btn_search_question.configure(state="disabled")
         if not entry:
             self.detail_summary_var.set("请选择一份报告。")
             _set_text(self.preview_text, "尚未选择报告。\n")
@@ -977,11 +988,13 @@ class ReportCompletionFrame(ttk.Frame):
             self.question_tree.see(first)
             self._on_question_select()
             self.btn_edit_question.configure(state="normal")
+            self.btn_search_question.configure(state="normal")
         else:
             self._show_no_questions(merged)
 
     def _show_no_questions(self, merged: Mapping[str, Any]) -> None:
         self.btn_edit_question.configure(state="disabled")
+        self.btn_search_question.configure(state="disabled")
         info = getattr(self, "_detail_line2", "") or str((self.audits.get(self.current_key) or {}).get("summary", {}).get("detail") or "")
         body = info + "\n\n这份报告没有逐题明细，无法定位可补录的题目（例如平台尚未发布解析或只含整页扫描）。\n"
         issues = merged.get("patch_issues") or []
@@ -1068,6 +1081,15 @@ class ReportCompletionFrame(ttk.Frame):
             messagebox.showinfo("人工补录", "请先在上面的逐题列表里选中一道题。", parent=self)
             return
         existing = self._patch_for_question(question)
+        if existing:
+            proceed = messagebox.askokcancel(
+                "编辑已有补丁",
+                f"本题已有补丁 {str(existing.get('patch_id') or '')[:8]} · 修订 {existing.get('revision')}。\n"
+                "保存会形成同一补丁的新修订，且只保留本次表单中填写的字段；原有其他字段不会自动保留。\n\n是否继续编辑？",
+                parent=self,
+            )
+            if not proceed:
+                return
         # 草稿校验/预览必须建立在平台原始规范化报告上。current_merged 是已合并
         # 旧补丁的视图；直接拿它预览会把旧补丁和草稿叠加，无法代表本次修改。
         base_report = self.current_raw or self.current_merged
@@ -1083,6 +1105,38 @@ class ReportCompletionFrame(ttk.Frame):
                 self.current_key = key
                 self._populate_report_list(prefer_key=key)
             self.report_status_var.set(f"已保存补丁 {str(patch.get('patch_id') or '')[:8]} · 修订 {patch.get('revision')}；报告原始数据未被改写。")
+
+    def _open_provider_config(self) -> None:
+        dialog = rsui.ProviderConfigDialog(self, self.provider_store)
+        self.wait_window(dialog)
+        self.report_status_var.set("已关闭服务商配置。密钥只保存在本机配置中；OCR / 拍题对话框会读取已启用的服务。")
+
+    def _open_search_dialog(self) -> None:
+        if not self.current_merged or not self.current_entry:
+            return
+        question = self._selected_question()
+        if question is None:
+            messagebox.showinfo("OCR / 拍照搜题", "请先在上面的逐题列表里选中一道题。", parent=self)
+            return
+        existing = self._patch_for_question(question)
+        base_report = self.current_raw or self.current_merged
+        dialog = rsui.ReportSearchDialog(
+            self, self.workspace, base_report, question, provider_store=self.provider_store, existing=existing,
+        )
+        self.wait_window(dialog)
+        if not dialog.saved_patch:
+            return
+        patch = dialog.saved_patch
+        self.refresh(keep_key=self.current_key, keep_patch=str(patch["patch_id"]))
+        target = patch.get("target") or {}
+        key = ws.report_key(str(target.get("source") or ""), str(target.get("report_id") or ""))
+        if key in self.audits:
+            self.current_key = key
+            self._populate_report_list(prefer_key=key)
+        self.report_status_var.set(
+            f"已保存第三方候选补丁 {str(patch.get('patch_id') or '')[:8]} · 修订 {patch.get('revision')}；"
+            "来源标为 photo_search / 已由用户确认，平台原始数据未被改写。"
+        )
 
     # ------------------------------------------------------------------ 在线读取
     def _make_client(self) -> Any:

@@ -738,12 +738,16 @@ def build_manual_patch(
     existing: Optional[Mapping[str, Any]] = None,
     enabled: Optional[bool] = None,
     now: Optional[str] = None,
+    operation_source: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """由界面表单构造并严格校验一份人工补丁（不写盘）。
 
     ``entries[field]`` 可含 ``markdown``/``text``/``override``/``images``（本地照片
     字节列表），知识点用 ``names`` 或 ``text``。平台原始缺漏默认 ``fill_missing``；
     平台原始完整的字段只有在界面显式勾选 override 后才走覆盖并绑定原始哈希。
+
+    ``operation_source`` 默认是 ``{"kind":"manual"}``；阶段 3 的拍照搜题由调用方
+    传入已经过用户确认的 ``photo_search`` 来源。最终仍由 ``validate_patch`` 校验。
     """
     source = source_of(report)
     rid = report_id_of(report, source)
@@ -765,7 +769,7 @@ def build_manual_patch(
             "op_id": f"op-{field}",
             "field": field,
             "mode": mode,
-            "source": {"kind": "manual"},
+            "source": copy.deepcopy(dict(operation_source)) if operation_source is not None else {"kind": "manual"},
         }
         if field == "knowledge_points":
             names = _split_knowledge(entry.get("names") if entry.get("names") is not None else entry.get("text"))

@@ -45,11 +45,11 @@ def make_exam(report_id="exam-1", *, analysis="", knowledge=None, reference="B")
     return report
 
 
-def make_homework(report_id="hw-1", *, gap=True):
+def make_homework(report_id="hw-1", *, gap=True, reference_gap=False):
     fields = {
         "question": content("题目" if not gap else ""),
         "my_answer": content("作答"),
-        "reference_answer": content("答案"),
+        "reference_answer": content("" if reference_gap else "答案"),
         "analysis": content(""),
         "knowledge_points": [],
     }
