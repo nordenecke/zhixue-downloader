@@ -171,6 +171,11 @@ class ExportOptions:
     region: str = ""
     #: 目标目录已存在时："overwrite" 覆盖（默认）/ "skip" 跳过
     duplicate: str = "overwrite"
+    #: 学情报告补丁库；为 None 时由导出函数决定是否使用默认库。
+    patch_store: Any = None
+    patches_dir: Optional[Path] = None
+    #: 显式关闭补丁融合（用于导出平台原始数据做对照）。
+    apply_patches: bool = True
 
 
 @dataclass

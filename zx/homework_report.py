@@ -19,9 +19,10 @@ from . import report_types as rt
 from .config import Config
 from .htmlmd import html_to_markdown
 from .report import ReportClient, ReportError, ms_date
+from . import report_patches as rp
 
 SCORE_MODE_LABEL = {1: "我的得分率", 2: "我的正确率"}
-HOMEWORK_REPORT_SCHEMA_VERSION = 1
+HOMEWORK_REPORT_SCHEMA_VERSION = rp.REPORT_SCHEMA_VERSION
 # 结构化 JSON 使用稳定英文枚举；中文展示仍由 Markdown/页面负责。
 STRUCTURED_STATUS = {
     "正确": "correct",
@@ -311,7 +312,10 @@ def render_homework_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
 
     # 逐题题目、作答（图片/文字）、参考答案与解析。旧版只渲染上面的答题统计表，
     # 导致智批作业的逐题扫描图、手阅作业的富文本题面/答案全部丢失。
-    lines += _render_topic_sections(topics, images, has_answer_sheets=bool(sheets))
+    if _report_has_applied_patches(report) and report.get("questions"):
+        lines += _render_effective_topic_sections(report, images)
+    else:
+        lines += _render_topic_sections(topics, images, has_answer_sheets=bool(sheets))
 
     md = "\n".join(lines).strip() + "\n"
     failures = report.get("imageFailures") or []
@@ -376,13 +380,37 @@ def export_homework(
             log(f"  跳过（已存在）：{target}")
         return target, []
 
-    md_text, images = render_homework_markdown(report)
+    # 补丁独立于原报告保存，导出时才合并。先合并再渲染/下载，保证试卷、答案、
+    # 解析与补录图片都以 effective 为唯一内容源；原始平台字段保持不动。
+    store = getattr(options, "patch_store", None)
+    if store is None and getattr(options, "apply_patches", True):
+        patches_root = getattr(options, "patches_dir", None)
+        store = rp.PatchStore(patches_root) if patches_root is not None else rp.PatchStore()
+    base_report = report
+    old_questions = report.get("questions") or []
+    if report.get("schema_version") != rp.REPORT_SCHEMA_VERSION or any(
+        not isinstance(q, dict) or "original" not in q or "effective" not in q for q in old_questions
+    ):
+        # 兼容修复前落盘的旧报告：先由 raw topics 重建 v2，再合并补丁。
+        base_report = dict(report)
+        base_report.update(build_homework_structured(base_report))
+    merged = rp.apply_report_patches(
+        base_report,
+        store=store,
+        assets_dir=target / "paper.assets",
+        assets_prefix="paper.assets",
+    )
+
+    md_text, images = render_homework_markdown(merged)
     target.mkdir(parents=True, exist_ok=True)
 
     downloaded: List[_Path] = []
     local_map: Dict[str, str] = {}
     failed: Dict[str, str] = {}
-    all_urls = list(dict.fromkeys(list(images) + fmt.collect_payload_image_urls(report)))
+    all_urls = list(dict.fromkeys(
+        [u for u in images if str(u).startswith(("http://", "https://"))]
+        + [u for u in fmt.collect_payload_image_urls(merged) if str(u).startswith(("http://", "https://"))]
+    ))
     if getattr(options, "images", True) and all_urls:
         pool = downloader or ImageDownloader(
             log=log or (lambda *_: None), threads=getattr(options, "threads", 6)
@@ -398,14 +426,14 @@ def export_homework(
             local_map[url] = f"paper.assets/{path.name}"
             downloaded.append(path)
         if failed:
+            merged = rp.mark_unavailable_images(merged, failed)
             md_text = fmt.replace_failed_images(md_text, failed)
 
-    payload = fmt.localize_urls(report, local_map) if local_map else report
+    payload = fmt.localize_urls(merged, local_map) if local_map else merged
     if isinstance(payload, dict):
         payload = dict(payload)
-        # 始终按最终（已本地化）的原始数据重建结构化字段：既兼容修复前保存的旧报告，
-        # 也保证 questions / original_papers 里的图片路径与 report.json 其余字段一致。
-        payload.update(build_homework_structured(payload))
+        # questions 中已保存 original/effective/provenance；本地化只替换链接，
+        # 不再重建结构（重建会丢掉补丁来源与 effective）。
         payload["markdown"] = md_text
         if failed:
             payload["imageFailures"] = [{"url": u, "reason": r} for u, r in failed.items()]
@@ -1065,7 +1093,7 @@ def _structured_question(
 
     raw_id = topic.get("questionId")
     status_label = state_of(topic)
-    return {
+    meta = {
         "index": index,
         "number": _topic_number(topic),
         "question_id": str(raw_id) if raw_id not in (None, "") else "",
@@ -1080,12 +1108,18 @@ def _structured_question(
             "student": _as_number(topic.get("studentScore")),
             "standard": _as_number(topic.get("standardScore")),
         },
-        "knowledge_points": knowledge,
+    }
+    original_fields = {
         "question": _structured_content(question_md, question_images),
         "my_answer": _structured_content(mine, _attachment_urls(topic), text=mine),
         "reference_answer": _structured_content(answer_md, answer_images),
         "analysis": _structured_content(analysis_md, analysis_images),
+        "knowledge_points": knowledge,
     }
+    # 智批报告只有带红笔/批注的扫描裁图，没有独立可读题干；这类图保留在
+    # original.question.images 里，但平台完整性记 missing，补缺补丁才能生效。
+    marked_only = () if is_rich else ("question",)
+    return rp.make_question_v2(meta, original_fields, marked_only_fields=marked_only)
 
 
 def _field_urls(value: Any) -> List[str]:
@@ -1129,8 +1163,17 @@ def build_homework_structured(report: Dict[str, Any]) -> Dict[str, Any]:
         [u for i in page_groups for u in _collect_group_urls(groups[i], _template_urls)]
     )
     detail = report.get("detail") or {}
+    item = report.get("homework") or {}
     return {
         "schema_version": HOMEWORK_REPORT_SCHEMA_VERSION,
+        "report_source": "homework",
+        "report_id": str(
+            report.get("report_id")
+            or item.get("homeworkId")
+            or (report.get("info") or {}).get("hwId")
+            or detail.get("hwId")
+            or ""
+        ),
         "questions": questions,
         "original_papers": {
             "answer_sheets": _field_urls(detail.get("answerSheetImageList")),
@@ -1138,6 +1181,121 @@ def build_homework_structured(report: Dict[str, Any]) -> Dict[str, Any]:
             "marked_answer_pages": marked_pages,
         },
     }
+
+
+def _report_has_applied_patches(report: Dict[str, Any]) -> bool:
+    """只有真正生效的补丁才切到 effective 渲染；未改动报告沿用原排版。"""
+    for q in report.get("questions") or []:
+        if not isinstance(q, dict):
+            continue
+        for field in rp.FIELDS:
+            prov = (q.get("provenance") or {}).get(field) or {}
+            if prov.get("origin") == "patch":
+                return True
+    return False
+
+
+def _effective_images_md(label: str, urls: List[str], existing_md: str, images: List[str]) -> List[str]:
+    """追加尚未嵌在 Markdown 中的题图；已落盘的补丁图用相对路径，不再算远程下载源。"""
+    out: List[str] = []
+    for index, url in enumerate(_unique_urls([str(u) for u in urls if str(u).strip()]), start=1):
+        if url in existing_md:
+            continue
+        alt = label if len(urls) == 1 else f"{label}{index}"
+        out.append(f"![{alt}]({url})")
+        if url.startswith(("http://", "https://")) and url not in images:
+            images.append(url)
+    return out
+
+
+def _render_effective_topic_sections(report: Dict[str, Any], images: List[str]) -> List[str]:
+    """按 questions[].effective 渲染；补丁生效的字段标注来源，Word/PDF 与 Markdown 同源。"""
+    lines: List[str] = []
+    papers = report.get("original_papers") or {}
+    whole_pages = [
+        ("student_answer_pages", "## 作答原卷（学生作答扫描）", "学生作答原卷第"),
+        ("marked_answer_pages", "## 答案原卷（平台标注）", "平台标注原卷第"),
+    ]
+    for key, heading, alt in whole_pages:
+        urls = _unique_urls([str(u) for u in (papers.get(key) or []) if str(u).strip()])
+        if not urls:
+            continue
+        lines += [heading, ""]
+        for index, url in enumerate(urls, start=1):
+            lines += [f"![{alt}{index}页]({url})", ""]
+            if url.startswith(("http://", "https://")) and url not in images:
+                images.append(url)
+
+    for q in report.get("questions") or []:
+        if not isinstance(q, dict):
+            continue
+        effective = q.get("effective") or {}
+        states = (q.get("completeness") or {}).get("effective") or {}
+        provenance = q.get("provenance") or {}
+        number = str(q.get("number") or q.get("index") or "").strip()
+        qtype = str(q.get("question_type") or "").strip()
+        title = f"### 第 {q.get('index')} 题 · 题号 {number}"
+        if qtype:
+            title += f" · {qtype}"
+        lines += [title, ""]
+
+        status_bits: List[str] = []
+        status_label = str(q.get("status_label") or "").strip()
+        if status_label:
+            status_bits.append(f"状态：{status_label}")
+        score = q.get("score") or {}
+        if score.get("student") is not None or score.get("standard") is not None:
+            def _show(v: Any) -> str:
+                if isinstance(v, float) and v.is_integer():
+                    return str(int(v))
+                return "—" if v is None else str(v)
+            status_bits.append(f"得分：{_show(score.get('student'))} / {_show(score.get('standard'))}")
+        if status_bits:
+            lines += ["　｜　".join(status_bits), ""]
+
+        for field, label in (("question", "题目"), ("my_answer", "我的作答"),
+                             ("reference_answer", "参考答案"), ("analysis", "解析")):
+            value = effective.get(field) or {}
+            state = states.get(field, "missing")
+            prov = provenance.get(field) or {}
+            tag = rp.provenance_label(prov)
+            markdown = str(value.get("markdown") or "").strip()
+            text = str(value.get("text") or "").strip()
+            urls = [str(u) for u in (value.get("images") or []) if str(u).strip()]
+            display_label = label
+            if field == "question" and state == "missing" and prov.get("origin") != "patch" and urls:
+                display_label = "题目原图（平台标注，非独立清晰题干）"
+            shown_label = f"{display_label}（{tag}）" if tag else display_label
+            body = markdown or text
+            if state == "complete" or (tag and (body or urls)):
+                lines += [f"**{shown_label}**", ""]
+                if body:
+                    lines += [body, ""]
+                for img in _effective_images_md(label, urls, markdown, images):
+                    lines += [img, ""]
+            elif state == "default_only" and body:
+                lines += [f"**{shown_label}**", "", body, ""]
+            elif state == "unavailable":
+                # 下载失败的平台图片已由导出流程替换为说明标记；这里不能重新
+                # 输出失效链接，也不能把它误报成平台缺漏去诱导补录。
+                lines += [f"**{shown_label}**：图片下载失败，暂不可用，请查看 imageFailures。", ""]
+            elif field == "question" and urls:
+                # 平台只提供标注答卷图：保留展示但不冒充清晰题干，也不参与补缺判定。
+                lines += [f"**{shown_label}**", ""]
+                for img in _effective_images_md("题目原图", urls, markdown, images):
+                    lines += [img, ""]
+            elif field != "knowledge_points":
+                lines += [f"**{shown_label}**：平台未提供（可用补丁补录）", ""]
+
+        kps = rp._normalize_kp_items(effective.get("knowledge_points"))
+        prov = provenance.get("knowledge_points") or {}
+        tag = rp.provenance_label(prov)
+        if kps:
+            names = "、".join(str(k.get("name") or "") for k in kps if k.get("name"))
+            lines += [f"**知识点**{'（' + tag + '）' if tag else ''}：{names}", ""]
+        elif tag:
+            lines += [f"**知识点（{tag}）**：未填写", ""]
+    return lines
 
 
 def _render_topic_sections(

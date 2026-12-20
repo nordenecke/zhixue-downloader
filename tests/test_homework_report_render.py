@@ -329,7 +329,7 @@ class StructuredReportTestCase(unittest.TestCase):
 
         structured = build_homework_structured(report)
         self.assertNotIn("questions", report)  # 纯函数，不修改入参
-        self.assertEqual(structured["schema_version"], 1)
+        self.assertEqual(structured["schema_version"], 2)
         self.assertEqual(len(structured["questions"]), 1)
         q = structured["questions"][0]
         self.assertEqual(q["index"], 1)
@@ -341,19 +341,21 @@ class StructuredReportTestCase(unittest.TestCase):
         self.assertEqual(q["status"], "correct")
         self.assertEqual(q["status_label"], "正确")
         self.assertEqual(q["score"], {"student": 3.0, "standard": 4.0})
-        self.assertEqual(q["knowledge_points"], ["情节", "人物"])
+        fields = q["effective"]
+        self.assertEqual([k["name"] for k in fields["knowledge_points"]], ["情节", "人物"])
+        self.assertEqual(q["original"], fields)
         self.assertEqual((q["group_index"], q["group_size"]), (1, 1))
 
-        self.assertEqual(q["question"]["text"], "阅读下面材料并回答。")
-        self.assertIn("阅读下面材料并回答。", q["question"]["markdown"])
-        self.assertEqual(q["my_answer"], {"text": "C", "markdown": "C", "images": []})
+        self.assertEqual(fields["question"]["text"], "阅读下面材料并回答。")
+        self.assertIn("阅读下面材料并回答。", fields["question"]["markdown"])
+        self.assertEqual(fields["my_answer"], {"text": "C", "markdown": "C", "images": []})
         # Markdown 可交给公式渲染器；纯文本可直接检索且不夹带 HTML / Waris 占位图。
-        self.assertIn("$\\frac{1}{2}$", q["reference_answer"]["markdown"])
-        self.assertIn("$\\frac{1}{2}$", q["reference_answer"]["text"])
-        self.assertIn("答案：由", q["reference_answer"]["text"])
-        self.assertNotIn("<img", q["reference_answer"]["text"])
-        self.assertNotIn("<strong>", q["reference_answer"]["text"])
-        self.assertEqual(q["analysis"]["text"], "结合上下文分析。")
+        self.assertIn("$\\frac{1}{2}$", fields["reference_answer"]["markdown"])
+        self.assertIn("$\\frac{1}{2}$", fields["reference_answer"]["text"])
+        self.assertIn("答案：由", fields["reference_answer"]["text"])
+        self.assertNotIn("<img", fields["reference_answer"]["text"])
+        self.assertNotIn("<strong>", fields["reference_answer"]["text"])
+        self.assertEqual(fields["analysis"]["text"], "结合上下文分析。")
         self.assertEqual(
             structured["original_papers"],
             {
@@ -402,16 +404,17 @@ class StructuredReportTestCase(unittest.TestCase):
         ])
         for q in questions:
             self.assertEqual((q["group_index"], q["group_size"]), (1, 3))
-            self.assertEqual(q["my_answer"]["text"], "-")
-            self.assertEqual(q["my_answer"]["images"], [
+            fields = q["effective"]
+            self.assertEqual(fields["my_answer"]["text"], "-")
+            self.assertEqual(fields["my_answer"]["images"], [
                 "https://img.example/scan/answer-crop.jpg?x-oss-process=image/crop,i=1"
             ])
-            self.assertEqual(q["question"]["images"], [
+            self.assertEqual(fields["question"]["images"], [
                 "https://img.example/template/question-crop.jpg?x=1"
             ])
-            self.assertIn("$(1)\\frac{mgR}{B^{2}e^{2}}$", q["reference_answer"]["markdown"])
-            self.assertIn("\\frac{qR}{BL}", q["reference_answer"]["text"])
-            self.assertEqual(q["analysis"], {"text": "", "markdown": "", "images": []})
+            self.assertIn("$(1)\\frac{mgR}{B^{2}e^{2}}$", fields["reference_answer"]["markdown"])
+            self.assertIn("\\frac{qR}{BL}", fields["reference_answer"]["text"])
+            self.assertEqual(fields["analysis"], {"text": "", "markdown": "", "images": []})
         # 3 个小问共用裁图不是整页原卷，不应误收进 original_papers。
         self.assertEqual(structured["original_papers"]["student_answer_pages"], [])
         self.assertEqual(structured["original_papers"]["marked_answer_pages"], [])
@@ -467,12 +470,13 @@ class StructuredReportTestCase(unittest.TestCase):
         for i, q in enumerate(structured["questions"], start=1):
             self.assertEqual(q["number"], f"1-{i}")
             self.assertEqual((q["group_index"], q["group_size"]), (1, 6))
-            self.assertEqual(q["my_answer"]["text"], f"我的作答{i}")
-            self.assertEqual(q["my_answer"]["images"], [original])
-            self.assertEqual(q["question"]["images"], [marked])
-            self.assertEqual(q["reference_answer"]["text"], f"答案{i}")
-            self.assertEqual(q["analysis"]["text"], "")
-            self.assertEqual(q["knowledge_points"], [])
+            fields = q["effective"]
+            self.assertEqual(fields["my_answer"]["text"], f"我的作答{i}")
+            self.assertEqual(fields["my_answer"]["images"], [original])
+            self.assertEqual(fields["question"]["images"], [marked])
+            self.assertEqual(fields["reference_answer"]["text"], f"答案{i}")
+            self.assertEqual(fields["analysis"]["text"], "")
+            self.assertEqual(fields["knowledge_points"], [])
         self.assertEqual(structured["original_papers"]["student_answer_pages"], [original])
         self.assertEqual(structured["original_papers"]["marked_answer_pages"], [marked])
         self.assertEqual(structured["original_papers"]["answer_sheets"], [])
@@ -498,14 +502,21 @@ class StructuredReportTestCase(unittest.TestCase):
                 downloader=StubDownloader(),
             )
             saved = json.loads((target / "report.json").read_text(encoding="utf-8"))
-            self.assertEqual(saved["schema_version"], 1)
+            self.assertEqual(saved["schema_version"], 2)
             self.assertEqual(len(saved["questions"]), 6)
             first = saved["questions"][0]
+            fields = first["effective"]
             self.assertEqual(first["number"], "1-1")
-            self.assertEqual(first["my_answer"]["text"], "我的作答1")
-            self.assertTrue(first["my_answer"]["images"][0].startswith("paper.assets/"))
-            self.assertTrue(first["question"]["images"][0].startswith("paper.assets/"))
-            self.assertEqual(first["reference_answer"]["text"], "答案1")
+            self.assertEqual(fields["my_answer"]["text"], "我的作答1")
+            self.assertTrue(fields["my_answer"]["images"][0].startswith("paper.assets/"))
+            self.assertTrue(fields["question"]["images"][0].startswith("paper.assets/"))
+            self.assertEqual(fields["reference_answer"]["text"], "答案1")
+            # 原始字段也随导出本地化，但用于判断平台是否更新的哈希仍是原始 URL 阶段的值。
+            self.assertTrue(first["original"]["question"]["images"][0].startswith("paper.assets/"))
+            self.assertEqual(
+                first["original_sha256"]["question"],
+                structured["questions"][0]["original_sha256"]["question"],
+            )
             papers = saved["original_papers"]
             self.assertEqual(len(papers["student_answer_pages"]), 1)
             self.assertEqual(len(papers["marked_answer_pages"]), 1)
@@ -526,7 +537,7 @@ class StructuredReportTestCase(unittest.TestCase):
             {"topicNo": "11", "myAnswer": "B", "scoreStatus": "3", "topicDTO": {}},
         ]
         structured = build_homework_structured(_report(topics))
-        self.assertEqual(structured["schema_version"], 1)
+        self.assertEqual(structured["schema_version"], 2)
         self.assertEqual(
             [q["status"] for q in structured["questions"]],
             ["unsubmitted", "ungraded", "partial"],
@@ -536,13 +547,14 @@ class StructuredReportTestCase(unittest.TestCase):
             ["未交", "未批", "半对"],
         )
         for index, q in enumerate(structured["questions"]):
+            fields = q["effective"]
             for key in ("question", "my_answer", "reference_answer", "analysis"):
                 if key != "my_answer":
-                    self.assertEqual(q[key], {"text": "", "markdown": "", "images": []})
+                    self.assertEqual(fields[key], {"text": "", "markdown": "", "images": []})
             expected_mine = "" if index == 0 else ("B" if index == 2 else "")
-            self.assertEqual(q["my_answer"], {"text": expected_mine, "markdown": expected_mine, "images": []})
+            self.assertEqual(fields["my_answer"], {"text": expected_mine, "markdown": expected_mine, "images": []})
             self.assertEqual(q["score"], {"student": None, "standard": None})
-            self.assertEqual(q["knowledge_points"], [])
+            self.assertEqual(fields["knowledge_points"], [])
             self.assertEqual(q["question_id"], "")
         self.assertEqual(structured["original_papers"], {
             "answer_sheets": [],

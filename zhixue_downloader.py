@@ -566,6 +566,7 @@ def pick_exam(exams: List[Dict[str, Any]], args: argparse.Namespace) -> Optional
 
 def export_options(cfg: Config, args: argparse.Namespace) -> ExportOptions:
     formats = tuple(f for f in (getattr(args, "formats", None) or cfg.formats))
+    patch_dir = getattr(args, "patch_dir", None)
     return ExportOptions(
         formats=formats,
         images=not getattr(args, "no_images", False),
@@ -576,6 +577,8 @@ def export_options(cfg: Config, args: argparse.Namespace) -> ExportOptions:
         grade=str(cfg.get("grade_label") or ""),
         region=str(cfg.get("region_label") or ""),
         duplicate=str(getattr(args, "duplicate", None) or cfg.get("duplicate_policy") or "overwrite"),
+        patches_dir=Path(patch_dir).expanduser() if patch_dir else None,
+        apply_patches=not getattr(args, "no_patches", False),
     )
 
 
@@ -1312,6 +1315,117 @@ def cmd_export_reports(cfg: Config, args: argparse.Namespace) -> int:
     return 5 if failed and failed == len(results) else 0
 
 
+def cmd_report_patches(cfg: Config, args: argparse.Namespace) -> int:
+    """补丁库命令行：校验、导入、查看、启停、导出便携包。
+
+    导出学情报告时补丁会自动融合；这里不联网、不需要登录态，也不会改动导出目录。
+    """
+    from zx import report_patches as rp
+
+    store = rp.PatchStore(getattr(args, "patch_dir", None) or None)
+    action = args.patch_action
+    values = list(getattr(args, "values", None) or [])
+    as_json = bool(getattr(args, "json", False))
+
+    def jsonable(value: Any) -> Any:
+        """把补丁库返回的 Path 递归转为字符串，--json 才能稳定序列化。"""
+        if isinstance(value, Path):
+            return str(value)
+        if isinstance(value, dict):
+            return {str(k): jsonable(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [jsonable(v) for v in value]
+        return value
+
+    def emit(payload: Any) -> None:
+        payload = jsonable(payload)
+        if as_json:
+            print(_json_text(payload, args))
+        elif isinstance(payload, list):
+            for row in payload:
+                print(row if isinstance(row, str) else json.dumps(row, ensure_ascii=False))
+        else:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+    def need(count: int) -> bool:
+        if len(values) == count:
+            return True
+        print(f"用法错误：{action} 需要 {count} 个参数，收到 {len(values)} 个", file=sys.stderr)
+        return False
+
+    try:
+        if action == "list":
+            rows = store.list(include_invalid=True)
+            if as_json:
+                print(_json_text(jsonable(rows), args))
+                return 0
+            if not rows:
+                print(f"补丁库为空：{store.root}")
+                return 0
+            for row in rows:
+                patch = row.get("patch")
+                if not patch:
+                    print(f"无效  {row.get('path') or '?'}：{'；'.join(row.get('errors') or []) or row.get('error') or '无法读取'}")
+                    continue
+                target = patch["target"]
+                label = "启用" if patch.get("enabled") else "停用"
+                print(
+                    f"{label}  {patch['patch_id']}  rev={patch.get('revision', 1)}  "
+                    f"{target['question_id']}  {patch.get('title') or ''}  [{row.get('path') or ''}]"
+                )
+            return 0
+        if action == "show":
+            if not need(1):
+                return 2
+            patch = store.get(values[0])
+            if patch is None:
+                print(f"找不到有效补丁：{values[0]}", file=sys.stderr)
+                return 1
+            emit(patch)
+            return 0
+        if action == "validate":
+            if not need(1):
+                return 2
+            path = Path(values[0]).expanduser()
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            patch = rp.validate_patch(data)
+            emit({"valid": True, "patch_id": patch["patch_id"], "target": patch["target"],
+                  "revision": patch.get("revision", 1), "operations": len(patch["operations"])})
+            return 0
+        if action == "import":
+            if not values:
+                print("用法错误：import 需要至少一个补丁 JSON、目录或 zip 路径", file=sys.stderr)
+                return 2
+            results: List[Dict[str, Any]] = []
+            for source in values:
+                results.extend(store.import_path(source))
+            emit(results)
+            return 0
+        if action in ("enable", "disable"):
+            if not need(1):
+                return 2
+            emit(store.set_enabled(values[0], action == "enable"))
+            return 0
+        if action == "export":
+            if not need(1):
+                return 2
+            out = store.export_bundle(values[0], patch_ids=getattr(args, "ids", None))
+            emit({"exported": str(out)})
+            return 0
+    except rp.PatchValidationError as exc:
+        if as_json:
+            print(_json_text({"valid": False, "errors": exc.errors}, args))
+        else:
+            print("补丁校验失败：", file=sys.stderr)
+            for err in exc.errors:
+                print(f"  - {err}", file=sys.stderr)
+        return 1
+    except (rp.PatchError, OSError, ValueError) as exc:
+        print(f"补丁操作失败：{exc}", file=sys.stderr)
+        return 1
+    return 2
+
+
 def library_client(cfg: Config, args: argparse.Namespace):
     """按配置/参数构造试卷库客户端；--harvest 会先把 token 写进配置文件。"""
     from zx.secretpaper import SecretPaperClient, harvest_tokens
@@ -1843,6 +1957,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep_exp.add_argument("--rate-min", dest="rate_min", type=float, help="请求最小间隔秒（覆盖配置，仅本次）")
     p_rep_exp.add_argument("--rate-max", dest="rate_max", type=float, help="请求最大间隔秒（覆盖配置，仅本次）")
     p_rep_exp.add_argument("--concurrency", type=int, help="同时请求数（覆盖配置，仅本次）")
+    p_rep_exp.add_argument(
+        "--patch-dir", "--patches-dir", dest="patch_dir", metavar="DIR",
+        help="补丁库目录（默认 <程序目录>/config/report_patches；有匹配的有效补丁会在导出时自动融合）",
+    )
+    p_rep_exp.add_argument(
+        "--no-patches", action="store_true", help="本次不融合补丁，导出平台原始数据以便对照",
+    )
+
+    p_patches = sub.add_parser(
+        "report-patches", help="补丁库：校验、导入、查看、启停、导出便携包（不需登录态）",
+    )
+    p_patches.add_argument("patch_action", choices=["list", "show", "validate", "import", "enable", "disable", "export"],
+                           metavar="{list,show,validate,import,enable,disable,export}")
+    p_patches.add_argument("values", nargs="*", metavar="VALUE",
+                           help="show/enable/disable 的补丁 UUID；import 的一个或多个文件/目录/zip；export 的输出 zip；validate 的补丁 JSON")
+    p_patches.add_argument("--patch-dir", "--patches-dir", dest="patch_dir", metavar="DIR",
+                           help="补丁库目录（默认 <程序目录>/config/report_patches）")
+    p_patches.add_argument("--ids", nargs="+", metavar="UUID", help="export 时只打包指定补丁")
+    p_patches.add_argument("--json", action="store_true", help="只输出 JSON")
+    p_patches.add_argument("--json-raw", dest="json_raw", action="store_true", help="JSON 保留中文原文")
 
     p_sync = sub.add_parser(
         "sync",
@@ -1950,6 +2084,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "export-exam": cmd_export_exam,
         "reports": cmd_reports,
         "export-reports": cmd_export_reports,
+        "report-patches": cmd_report_patches,
         "sync": cmd_sync,
         "export-papers": cmd_export_papers,
         "export-errors": cmd_export_errors,

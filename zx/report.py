@@ -730,7 +730,7 @@ def build_report(
         and not any(p.get("topics") for p in papers)
         and not any(p.get("sheets") for p in papers)
     )
-    return {
+    result: Dict[str, Any] = {
         "exam": exam,
         "examId": exam_id,
         "examName": exam.get("examName") or "",
@@ -745,6 +745,10 @@ def build_report(
         "noReportData": no_data,
         "fetchedAt": datetime.now(CST).isoformat(timespec="seconds"),
     }
+    from . import report_patches as _rp
+
+    result.update(_rp.build_exam_structured(result))
+    return result
 
 
 # ---------------------------------------------------------------- 渲染
@@ -758,8 +762,158 @@ def _answer_md(value: Any) -> str:
     return f"`{text}`" if len(text) <= 24 else text
 
 
+def _exam_has_applied_patches(report: Dict[str, Any]) -> bool:
+    for q in report.get("questions") or []:
+        if not isinstance(q, dict):
+            continue
+        for field in _rp_fields():
+            prov = (q.get("provenance") or {}).get(field) or {}
+            if prov.get("origin") == "patch":
+                return True
+    return False
+
+
+def _rp_fields() -> Tuple[str, ...]:
+    from . import report_patches as _rp
+
+    return _rp.FIELDS
+
+
+def _render_exam_effective(report: Dict[str, Any]) -> Tuple[str, List[str]]:
+    """考试报告的 unified v2 渲染：与补丁、JSON 的 effective 使用同一份内容。"""
+    from . import report_patches as _rp
+
+    images: List[str] = []
+    lines: List[str] = []
+    name = report.get("examName") or "学情报告"
+    lines += [f"# {name}", ""]
+    meta = [
+        f"- 类型：{report.get('examTypeName') or type_label(report.get('examType'))}",
+        f"- 日期：{report.get('date') or '—'}",
+    ]
+    if report.get("score") not in (None, "", 0):
+        meta.append(f"- 总分：{report.get('score')} / {report.get('standardTotalScore') or '—'}")
+    lines += meta + [""]
+
+    lines += ["## 成绩概览", "", "| 科目 | 得分 | 满分 | 得分率 | 年级名次 | 班级名次 |",
+              "| --- | ---: | ---: | ---: | ---: | ---: |"]
+    for paper in report.get("papers") or []:
+        rate = paper.get("scoreRate")
+        rate_text = f"{float(rate) * 100:.1f}%" if isinstance(rate, (int, float)) else "—"
+        lines.append("| {} | {} | {} | {} | {} | {} |".format(
+            paper.get("subjectName") or "（平台未提供）",
+            "—" if paper.get("noMainData") else _num(paper.get("userScore")),
+            "—" if paper.get("noMainData") else _num(paper.get("standardScore")),
+            rate_text,
+            paper.get("gradeRank") if paper.get("gradeRank") not in (None, 0) else "—",
+            paper.get("clazzRank") if paper.get("clazzRank") not in (None, 0) else "—",
+        ))
+    lines.append("")
+
+    questions = [q for q in report.get("questions") or [] if isinstance(q, dict)]
+    for paper in report.get("papers") or []:
+        subject = paper.get("subjectName") or paper.get("paperName") or "逐题明细"
+        paper_id = str(paper.get("paperId") or "")
+        qs = [q for q in questions if str(q.get("paper_id") or "") == paper_id]
+        lines += [f"## {subject}", ""]
+        if qs:
+            lines += ["### 题目与解析", "",
+                      "| 题号 | 题型 | 状态 | 得分/满分 | 知识点 |",
+                      "| --- | --- | --- | ---: | --- |"]
+            for q in qs:
+                score = q.get("score") or {}
+                kp_names = "、".join(str(k.get("name") or "") for k in _rp._normalize_kp_items(
+                    (q.get("effective") or {}).get("knowledge_points")
+                ) if isinstance(k, dict))
+                status = q.get("status_label") or ("正确" if q.get("is_correct") is True else "错误" if q.get("is_correct") is False else "—")
+                lines.append("| {} | {} | {} | {} / {} | {} |".format(
+                    q.get("number") or "—",
+                    _normalize_ws(str(q.get("question_type") or ""), 16) or "—",
+                    str(status).replace("|", "\\|"),
+                    _num(score.get("student")), _num(score.get("standard")),
+                    _normalize_ws(kp_names, 60) or "—",
+                ))
+            lines.append("")
+            for q in qs:
+                effective = q.get("effective") or {}
+                states = (q.get("completeness") or {}).get("effective") or {}
+                provenance = q.get("provenance") or {}
+                qtype = str(q.get("question_type") or "").strip()
+                title = f"### 第 {q.get('index')} 题 · 题号 {q.get('number') or ''}"
+                if qtype:
+                    title += f" · {qtype}"
+                lines += [title, ""]
+                for field, label in (("question", "题目"), ("my_answer", "我的作答"),
+                                     ("reference_answer", "参考答案"), ("analysis", "解析")):
+                    value = effective.get(field) or {}
+                    state = states.get(field, "missing")
+                    prov = provenance.get(field) or {}
+                    tag = _rp.provenance_label(prov)
+                    md_text = str(value.get("markdown") or "").strip()
+                    body = md_text or str(value.get("text") or "").strip()
+                    urls = [str(u) for u in (value.get("images") or []) if str(u).strip()]
+                    shown = f"{label}（{tag}）" if tag else label
+                    if state == "complete" or (tag and (body or urls)):
+                        lines += [f"**{shown}**", ""]
+                        if body:
+                            lines += [body, ""]
+                    elif state == "default_only" and body:
+                        lines += [f"**{shown}**", "", body, ""]
+                    elif state == "unavailable":
+                        # 资源暂时下载失败不是平台缺漏：不能再输出失效图片或提示补录。
+                        lines += [f"**{shown}**：图片下载失败，暂不可用，请查看 imageFailures。", ""]
+                        continue
+                    elif field == "question" and urls:
+                        lines += [f"**{label}原图（平台标注，非独立清晰题干）**", ""]
+                    else:
+                        lines += [f"**{shown}**：平台未提供（可用补丁补录）", ""]
+                        continue
+                    for img in urls:
+                        if img not in md_text and img not in body:
+                            alt = "题目原图" if field == "question" else label
+                            lines += [f"![{alt}]({img})", ""]
+                        if img.startswith(("http://", "https://")) and img not in images:
+                            images.append(img)
+                kps = _rp._normalize_kp_items(effective.get("knowledge_points"))
+                prov = provenance.get("knowledge_points") or {}
+                tag = _rp.provenance_label(prov)
+                if kps:
+                    names = "、".join(str(k.get("name") or "") for k in kps if k.get("name"))
+                    lines += [f"**知识点{'（' + tag + '）' if tag else ''}**：{names}", ""]
+                elif tag:
+                    lines += [f"**知识点（{tag}）**：未填写", ""]
+
+        knowledge = paper.get("knowledge") or {}
+        if knowledge:
+            rows = []
+            for key, label in (("weakKnowledgeInfoList", "薄弱"), ("improvedKnowledgeInfoList", "待提升"), ("graspKnowledgeInfoList", "已掌握")):
+                for k in knowledge.get(key) or []:
+                    rows.append((label, k))
+            if rows:
+                lines += ["### 知识点掌握", "", "| 状态 | 知识点 | 得分率 | 错题数 |", "| --- | --- | ---: | ---: |"]
+                for label, k in rows:
+                    rate = k.get("rate")
+                    lines.append("| {} | {} | {} | {} |".format(
+                        label, _normalize_ws(str(k.get("knowledgeName") or ""), 60),
+                        f"{float(rate) * 100:.0f}%" if isinstance(rate, (int, float)) else "—",
+                        k.get("errorTopicCount") or 0,
+                    ))
+                lines.append("")
+        sheets = paper.get("sheets") or []
+        if sheets:
+            lines += ["### 作答原卷", ""]
+            for index, url in enumerate(sheets, start=1):
+                lines += [f"第 {index} 页", "", f"![]({url})", ""]
+                if url not in images:
+                    images.append(url)
+    return "\n".join(lines).rstrip() + "\n", images
+
+
 def render_markdown(report: Dict[str, Any]) -> Tuple[str, List[str]]:
     """返回 (Markdown, 图片 URL 列表)。"""
+
+    if _exam_has_applied_patches(report) and report.get("questions"):
+        return _render_exam_effective(report)
     images: List[str] = []
     lines: List[str] = []
     name = report.get("examName") or "学情报告"
@@ -1057,14 +1211,39 @@ def export_report(
         return ReportResult(name=report.get("examName") or "", folder=folder, skipped=True)
     folder.mkdir(parents=True, exist_ok=True)
 
-    md, image_urls = render_markdown(report)
+    from . import report_patches as _rp
+
+    base_report = report
+    old_questions = report.get("questions") or []
+    if report.get("schema_version") != _rp.REPORT_SCHEMA_VERSION or any(
+        not isinstance(q, dict) or "original" not in q or "effective" not in q for q in old_questions
+    ):
+        # 兼容旧版/仅原始数据的考试报告，先补全 v2 再合并补丁。
+        base_report = dict(report)
+        base_report.update(_rp.build_exam_structured(base_report))
+    store = getattr(options, "patch_store", None)
+    if store is None and getattr(options, "apply_patches", True):
+        patches_root = getattr(options, "patches_dir", None)
+        store = _rp.PatchStore(patches_root) if patches_root is not None else _rp.PatchStore()
+    if base_report.get("questions"):
+        merged = _rp.apply_report_patches(
+            base_report, store=store, assets_dir=folder / "report.assets", assets_prefix="report.assets"
+        )
+    else:
+        # 平台未发布任何逐题明细：仍是合法的 v2 报告，只是没有可合并的题目。
+        merged = dict(base_report)
+        merged.setdefault("patch_issues", [])
+    md, image_urls = render_markdown(merged)
     result = ReportResult(name=report.get("examName") or "", folder=folder)
 
     assets = folder / "report.assets"
     mapping: Dict[str, Path] = {}
     failed: Dict[str, str] = {}
     rel_dir = assets.name  # report.assets/，与 md 同目录，相对引用
-    all_urls = list(dict.fromkeys(list(image_urls) + fmt.collect_payload_image_urls(report)))
+    all_urls = list(dict.fromkeys(
+        [u for u in list(image_urls) + fmt.collect_payload_image_urls(merged)
+         if str(u).startswith(("http://", "https://"))]
+    ))
     if options.images and all_urls:
         pool = downloader or ImageDownloader(log=log, threads=options.threads)
         mapping = pool.download(all_urls, assets)
@@ -1077,10 +1256,11 @@ def export_report(
         for url, path in mapping.items():
             md = md.replace(f"]({url})", f"]({rel_dir}/{path.name})")
     if failed:
+        merged = _rp.mark_unavailable_images(merged, failed)
         md = fmt.replace_failed_images(md, failed)
 
     local_map = {url: f"{rel_dir}/{path.name}" for url, path in mapping.items()}
-    payload = fmt.localize_urls(report, local_map) if local_map else dict(report)
+    payload = fmt.localize_urls(merged, local_map) if local_map else dict(merged)
     if isinstance(payload, dict):
         payload["markdown"] = md
         if failed:
