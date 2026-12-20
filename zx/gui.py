@@ -335,6 +335,8 @@ class App(tk.Tk):
         self._subject_cancel: Dict[str, threading.Event] = {}
         self._pending_sync = None
         self._draining = False
+        # 最近一次向平台确认的结果：valid / invalid；None 表示只看本地 JWT。
+        self._login_verified: Optional[str] = None
 
         self.scale = enable_dpi_awareness()
         self.title(APP_TITLE)
@@ -367,6 +369,11 @@ class App(tk.Tk):
         style.configure("Treeview", rowheight=int(24 * self.scale))
         style.configure("Head.TLabel", font=("Microsoft YaHei UI", 11, "bold"))
         style.configure("Hint.TLabel", foreground="#666")
+        style.configure("AccountHint.TLabel", foreground="#666")
+        style.configure("AccountInfo.TLabel", foreground="#1f5fa8")
+        style.configure("AccountOk.TLabel", foreground="#18794e", font=("Microsoft YaHei UI", 9, "bold"))
+        style.configure("AccountWarn.TLabel", foreground="#8a5a00", font=("Microsoft YaHei UI", 9, "bold"))
+        style.configure("AccountError.TLabel", foreground="#b42318", font=("Microsoft YaHei UI", 9, "bold"))
         style.configure("Section.TLabel", font=("Microsoft YaHei UI", 11, "bold"), foreground="#1f5fa8")
         style.configure("Step.TLabel", foreground="#1f5fa8")
         style.configure("Card.TLabelframe", padding=12)
@@ -415,9 +422,9 @@ class App(tk.Tk):
         box.pack(side="right")
         self.btn_check = ttk.Button(box, text="校验", command=self.on_check_token, width=8)
         self.btn_check.pack(side="right", padx=(8, 0))
-        self.btn_sync_top = ttk.Button(box, text="同步数据", width=10, command=self.on_sync)
+        self.btn_sync_top = ttk.Button(box, text="立即同步", width=10, command=self.on_sync)
         self.btn_sync_top.pack(side="right", padx=(8, 0))
-        self.btn_login = ttk.Button(box, text="刷新登录态", width=14, command=self._show_login_menu)
+        self.btn_login = ttk.Button(box, text="刷新登录态 ▾", width=14, command=self._show_login_menu)
         self._login_menu = tk.Menu(self.btn_login, tearoff=False)
         self._login_menu.add_command(
             label="从 Edge 自动打开（推荐）", command=lambda: self.on_auto_login("edge")
@@ -448,8 +455,40 @@ class App(tk.Tk):
             style="Step.TLabel",
         ).pack(side="left")
 
+        row3 = ttk.Frame(frame)
+        row3.pack(fill="x", pady=(4, 2))
+        self.account_feedback_var = tk.StringVar(
+            value="点「校验」可确认当前登录态；刷新时会优先检查是否仍然有效。"
+        )
+        self.account_feedback_label = ttk.Label(
+            row3,
+            textvariable=self.account_feedback_var,
+            style="AccountHint.TLabel",
+            justify="left",
+            wraplength=int(1120 * self.scale),
+        )
+        self.account_feedback_label.pack(side="left", anchor="w")
+
+    def _set_account_feedback(self, message: str, level: str = "info") -> None:
+        """在顶部账号区显示持久、醒目的操作结果（不依赖底部日志）。"""
+        styles = {
+            "hint": "AccountHint.TLabel",
+            "info": "AccountInfo.TLabel",
+            "ok": "AccountOk.TLabel",
+            "warn": "AccountWarn.TLabel",
+            "error": "AccountError.TLabel",
+        }
+        self.account_feedback_var.set(str(message))
+        self.account_feedback_label.configure(style=styles.get(level, styles["info"]))
+
+    @staticmethod
+    def _short_feedback_detail(detail: Any, limit: int = 84) -> str:
+        text = " ".join(str(detail or "未知错误").split())
+        return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
     def _show_login_menu(self) -> None:
         """点「刷新登录态」弹出菜单（比 Menubutton 的小箭头干净）。"""
+        self._set_account_feedback("请选择刷新方式：自动获取、脚本启动或手动填写 Token。", "info")
         button = self.btn_login
         x = button.winfo_rootx()
         y = button.winfo_rooty() + button.winfo_height()
@@ -1652,6 +1691,12 @@ class App(tk.Tk):
                         self._append_log(str(payload))
                     elif kind == "status":
                         self.status_label.configure(text=str(payload))
+                    elif kind == "account_feedback":
+                        message, level = payload
+                        self._set_account_feedback(str(message), str(level))
+                    elif kind == "login_verified":
+                        self._login_verified = str(payload) if payload else None
+                        self.refresh_login_state()
                     elif kind == "progress":
                         done, total = payload
                         self.progress.configure(maximum=max(total, 1), value=done)
@@ -1806,36 +1851,61 @@ class App(tk.Tk):
         self.config_data.save()
         self.client = None
         self.profile = {}          # 换账号/换会话后画像要重取
+        self._login_verified = None
         self.refresh_login_state()
 
     def refresh_login_state(self) -> None:
         token = self.config_data.token
+        verified = self._login_verified
         if not token:
             self.login_label.configure(text="登录态：未设置")
             self.uid_label.configure(text="")
             return
         expiry = jwt_expiry(token)
-        if expiry:
+        if verified == "invalid":
+            text = "登录态：已失效（平台校验）"
+        elif expiry:
             left = expiry - time.time()
             if left <= 0:
-                text = "登录态：已过期"
+                text = "登录态：有效（平台已确认）" if verified == "valid" else "登录态：已过期"
             else:
                 hours = int(left // 3600)
                 text = f"登录态：有效（剩余约 {hours} 小时，{datetime.fromtimestamp(expiry):%m-%d %H:%M} 到期）"
+        elif verified == "valid":
+            text = "登录态：有效（平台校验通过）"
         else:
             text = "登录态：已设置"
         self.login_label.configure(text=text)
         self.uid_label.configure(text=f"UID：{self.config_data.uid or '未知'}")
 
     def on_check_token(self) -> None:
+        if not (self.config_data.token or "").strip():
+            msg = "校验未执行：尚未设置登录态，请先点「刷新登录态」获取。"
+            self.log(msg)
+            self._set_account_feedback(msg, "warn")
+            self.set_status("未校验：尚未设置登录态")
+            return
+
         def work() -> None:
             client = self._client()
-            if not self.config_data.token:
-                self._queue.put(("error", "还没有 token，请先获取"))
-                return
-            ok = client.check_token()
-            self.log("token 校验通过" if ok else "token 已失效，请重新获取")
-            self._queue.put(("after", self.refresh_login_state))
+            self._queue.put(("account_feedback", ("正在向平台校验登录态，请稍候…", "info")))
+            result = client.check_token_result()
+            if result.ok:
+                verified = "valid"
+                msg = "校验成功：平台已确认当前登录态有效。"
+                level = "ok"
+            elif result.status == "expired":
+                verified = "invalid"
+                msg = "校验失败：登录态已失效，请点「刷新登录态」重新获取。"
+                level = "error"
+            else:
+                verified = ""
+                reason = self._short_feedback_detail(result.message)
+                msg = f"校验未完成：暂时无法向平台确认（{reason}）。这不代表登录态已失效，请稍后重试。"
+                level = "warn"
+            self.log(msg)
+            self._queue.put(("login_verified", verified))
+            self._queue.put(("account_feedback", (msg, level)))
 
         self.run_task(work, "校验 token")
 
@@ -1843,21 +1913,90 @@ class App(tk.Tk):
         label = "Chrome" if browser == "chrome" else "Edge"
         profile_text = self.profile_var.get().strip() if hasattr(self, "profile_var") else ""
         profile = Path(profile_text) if profile_text else chrome_mod.default_profile_dir(browser)
+        previous_token = (self.config_data.token or "").strip()
 
         def work() -> None:
-            token, uid, cookies = chrome_mod.ensure_login(
-                profile,
-                log=self.log,
-                wait_seconds=600,
-                should_stop=self._cancel.is_set,
-                return_cookies=True,
-                browser=browser,
-                force_helper=force_helper,
-            )
+            # 自动获取前先确认当前登录态是否仍有效：有效就不必启动浏览器。
+            # 脚本方式是用户明确要求重新拉起浏览器登录，不做这个短路。
+            if previous_token and not force_helper:
+                self._queue.put(("account_feedback", ("正在检查当前登录态，确认是否需要刷新…", "info")))
+                current = self._client().check_token_result()
+                if current.ok:
+                    msg = "无需刷新：平台已确认当前登录态仍然有效。"
+                    self.log(msg)
+                    self._queue.put(("login_verified", "valid"))
+                    self._queue.put(("account_feedback", (msg, "ok")))
+                    return
+                if current.status == "error":
+                    reason = self._short_feedback_detail(current.message)
+                    msg = f"刷新未执行：暂时无法确认当前登录态（{reason}）。请稍后重试。"
+                    self.log(msg)
+                    self._queue.put(("login_verified", ""))
+                    self._queue.put(("account_feedback", (msg, "warn")))
+                    return
+                self._queue.put(("login_verified", "invalid"))
+                self._queue.put(
+                    ("account_feedback", (f"当前登录态已失效，正在通过 {label} 重新获取…", "info"))
+                )
+            else:
+                self._queue.put(
+                    ("account_feedback", (f"正在通过 {label} 获取登录态，请完成浏览器里的登录（如有提示）…", "info"))
+                )
+            try:
+                token, uid, cookies = chrome_mod.ensure_login(
+                    profile,
+                    log=self.log,
+                    wait_seconds=600,
+                    should_stop=self._cancel.is_set,
+                    return_cookies=True,
+                    browser=browser,
+                    force_helper=force_helper,
+                )
+            except chrome_mod.ChromeError as exc:
+                detail = str(exc).strip() or exc.__class__.__name__
+                if detail == "已取消":
+                    msg = "已取消刷新：登录态没有更改。"
+                    self.log(msg)
+                    self._queue.put(("account_feedback", (msg, "info")))
+                else:
+                    short = self._short_feedback_detail(detail, 120)
+                    msg = f"刷新失败：{short}。当前登录态没有更改。"
+                    self.log(f"刷新登录态失败：{detail}")
+                    self._queue.put(("account_feedback", (msg, "error")))
+                    self._queue.put(("error", f"刷新登录态失败：{detail}"))
+                return
+            except Exception as exc:  # noqa: BLE001 - 保证提示停在本轮失败，而不是卡在“正在刷新”
+                self._queue.put(
+                    ("account_feedback", (f"刷新失败：{exc.__class__.__name__}: {self._short_feedback_detail(exc, 100)}", "error"))
+                )
+                raise
+
+            # 新 token 也要经平台确认后才算刷新成功，避免把未被接受的 token 覆盖进配置。
+            session_id = str(cookies.get("tlsysSessionId") or "")
+            self._throttle().reset()
+            verify = ZhixueClient(
+                token,
+                str(uid or ""),
+                session_id=session_id,
+                throttle=self._throttle(),
+            ).check_token_result()
+            if not verify.ok:
+                if verify.status == "expired":
+                    msg = f"刷新失败：从 {label} 获取的新登录态未被平台接受，当前登录态没有更改。请确认浏览器里登录的是正确的智学账号后重试。"
+                else:
+                    reason = self._short_feedback_detail(verify.message)
+                    msg = f"刷新未完成：已获取新登录态，但暂时无法向平台确认（{reason}）。当前登录态没有更改，请稍后重试。"
+                self.log(msg)
+                self._queue.put(("account_feedback", (msg, "error" if verify.status == "expired" else "warn")))
+                self._queue.put(("error", msg))
+                return
             self._queue.put(
-                ("login", (token, uid, str(cookies.get("tlsysSessionId") or "")))
+                ("login", (token, uid, session_id))
             )
-            self.log("登录成功，已自动填入 token")
+            self._queue.put(("login_verified", "valid"))
+            msg = f"刷新成功：已从 {label} 获取新的登录态并保存，平台校验有效。"
+            self.log(msg)
+            self._queue.put(("account_feedback", (msg, "ok")))
 
         title = f"脚本启动 {label} 获取登录态" if force_helper else f"从 {label} 获取登录态"
         self.run_task(work, title)
@@ -1914,6 +2053,7 @@ class App(tk.Tk):
             self.config_data["tlsysSessionId"] = session
             self._apply_token(token, uid)
             self.log("已保存 token")
+            self._set_account_feedback("已保存手动填写的登录态；尚未向平台校验，可点「校验」确认。", "ok")
             return
 
         def work() -> None:
@@ -1926,6 +2066,9 @@ class App(tk.Tk):
             self.config_data["tlsysSessionId"] = session
             self._queue.put(("login", (new_token, uid)))
             self.log("已用 tlsysSessionId 换取 token")
+            self._queue.put(
+                ("account_feedback", ("已用 tlsysSessionId 换取并保存新登录态；可点「校验」再次确认。", "ok"))
+            )
 
         self.run_task(work, "换取 token")
 

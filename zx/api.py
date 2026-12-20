@@ -69,6 +69,19 @@ class NoTopicData(ZhixueError):
     """该场考试/该科没有试题采集数据（errorCode=40217）。"""
 
 
+@dataclass(frozen=True)
+class TokenCheck:
+    """登录态校验的结果：区分「已失效」和「暂时没法确认」。"""
+
+    status: str  # valid | missing | expired | error
+    message: str = ""
+    code: Any = None
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "valid"
+
+
 @dataclass
 class AcademicYear:
     code: str
@@ -275,16 +288,28 @@ class ZhixueClient:
         return data.get("result")
 
     # ------------------------------------------------------------- 账号/校验
-    def check_token(self) -> bool:
-        """校验 token 是否仍然有效（失效不抛异常，返回 False）。
+    def check_token_result(self) -> TokenCheck:
+        """向平台校验 token，返回带原因的结果（不抛业务异常）。
 
         ``checkToken`` 成功时 ``result`` 是空字符串，所以只看 errorCode。
+        只有平台明确返回登录失效才是 ``expired``；网络、限流或其他接口
+        错误归为 ``error``，不能据此断言用户的登录态已经失效。
         """
+        if not self.token:
+            return TokenCheck("missing", "尚未设置登录态")
         try:
             self._www_get("/container/app/checkToken", {"token": self.token})
-        except ZhixueError:
-            return False
-        return True
+        except AuthError as exc:
+            return TokenCheck("expired", exc.message or "登录态已失效", exc.code)
+        except RiskStop as exc:
+            return TokenCheck("error", str(exc), exc.code)
+        except ZhixueError as exc:
+            return TokenCheck("error", exc.message or "平台返回了未知错误", exc.code)
+        return TokenCheck("valid")
+
+    def check_token(self) -> bool:
+        """校验 token 是否有效（兼容旧接口；需要原因时用 :meth:`check_token_result`）。"""
+        return self.check_token_result().ok
 
     # -------------------------------------------------------------- 账号画像
     def account_profile(self) -> Dict[str, Any]:
