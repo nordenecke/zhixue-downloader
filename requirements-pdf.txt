@@ -1,3 +1,4 @@
 # 可选：PDF 合并 / 横版扫描页 / 页码水印（不装也能出 PDF，只是不分段合并）
-# 1.24.x 在 Python 3.14 上会因 typing.ByteString 被移除而导入失败，故要求 1.26.4+
-pymupdf>=1.26.4,<2
+# 随包内置并验证 PyMuPDF 1.26.7（MuPDF 1.26.12，Python 3.10+）。
+# 1.24.x 在 Python 3.14 上会因 typing.ByteString 被移除而导入失败；1.26.7 已修复该兼容问题。
+pymupdf>=1.26.7,<1.27

@@ -52,7 +52,7 @@
 ## 运行环境
 
 - Windows（登录态自动获取依赖本机 Chrome/Edge；纯手动填 token 的话其他系统也能跑）
-- Python 3.9+（实测 3.14）
+- Python 3.10+（v3.1.24 起随包 PyMuPDF 1.26.7 要求 3.10+；本机实测 3.14）
 - 依赖：`pip install requests tqdm pymupdf`
   - 图形界面额外需要 `tkinter`（Windows 官方 Python 自带）
   - 从 Chrome 读登录态额外需要 `websocket-client`（`pip install websocket-client`）
@@ -743,7 +743,16 @@ zhixue-downloader-v<版本>-portable/
 
 ## 旧版下载（exe，仅作历史参考）
 
-## 版本 3.1.23（本次发布）
+## 版本 3.1.24（本次发布）
+
+补丁版：只升级随包的 PDF 组件并同步版本与依赖声明，不改变账号、导出或学情报告补全的业务逻辑。
+
+- **升级 PyMuPDF**：随包版本由 1.24.14 升级为 **1.26.7**（MuPDF 1.26.12），使用官方 `cp310-abi3-win_amd64` 轮子，适用于 Python 3.10+；旧版 1.24.x 在 Python 3.14 上因 `typing.ByteString` 被移除而导致 PDF 功能降级的问题不再影响随包版本。
+- **依赖声明同步**：`requirements-pdf.txt` 收紧为 `pymupdf>=1.26.7,<1.27`，让源码安装和便携包使用同一 1.26 系列。
+- **回归范围**：自动化测试、随包版本核验以及图片版 PDF 生成、合并、横版页码水印和图片压缩冒烟均在本地完成；不涉及真实第三方 OCR / 搜题账号验证。
+- **发布形态**：`zhixue-downloader-v3.1.24-portable.zip`（解压后双击 `start-gui.bat`，CLI 用 `start-cli.bat`）。
+
+## 版本 3.1.23
 
 本版把「导出学情报告」扩展为「导出、核对并补全」，并加固了便携包发布边界：
 
@@ -957,7 +966,7 @@ python probe/app_api_probe.py --cap probe/cap/<抓包目录>
 | 情况 | 现象 | 处理 |
 | --- | --- | --- |
 | Python 3.14 + 旧 vendor | `import requests` 直接崩（退出码 `-1073741819` / `0xC0000005`），主程序无任何输出 | 启动脚本会**自动删掉** `vendor\charset_normalizer\*.pyd` 后重试；仍不行就装 3.12/3.13 |
-| PyMuPDF 1.24.x + Python 3.14 | `AttributeError: module 'typing' has no attribute 'ByteString'`（PDF 降级为图片版） | `requirements-pdf.txt` 已改 `pymupdf>=1.26.4,<2`，跑一次 `install-deps.bat` 升级 |
+| PyMuPDF 1.24.x + Python 3.14 | `AttributeError: module 'typing' has no attribute 'ByteString'`（PDF 降级为图片版） | 便携包 v3.1.24 已内置 PyMuPDF 1.26.7；源码安装由 `requirements-pdf.txt` 要求 `pymupdf>=1.26.7,<1.27`，跑一次 `install-deps.bat` 升级 |
 | 想最稳 | — | 用 Python **3.12 或 3.13**，依赖全有现成轮子 |
 
 `install-deps.bat` 现在会：装依赖 → 删除 charset_normalizer 的编译扩展（强制纯 Python）→ `import requests, PIL, tqdm, websocket` 验证，失败会打印处理建议。
