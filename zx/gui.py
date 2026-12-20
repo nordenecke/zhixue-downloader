@@ -465,6 +465,7 @@ class App(tk.Tk):
         self._build_paper_tab()
         self._build_library_tab()
         self._build_report_tab()
+        self._build_report_completion_tab()
         self._build_error_tab()
         self._build_sync_tab()
         self._build_settings_tab()
@@ -1004,6 +1005,11 @@ class App(tk.Tk):
         ttk.Label(row2, text="数据源：App 学情报告（与网页同一登录态）", style="Hint.TLabel").pack(
             side="right"
         )
+        # 阶段2：缺漏体检、人工补录、补丁管理在工作台中完成；原导出列表保持不变。
+        self.btn_report_completion = ttk.Button(
+            row1, text="缺漏体检 / 人工补录…", command=self._open_report_completion
+        )
+        self.btn_report_completion.pack(side="right", padx=(0, 8))
 
         self.report_tree = CheckTree(
             tab,
@@ -1021,6 +1027,21 @@ class App(tk.Tk):
         self._register_select(self.btn_select_reports, self.report_tree, True)
         self.report_tree.on_cell_click = self._on_report_cell
         self.report_tree.pack(fill="both", expand=True)
+
+    def _build_report_completion_tab(self) -> None:
+        """阶段2：补全工作台（报告体检/人工补录 + 补丁管理）。"""
+        from zx.report_completion_ui import ReportCompletionFrame
+
+        self.report_completion = ReportCompletionFrame(self.notebook, self.config_data)
+        self.notebook.add(self.report_completion, text="  报告体检与补全  ")
+
+    def _open_report_completion(self) -> None:
+        """从学情报告页一键切到补全工作台，并把刚加载的在线列表带过去。"""
+        self.notebook.select(self.report_completion)
+        try:
+            self.report_completion.refresh(live_items=list(getattr(self, "report_rows", []) or []))
+        except Exception as exc:  # noqa: BLE001 - 界面提示，不中断主程序
+            messagebox.showerror(APP_TITLE, f"打开报告补全工作台失败：{exc}")
 
     # ------------------------------------------------------- 学情报告数据
     def on_load_reports(self) -> None:
